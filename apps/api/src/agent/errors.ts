@@ -22,6 +22,9 @@ export class NotSignedInError extends Error {
 	}
 }
 
+/** Their ChatGPT plan hit a Codex usage limit (structured `usageLimitExceeded` or limit text). */
+export class CodexLimitError extends Error {}
+
 /** Their Claude plan hit a usage limit; the message is Claude Code's ("… resets 5pm"). */
 export class ClaudeLimitError extends Error {}
 
@@ -35,6 +38,8 @@ export type Failure = {
 		| "agy_auth"
 		| "usage_limit"
 		| "free_limit"
+		| "rate_limit"
+		| "overloaded"
 		| "context_full"
 		| "lost_thread"
 		| "transient"
@@ -75,6 +80,17 @@ export function classify(error: unknown): Failure {
 			"agy_auth",
 			`Antigravity isn't connected. Connect it under Settings on ${systemName()}'s Home tab, then send your message again.`,
 		)
+	if (error instanceof CodexLimitError) {
+		const when = error.message.match(
+			/try again at\s+([^.\n]+?)\s*\.?\s*$/im,
+		)?.[1]
+		return fail(
+			"usage_limit",
+			when
+				? `Your ChatGPT plan hit its usage limit. It resets at ${when} UTC.`
+				: "Your ChatGPT plan hit its usage limit. Try again later.",
+		)
+	}
 	if (error instanceof ClaudeLimitError)
 		return fail(
 			"usage_limit",
@@ -131,8 +147,43 @@ export function classify(error: unknown): Failure {
 			resetThread: true,
 		})
 	}
+	if (/\b429\b|too many requests|rate[_ ]?limit/i.test(text)) {
+		return fail(
+			"rate_limit",
+			"Hit the model's rate limit (429). Wait a moment and send your message again.",
+			{
+				retry: true,
+				retryAfterMs: 15_000,
+			},
+		)
+	}
+	if (/overloaded|\b529\b|\b503\b/i.test(text)) {
+		return fail(
+			"overloaded",
+			"The model is temporarily overloaded. Wait a moment and send your message again.",
+			{
+				retry: true,
+				retryAfterMs: 15_000,
+			},
+		)
+	}
+	const serverStatus = text.match(
+		/(?:unexpected|last) status:?\s*(5\d\d)\b/i,
+	)?.[1]
+	if (serverStatus || /internal server error/i.test(text)) {
+		return fail(
+			"transient",
+			serverStatus
+				? `The model returned a server error (${serverStatus}). Send your message again.`
+				: "The model returned a server error. Send your message again.",
+			{
+				retry: true,
+				retryAfterMs: 15_000,
+			},
+		)
+	}
 	if (
-		/stream disconnected|connection failed|exceeded retry limit|unexpected status (429|5\d\d)|overloaded|rate_limit_error|timed? ?out|ECONNRESET|socket hang up/i.test(
+		/stream disconnected|connection failed|exceeded retry limit|timed? ?out|ECONNRESET|socket hang up/i.test(
 			text,
 		)
 	) {
@@ -146,6 +197,52 @@ export function classify(error: unknown): Failure {
 		)
 	}
 	return fail("unknown", `Something went wrong: ${firstLine(text)}`)
+}
+
+/** Human-readable delay for retry notices ("15s", "2m 30s"). */
+export function formatRetryDelay(ms: number): string {
+	const seconds = Math.max(1, Math.round(ms / 1000))
+	if (seconds < 60) return `${seconds}s`
+	const mins = Math.floor(seconds / 60)
+	const rem = seconds % 60
+	return rem ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+/** Short Slack progress step title while laddu waits to retry a failed turn attempt. */
+export function retryStepTitle(
+	failure: Failure,
+	options?: { retrying?: boolean; attempt?: number; maxAttempts?: number },
+): string {
+	const reason =
+		failure.kind === "rate_limit"
+			? "Rate limited (429)"
+			: failure.kind === "overloaded"
+				? "Model overloaded"
+				: failure.kind === "workspace"
+					? "Workspace startup failed"
+					: failure.kind === "context_full"
+						? "Thread got too long"
+						: failure.kind === "lost_thread"
+							? "Lost conversation state"
+							: /server error/i.test(failure.message)
+								? "Model server error"
+								: "Lost connection to model"
+	if (options?.retrying) {
+		const count =
+			options.attempt && options.maxAttempts
+				? ` (${options.attempt}/${options.maxAttempts})`
+				: ""
+		return failure.resetThread
+			? `${reason} — starting fresh and retrying${count}`
+			: `${reason} — retrying${count}`
+	}
+	const wait =
+		failure.retryAfterMs > 0
+			? ` in ${formatRetryDelay(failure.retryAfterMs)}`
+			: ""
+	return failure.resetThread
+		? `${reason} — starting fresh and retrying${wait}`
+		: `${reason} — retrying${wait}`
 }
 
 /**
