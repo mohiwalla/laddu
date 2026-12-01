@@ -178,14 +178,14 @@ test("codexRetryTracker deduplicates stderr and JSON-RPC notices while preservin
 			title: "Rate limited (429) — retrying 1/5 in 3m 26s",
 			details: "429 Too Many Requests",
 		},
-		{ attempt: "1/5", delayMs: 206_000 },
+		{ attempt: "1/5", delayMs: 206_000, source: "stderr" },
 	)
 	tracker.report(
 		{
 			title: "Rate limited (429) — retrying 1/5",
 			details: "429 Too Many Requests",
 		},
-		{ attempt: "1/5" },
+		{ attempt: "1/5", source: "rpc" },
 	)
 	expect(steps).toHaveLength(1)
 	expect(logs).toEqual(["Rate limited (429) — retrying 1/5 in 3m 26s"])
@@ -196,14 +196,14 @@ test("codexRetryTracker deduplicates stderr and JSON-RPC notices while preservin
 			title: "Rate limited (429) — retrying 2/5",
 			details: "429 Too Many Requests",
 		},
-		{ attempt: "2/5" },
+		{ attempt: "2/5", source: "rpc" },
 	)
 	tracker.report(
 		{
 			title: "Rate limited (429) — retrying 2/5 in 10m",
 			details: "429 Too Many Requests",
 		},
-		{ attempt: "2/5", delayMs: 599_000 },
+		{ attempt: "2/5", delayMs: 599_000, source: "stderr" },
 	)
 	expect(steps.map(s => [s.id, s.title, s.status])).toEqual([
 		[
@@ -230,9 +230,43 @@ test("codexRetryTracker deduplicates stderr and JSON-RPC notices while preservin
 		status: "complete",
 		notice: true,
 	})
+
+	// If a JSON-RPC retry clears before its trailing stderr line is read, ignore that stale line
+	// without blocking a genuine subsequent retry.
+	tracker.report(
+		{
+			title: "Connection interrupted — retrying 1/5",
+			details: "stream closed",
+		},
+		{ attempt: "1/5", source: "rpc" },
+	)
+	tracker.clear()
+	const beforeStale = steps.length
+	tracker.report(
+		{
+			title: "Connection interrupted — retrying 1/5 in 2s",
+			details: "stream closed",
+		},
+		{ attempt: "1/5", delayMs: 2_000, source: "stderr" },
+	)
+	expect(steps).toHaveLength(beforeStale)
+	tracker.report(
+		{
+			title: "Rate limited (429) — retrying 1/5 in 3m",
+			details: "429 Too Many Requests",
+		},
+		{ attempt: "1/5", delayMs: 180_000, source: "stderr" },
+	)
+	expect(steps.at(-1)).toEqual({
+		id: "codex-retry-turn-1-3",
+		title: "Rate limited (429) — retrying 1/5 in 3m",
+		status: "in_progress",
+		details: "429 Too Many Requests",
+		notice: true,
+	})
 })
 
-test("AppServer.listenStderr streams stderr lines without breaking exit error capture", async () => {
+test("AppServer.listenStderr streams stderr lines without duplicating unterminated EOF text", async () => {
 	const lines: string[] = []
 	const server = new AppServer(
 		[
@@ -249,5 +283,7 @@ test("AppServer.listenStderr streams stderr lines without breaking exit error ca
 
 	expect(code).toBe(1)
 	expect(lines).toEqual(["first line", "second line", "last line"])
-	expect(await pending).toContain("last line")
+	expect(await pending).toBe(
+		"Codex app-server exited (1): first line\nsecond line\nlast line",
+	)
 })

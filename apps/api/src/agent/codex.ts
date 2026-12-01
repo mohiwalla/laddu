@@ -361,15 +361,33 @@ export function codexRetryTracker(
 		title: string
 		attempt?: string
 		hasDelay: boolean
+		sawStderr: boolean
 	} | null = null
+	// If a JSON-RPC retry clears before its paired stderr line is read from the pipe, suppress
+	// that single trailing stderr line so progress isn't reopened with a stale retry step.
+	let clearedWithoutStderr: { attempt: string; at: number } | null = null
 	let sequence = 0
 
 	const report = (
 		notice: { title: string; details?: string },
-		meta?: { attempt?: string; delayMs?: number },
+		meta?: {
+			attempt?: string
+			delayMs?: number
+			source?: "rpc" | "stderr"
+		},
 	) => {
+		const source = meta?.source ?? "rpc"
 		const hasDelay = (meta?.delayMs ?? 0) >= 1000
+		if (source === "stderr" && !active && clearedWithoutStderr) {
+			const fresh = Date.now() - clearedWithoutStderr.at < 5_000
+			const sameAttempt =
+				!!meta?.attempt && meta.attempt === clearedWithoutStderr.attempt
+			clearedWithoutStderr = null
+			if (fresh && sameAttempt) return
+		}
+		if (source === "rpc") clearedWithoutStderr = null
 		if (active && meta?.attempt && active.attempt === meta.attempt) {
+			if (source === "stderr") active.sawStderr = true
 			if (active.hasDelay || !hasDelay) return
 			active.title = notice.title
 			active.hasDelay = true
@@ -383,18 +401,23 @@ export function codexRetryTracker(
 			})
 			return
 		}
-		if (active && !meta?.attempt && active.title === notice.title) return
+		if (active && !meta?.attempt && active.title === notice.title) {
+			if (source === "stderr") active.sawStderr = true
+			return
+		}
 		if (!active)
 			active = {
 				id: `codex-retry-${turnId}-${++sequence}`,
 				title: notice.title,
 				attempt: meta?.attempt,
 				hasDelay,
+				sawStderr: source === "stderr",
 			}
 		else {
 			active.title = notice.title
 			active.attempt = meta?.attempt
 			active.hasDelay = hasDelay
+			active.sawStderr = source === "stderr"
 		}
 		onLog?.(notice)
 		onStep?.({
@@ -408,6 +431,10 @@ export function codexRetryTracker(
 
 	const clear = () => {
 		if (!active) return
+		clearedWithoutStderr =
+			!active.sawStderr && active.attempt
+				? { attempt: active.attempt, at: Date.now() }
+				: null
 		onStep?.({
 			id: active.id,
 			title: active.title,
@@ -581,6 +608,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			retries.report(notice, {
 				attempt: parsed.attempt,
 				delayMs: parsed.delayMs,
+				source: "stderr",
 			})
 		})
 		const outcome = new Promise<{
@@ -667,6 +695,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 						} else {
 							retries.report(codexRetryNotice(err), {
 								attempt: codexRetryAttempt(err),
+								source: "rpc",
 							})
 						}
 						return

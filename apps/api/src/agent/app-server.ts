@@ -115,11 +115,10 @@ export class AppServer {
 			rest = lines.pop() ?? ""
 			for (const line of lines) emit(line)
 		}
-		const tail = rest + decoder.decode()
-		if (tail) {
-			this.stderr = (this.stderr + tail).slice(-4000)
-			emit(tail)
-		}
+		const flush = decoder.decode()
+		if (flush) this.stderr = (this.stderr + flush).slice(-4000)
+		const tail = rest + flush
+		if (tail) emit(tail)
 	}
 
 	private receive(line: string) {
