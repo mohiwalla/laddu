@@ -27,4 +27,4 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
-  exec -a "codex[turn=$LADDU_TURN]" codex "$@"' codex "$@"
+  RUST_LOG="${RUST_LOG:-error,codex_core::responses_retry=warn}" exec -a "codex[turn=$LADDU_TURN]" codex "$@"' codex "$@"
