@@ -22,6 +22,9 @@ export class NotSignedInError extends Error {
 	}
 }
 
+/** Their ChatGPT plan hit a Codex usage limit (structured `usageLimitExceeded` or limit text). */
+export class CodexLimitError extends Error {}
+
 /** Their Claude plan hit a usage limit; the message is Claude Code's ("… resets 5pm"). */
 export class ClaudeLimitError extends Error {}
 
@@ -77,6 +80,17 @@ export function classify(error: unknown): Failure {
 			"agy_auth",
 			`Antigravity isn't connected. Connect it under Settings on ${systemName()}'s Home tab, then send your message again.`,
 		)
+	if (error instanceof CodexLimitError) {
+		const when = error.message.match(
+			/try again at\s+([^.\n]+?)\s*\.?\s*$/im,
+		)?.[1]
+		return fail(
+			"usage_limit",
+			when
+				? `Your ChatGPT plan hit its usage limit. It resets at ${when} UTC.`
+				: "Your ChatGPT plan hit its usage limit. Try again later.",
+		)
+	}
 	if (error instanceof ClaudeLimitError)
 		return fail(
 			"usage_limit",

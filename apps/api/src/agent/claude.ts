@@ -486,8 +486,10 @@ export function claudeRetryNotice(event: {
 	const title = `${reason} — retrying${count}${wait}`
 	const parts = [
 		status ? `HTTP ${status}` : "",
-		kind,
-		event.retry_delay_ms ? `retry_delay_ms=${event.retry_delay_ms}` : "",
+		kind ? kind.replace(/_/g, " ") : "",
+		event.retry_delay_ms
+			? `Retry delay: ${formatRetryDelay(event.retry_delay_ms)}`
+			: "",
 	].filter(Boolean)
 	return parts.length ? { title, details: parts.join(" · ") } : { title }
 }
@@ -591,6 +593,18 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 	const text = (value: string) => ({ type: "text", text: value })
 
 	let finished = false
+	let activeRetry: { id: string; title: string } | null = null
+	let retrySequence = 0
+	const clearRetry = () => {
+		if (!activeRetry) return
+		options.onStep?.({
+			id: activeRetry.id,
+			title: activeRetry.title,
+			status: "complete",
+			notice: true,
+		})
+		activeRetry = null
+	}
 	// Stop: Claude Code ends the turn with a result; if it doesn't soon, the run is ended.
 	const onAbort = () => {
 		void send({
@@ -652,18 +666,6 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 			}
 			options.onAttribution?.(attribution)
 		}
-		let activeRetry: { id: string; title: string } | null = null
-		let retrySequence = 0
-		const clearRetry = () => {
-			if (!activeRetry) return
-			options.onStep?.({
-				id: activeRetry.id,
-				title: activeRetry.title,
-				status: "complete",
-				notice: true,
-			})
-			activeRetry = null
-		}
 		for await (const event of events(proc.stdout)) {
 			if (event.session_id) sessionId = event.session_id
 			if (event.parent_tool_use_id) continue
@@ -676,7 +678,7 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 					)
 					if (!activeRetry)
 						activeRetry = {
-							id: `claude-retry-${++retrySequence}`,
+							id: `claude-retry-${turnId}-${++retrySequence}`,
 							title: notice.title,
 						}
 					else activeRetry.title = notice.title
@@ -748,6 +750,7 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 			attribution,
 		}
 	} finally {
+		clearRetry()
 		finished = true
 		options.onSteerable?.(null)
 		options.signal?.removeEventListener("abort", onAbort)

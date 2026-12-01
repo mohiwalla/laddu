@@ -43,7 +43,7 @@ test("claudeRetryNotice formats api_retry events with reason, count, and delay",
 		}),
 	).toEqual({
 		title: "Rate limited (429) — retrying 2/5 in 15s",
-		details: "HTTP 429 · rate_limit · retry_delay_ms=15000",
+		details: "HTTP 429 · rate limit · Retry delay: 15s",
 	})
 
 	expect(
@@ -56,6 +56,6 @@ test("claudeRetryNotice formats api_retry events with reason, count, and delay",
 		}),
 	).toEqual({
 		title: "Model overloaded — retrying 1/3 in 5s",
-		details: "HTTP 529 · overloaded · retry_delay_ms=5000",
+		details: "HTTP 529 · overloaded · Retry delay: 5s",
 	})
 })

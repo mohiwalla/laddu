@@ -16,7 +16,7 @@ import {
 	stopRun,
 } from "./containers"
 import { AppServer, asThreadItem } from "./app-server"
-import { NotSignedInError } from "./errors"
+import { CodexLimitError, NotSignedInError } from "./errors"
 import { stepTracker } from "./steps"
 import { runTool } from "./tools"
 import {
@@ -349,6 +349,18 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 	let threadId = options.threadId ?? null
 	let activeTurn: string | null = null
 	let finished = false
+	let activeRetry: { id: string; title: string } | null = null
+	let retrySequence = 0
+	const clearRetry = () => {
+		if (!activeRetry) return
+		options.onStep?.({
+			id: activeRetry.id,
+			title: activeRetry.title,
+			status: "complete",
+			notice: true,
+		})
+		activeRetry = null
+	}
 	// Stopping: ask Codex to end the turn (it reports it as interrupted), then end the process.
 	let stopping: Promise<void> | undefined
 	const onAbort = () => {
@@ -420,132 +432,127 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 
 		let answer = ""
 		let lastError: string | null = null
-		let activeRetry: { id: string; title: string } | null = null
-		let retrySequence = 0
-		const clearRetry = () => {
-			if (!activeRetry) return
-			options.onStep?.({
-				id: activeRetry.id,
-				title: activeRetry.title,
-				status: "complete",
-				notice: true,
-			})
-			activeRetry = null
-		}
+		let lastUsageLimit = false
 		// Subscribed before the turn starts, so no event is missed.
-		const outcome = new Promise<{ status: string; error: string | null }>(
-			resolve => {
-				server.listen(({ method, params }) => {
-					if (
-						params.threadId !== undefined &&
-						params.threadId !== threadId
-					)
+		const outcome = new Promise<{
+			status: string
+			error: string | null
+			usageLimit?: boolean
+		}>(resolve => {
+			server.listen(({ method, params }) => {
+				if (
+					params.threadId !== undefined &&
+					params.threadId !== threadId
+				)
+					return
+				switch (method) {
+					case "item/started":
+					case "item/completed": {
+						const raw = params.item as Record<string, unknown>
+						if (raw?.type !== "userMessage") clearRetry()
+						const item = asThreadItem(raw)
+						if (!item) return
+						// The last message is the answer; earlier ones are notes before actions (see steps.ts).
+						if (
+							method === "item/completed" &&
+							item.type === "agent_message"
+						)
+							answer = item.text
+						track(item, method === "item/completed")
 						return
-					switch (method) {
-						case "item/started":
-						case "item/completed": {
-							const raw = params.item as Record<string, unknown>
-							if (raw?.type !== "userMessage") clearRetry()
-							const item = asThreadItem(raw)
-							if (!item) return
-							// The last message is the answer; earlier ones are notes before actions (see steps.ts).
-							if (
-								method === "item/completed" &&
-								item.type === "agent_message"
-							)
-								answer = item.text
-							track(item, method === "item/completed")
-							return
-						}
-						case "turn/plan/updated": {
-							clearRetry()
-							const plan =
-								(params.plan as
-									| { step: string; status: string }[]
-									| undefined) ?? []
-							track(
-								{
-									type: "plan",
-									title:
-										typeof params.explanation === "string"
-											? params.explanation
-											: undefined,
-									items: plan.map(todo => ({
-										text: todo.step,
-										status:
-											todo.status === "completed"
-												? "completed"
-												: todo.status === "inProgress"
-													? "in_progress"
-													: "pending",
-									})),
-								},
-								false,
-							)
-							return
-						}
-						case "error": {
-							const err = params.error as
-								CodexErrorPayload | undefined
-							const detail = codexErrorText(err)
-							// Retry notices ("Reconnecting... 1/5", 429s, overloads) are surfaced as live
-							// progress steps instead of silent loading; hard usage limits still fail fast.
-							if (!params.willRetry) {
-								lastError = detail
-								if (detail)
-									console.warn(
-										`[codex] ${threadId} error: ${detail}`,
-									)
-							} else if (isCodexUsageLimit(err)) {
-								if (threadId && activeTurn)
-									void server
-										.request("turn/interrupt", {
-											threadId,
-											turnId: activeTurn,
-										})
-										.catch(() => {})
-								resolve({
-									status: "failed",
-									error: detail ?? "usage limit",
-								})
-							} else {
-								const notice = codexRetryNotice(err)
+					}
+					case "turn/plan/updated": {
+						clearRetry()
+						const plan =
+							(params.plan as
+								| { step: string; status: string }[]
+								| undefined) ?? []
+						track(
+							{
+								type: "plan",
+								title:
+									typeof params.explanation === "string"
+										? params.explanation
+										: undefined,
+								items: plan.map(todo => ({
+									text: todo.step,
+									status:
+										todo.status === "completed"
+											? "completed"
+											: todo.status === "inProgress"
+												? "in_progress"
+												: "pending",
+								})),
+							},
+							false,
+						)
+						return
+					}
+					case "error": {
+						const err = params.error as
+							CodexErrorPayload | undefined
+						const detail = codexErrorText(err)
+						const usageLimit = isCodexUsageLimit(err)
+						// Retry notices ("Reconnecting... 1/5", 429s, overloads) are surfaced as live
+						// progress steps instead of silent loading; hard usage limits still fail fast.
+						if (!params.willRetry) {
+							lastError = detail
+							lastUsageLimit = usageLimit
+							if (detail)
 								console.warn(
-									`[codex] ${threadId} retrying: ${notice.title}${notice.details ? ` (${notice.details})` : ""}`,
+									`[codex] ${threadId} error: ${detail}`,
 								)
-								if (!activeRetry)
-									activeRetry = {
-										id: `codex-retry-${++retrySequence}`,
-										title: notice.title,
-									}
-								else activeRetry.title = notice.title
-								options.onStep?.({
-									id: activeRetry.id,
-									title: notice.title,
-									status: "in_progress",
-									details: notice.details,
-									notice: true,
-								})
-							}
-							return
-						}
-						case "turn/completed": {
-							const turn = params.turn as {
-								id: string
-								status: string
-								error: CodexErrorPayload | null
-							}
-							if (activeTurn && turn.id !== activeTurn) return
-							if (turn.status === "completed") clearRetry()
+						} else if (usageLimit) {
+							if (threadId && activeTurn)
+								void server
+									.request("turn/interrupt", {
+										threadId,
+										turnId: activeTurn,
+									})
+									.catch(() => {})
 							resolve({
-								status: turn.status,
-								error: codexErrorText(turn.error),
+								status: "failed",
+								error: detail ?? "usage limit",
+								usageLimit: true,
+							})
+						} else {
+							const notice = codexRetryNotice(err)
+							console.warn(
+								`[codex] ${threadId} retrying: ${notice.title}${notice.details ? ` (${notice.details})` : ""}`,
+							)
+							if (!activeRetry)
+								activeRetry = {
+									id: `codex-retry-${turnId}-${++retrySequence}`,
+									title: notice.title,
+								}
+							else activeRetry.title = notice.title
+							options.onStep?.({
+								id: activeRetry.id,
+								title: notice.title,
+								status: "in_progress",
+								details: notice.details,
+								notice: true,
 							})
 						}
+						return
 					}
-				})
-			},
-		)
+					case "turn/completed": {
+						const turn = params.turn as {
+							id: string
+							status: string
+							error: CodexErrorPayload | null
+						}
+						if (activeTurn && turn.id !== activeTurn) return
+						if (turn.status === "completed") clearRetry()
+						resolve({
+							status: turn.status,
+							error: codexErrorText(turn.error),
+							usageLimit: isCodexUsageLimit(turn.error),
+						})
+					}
+				}
+			})
+		})
 		const started = await server.request<{ turn: { id: string } }>(
 			"turn/start",
 			{
@@ -588,12 +595,20 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 		finished = true
 		options.onSteerable?.(null)
 		options.signal?.throwIfAborted()
-		if (!ended)
+		if (!ended) {
+			if (lastUsageLimit)
+				throw new CodexLimitError(lastError ?? "usage limit")
 			throw new Error(
 				lastError ?? "Codex stopped before finishing the turn",
 			)
-		if (ended.status === "failed")
+		}
+		if (ended.status === "failed") {
+			if (ended.usageLimit || lastUsageLimit)
+				throw new CodexLimitError(
+					ended.error ?? lastError ?? "usage limit",
+				)
 			throw new Error(ended.error ?? lastError ?? "Codex failed the turn")
+		}
 		if (ended.status !== "completed")
 			throw new Error(
 				ended.error ?? `Codex ended the turn (${ended.status})`,
@@ -609,6 +624,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			attribution,
 		}
 	} finally {
+		clearRetry()
 		finished = true
 		options.onSteerable?.(null)
 		options.signal?.removeEventListener("abort", onAbort)

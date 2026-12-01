@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test"
-import { classify, formatRetryDelay, retryStepTitle } from "./errors"
+import {
+	classify,
+	CodexLimitError,
+	formatRetryDelay,
+	retryStepTitle,
+} from "./errors"
 
 test("classifies 429 and rate limits explicitly instead of as generic connection drops", () => {
 	for (const message of [
@@ -47,6 +52,13 @@ test("keeps hard ChatGPT usage limits non-retryable ahead of 429/rate-limit rule
 	expect(failure.kind).toBe("usage_limit")
 	expect(failure.retry).toBe(false)
 	expect(failure.message).toContain("14:30 UTC")
+
+	const typed = classify(
+		new CodexLimitError("Reconnecting... 1/5: 429 Too Many Requests"),
+	)
+	expect(typed.kind).toBe("usage_limit")
+	expect(typed.retry).toBe(false)
+	expect(typed.message).toContain("usage limit")
 })
 
 test("keeps stream disconnects and timeouts as transient connection errors", () => {
