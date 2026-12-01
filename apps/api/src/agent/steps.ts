@@ -33,6 +33,8 @@ export type Step = {
 	details?: string
 	/** A step on laddu's computer (the desktop tools), so the bot can offer the watch link. */
 	computer?: boolean
+	/** A status notice (e.g. retrying after a rate limit), not an agent tool step. */
+	notice?: boolean
 }
 
 /** Desktop tool (runtime/desktop) → title, when Codex didn't narrate the step. */

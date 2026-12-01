@@ -96,6 +96,59 @@ test("a failed tool attempt stays visible without failing a recovered plan", asy
 	})
 })
 
+test("retry notice opens the progress stream, updates in place across attempts, and finishes cleanly", async () => {
+	const { client, startStream, appendStream, stopStream } = streamingClient()
+	const reply = await openReply(client, target)
+	try {
+		reply.step({
+			id: "codex-retry-1",
+			title: "Rate limited (429) — retrying 1/5",
+			status: "in_progress",
+			details: "exceeded retry limit, last status: 429 Too Many Requests",
+			notice: true,
+		})
+		expect(startStream).toHaveBeenCalledTimes(1)
+		expect(startStream.mock.calls[0]![0].chunks).toContainEqual(
+			expect.objectContaining({
+				type: "task_update",
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "in_progress",
+				details: expect.stringContaining("429 Too Many Requests"),
+			}),
+		)
+		reply.step({
+			id: "codex-retry-1",
+			title: "Rate limited (429) — retrying 2/5",
+			status: "in_progress",
+			details: "exceeded retry limit, last status: 429 Too Many Requests",
+			notice: true,
+		})
+		reply.step({
+			id: "codex-retry-1",
+			title: "Rate limited (429) — retrying 2/5",
+			status: "complete",
+			notice: true,
+		})
+	} finally {
+		await reply.finish("Here is the researched lead.")
+	}
+	const laterChunks = [
+		...appendStream.mock.calls,
+		...stopStream.mock.calls,
+	].flatMap(([args]) => args.chunks ?? [])
+	expect(laterChunks).toContainEqual({
+		type: "task_update",
+		id: "codex-retry-1",
+		title: "Rate limited (429) — retrying 2/5",
+		status: "complete",
+	})
+	expect(laterChunks).toContainEqual({
+		type: "markdown_text",
+		text: "Here is the researched lead.",
+	})
+})
+
 test("a terminal failure still marks the plan failed and explains the failure", async () => {
 	const { client, stopStream } = streamingClient()
 	const reply = await openReply(client, target)

@@ -1,0 +1,98 @@
+import { expect, test } from "bun:test"
+import {
+	classify,
+	CodexLimitError,
+	formatRetryDelay,
+	retryStepTitle,
+} from "./errors"
+
+test("classifies 429 and rate limits explicitly instead of as generic connection drops", () => {
+	for (const message of [
+		"exceeded retry limit, last status: 429 Too Many Requests",
+		"unexpected status 429",
+		"rate_limit_error: too many requests",
+	]) {
+		const failure = classify(new Error(message))
+		expect(failure.kind).toBe("rate_limit")
+		expect(failure.message).toContain("rate limit (429)")
+		expect(failure.retry).toBe(true)
+		expect(failure.retryAfterMs).toBe(15_000)
+	}
+})
+
+test("classifies model overload separately from connection loss", () => {
+	for (const message of [
+		"overloaded_error: Overloaded",
+		"unexpected status 529",
+		"last status: 503 Service Unavailable",
+	]) {
+		const failure = classify(new Error(message))
+		expect(failure.kind).toBe("overloaded")
+		expect(failure.message).toContain("overloaded")
+		expect(failure.retry).toBe(true)
+	}
+})
+
+test("classifies 5xx server errors with status code when present", () => {
+	const withCode = classify(new Error("unexpected status 502 Bad Gateway"))
+	expect(withCode.kind).toBe("transient")
+	expect(withCode.message).toContain("server error (502)")
+	expect(withCode.retry).toBe(true)
+
+	const generic = classify(new Error("Internal Server Error"))
+	expect(generic.kind).toBe("transient")
+	expect(generic.message).toContain("server error")
+	expect(generic.retry).toBe(true)
+})
+
+test("keeps hard ChatGPT usage limits non-retryable ahead of 429/rate-limit rules", () => {
+	const failure = classify(
+		new Error("You've hit your usage limit (429). Try again at 14:30."),
+	)
+	expect(failure.kind).toBe("usage_limit")
+	expect(failure.retry).toBe(false)
+	expect(failure.message).toContain("14:30 UTC")
+
+	const typed = classify(
+		new CodexLimitError("Reconnecting... 1/5: 429 Too Many Requests"),
+	)
+	expect(typed.kind).toBe("usage_limit")
+	expect(typed.retry).toBe(false)
+	expect(typed.message).toContain("usage limit")
+})
+
+test("keeps stream disconnects and timeouts as transient connection errors", () => {
+	const failure = classify(new Error("stream disconnected before completion"))
+	expect(failure.kind).toBe("transient")
+	expect(failure.message).toContain("Lost the connection")
+	expect(failure.retry).toBe(true)
+})
+
+test("formats retry delays and retry step titles cleanly", () => {
+	expect(formatRetryDelay(5_000)).toBe("5s")
+	expect(formatRetryDelay(15_000)).toBe("15s")
+	expect(formatRetryDelay(120_000)).toBe("2m")
+	expect(formatRetryDelay(158_000)).toBe("2m 38s")
+
+	const rateLimit = classify(new Error("last status: 429 Too Many Requests"))
+	expect(retryStepTitle(rateLimit)).toBe(
+		"Rate limited (429) — retrying in 15s",
+	)
+	expect(
+		retryStepTitle(rateLimit, {
+			retrying: true,
+			attempt: 2,
+			maxAttempts: 2,
+		}),
+	).toBe("Rate limited (429) — retrying (2/2)")
+
+	const overloaded = classify(new Error("overloaded_error"))
+	expect(retryStepTitle(overloaded)).toBe(
+		"Model overloaded — retrying in 15s",
+	)
+
+	const contextFull = classify(new Error("context window exceeded"))
+	expect(retryStepTitle(contextFull)).toBe(
+		"Thread got too long — starting fresh and retrying",
+	)
+})
