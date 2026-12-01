@@ -1138,3 +1138,382 @@ test("scheduled tasks include attribution by default and omit it when opted out"
 		learnSpy.mockRestore()
 	}
 })
+
+test("surfaces a visible retry step on transient failures and cancels retry wait on Stop", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	let retrying!: () => void
+	const waitingToRetry = new Promise<void>(resolve => {
+		retrying = resolve
+	})
+	const steps: Parameters<replies.Reply["step"]>[0][] = []
+	const reply = {
+		ts: "9.001",
+		streaming: true,
+		step: mock((step: Parameters<replies.Reply["step"]>[0]) => {
+			steps.push(step)
+			if (step.notice && step.status === "in_progress") retrying()
+		}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const run = spyOn(agents, "runTurn").mockRejectedValue(
+		new Error("exceeded retry limit, last status: 429 Too Many Requests"),
+	)
+	extraSpies.push(
+		run,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "research this lead",
+			transcript: "research this lead",
+			attachments: [],
+			linked: [],
+			place: "DM",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		let onStop!: (args: unknown) => Promise<void>
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({})) },
+		}
+		const app = {
+			event: (name: string, handler: typeof onStop) => {
+				if (name === "agent_session_stopped") onStop = handler
+			},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		const ts = `1793000000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_RETRY_STOP",
+				channel_type: "im",
+				user: userId,
+				text: "research this lead",
+				ts,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await waitingToRetry
+		expect(steps[0]).toEqual(
+			expect.objectContaining({
+				id: "turn-retry-1",
+				title: "Rate limited (429) — retrying in 15s",
+				status: "in_progress",
+				notice: true,
+			}),
+		)
+		const startedAt = Date.now()
+		await onStop({
+			event: { channel: "D_RETRY_STOP", thread_ts: ts, user: userId },
+			client: {
+				chat: { postEphemeral: mock(async () => ({ ok: true })) },
+			},
+		})
+		await done
+		// Must abort the 15s backoff immediately rather than waiting it out.
+		expect(Date.now() - startedAt).toBeLessThan(2_000)
+		expect(reply.cancel).toHaveBeenCalledTimes(1)
+		expect(run).toHaveBeenCalledTimes(1)
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("retry notices stay silent on untagged group messages that skip and do not count as work steps", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	const reply = {
+		ts: "10.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const run = spyOn(agents, "runTurn").mockImplementation(
+		async ({ onStep }) => {
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "in_progress",
+				notice: true,
+			})
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "complete",
+				notice: true,
+			})
+			return {
+				threadId: "codex-thread-quiet",
+				text: context.SKIP,
+				files: [],
+				skipped: [],
+			}
+		},
+	)
+	extraSpies.push(
+		run,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "sounds good",
+			transcript: "sounds good",
+			attachments: [],
+			linked: [],
+			place: "#general",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		const apiCall = mock(async () => ({ ok: true }))
+		const threadTs = `1793100000.${String(++sequence).padStart(6, "0")}`
+		const ts = `1793100001.${String(sequence).padStart(6, "0")}`
+		const client = {
+			apiCall,
+			reactions: { add: mock(async () => ({})) },
+			conversations: {
+				replies: mock(async () => ({
+					messages: [
+						{
+							ts: threadTs,
+							user: userId,
+							text: `<@${botUserId}> pull numbers`,
+						},
+						{
+							ts: `${threadTs}1`,
+							thread_ts: threadTs,
+							user: botUserId,
+							text: "Here they are",
+						},
+						{
+							ts: `${threadTs}2`,
+							thread_ts: threadTs,
+							user: "U_OTHER",
+							text: "thanks",
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			event: () => {},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		context.recognizeOwnMessages("B_LADDU", botUserId)
+		await onMessage({
+			message: {
+				channel: "C_QUIET_RETRY",
+				channel_type: "channel",
+				user: userId,
+				text: "sounds good",
+				ts,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await done
+		expect(reply.step).not.toHaveBeenCalled()
+		expect(apiCall).not.toHaveBeenCalled()
+		expect(reply.discard).toHaveBeenCalledTimes(1)
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("turn retry surfaces waiting and retrying steps and settles them on recovery", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	const steps: Parameters<replies.Reply["step"]>[0][] = []
+	const reply = {
+		ts: "11.001",
+		streaming: true,
+		step: mock((step: Parameters<replies.Reply["step"]>[0]) => {
+			steps.push(step)
+		}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	let calls = 0
+	const run = spyOn(agents, "runTurn").mockImplementation(
+		async ({ onStep }) => {
+			calls++
+			if (calls === 1) throw new Error("context window exceeded")
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "in_progress",
+				notice: true,
+			})
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "complete",
+				notice: true,
+			})
+			return {
+				threadId: "codex-thread-recovered",
+				text: "Recovered cleanly.",
+				files: [],
+				skipped: [],
+			}
+		},
+	)
+	extraSpies.push(
+		run,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "summarize",
+			transcript: "summarize",
+			attachments: [],
+			linked: [],
+			place: "DM",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({})) },
+		}
+		const app = {
+			event: () => {},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		const ts = `1793200000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_RECOVER",
+				channel_type: "im",
+				user: userId,
+				text: "summarize",
+				ts,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await done
+		expect(run).toHaveBeenCalledTimes(2)
+		expect(steps).toEqual([
+			expect.objectContaining({
+				id: "turn-retry-1",
+				title: "Thread got too long — starting fresh and retrying",
+				status: "in_progress",
+				notice: true,
+			}),
+			expect.objectContaining({
+				id: "turn-retry-1",
+				title: "Thread got too long — starting fresh and retrying (2/2)",
+				status: "in_progress",
+				notice: true,
+			}),
+			expect.objectContaining({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "in_progress",
+				notice: true,
+			}),
+			expect.objectContaining({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5",
+				status: "complete",
+				notice: true,
+			}),
+			expect.objectContaining({
+				id: "turn-retry-1",
+				title: "Thread got too long — starting fresh and retrying (2/2)",
+				status: "complete",
+				notice: true,
+			}),
+		])
+		expect(reply.finish).toHaveBeenCalledWith("Recovered cleanly.", "Codex")
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})

@@ -20,6 +20,7 @@ import {
 	classify,
 	clearUsagePause,
 	pauseForUsageLimit,
+	retryStepTitle,
 	usagePause,
 	type Failure,
 } from "../agent/errors"
@@ -100,6 +101,23 @@ const DEDUPE_MS = 10 * 60 * 1000
 /** A turn is tried at most this many times when its failure is worth retrying (see errors.ts). */
 const MAX_ATTEMPTS = 2
 const agentSessions = new AgentSessions()
+
+/** Waits `ms`, rejecting immediately if `signal` aborts (e.g. user clicked Stop during retry backoff). */
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(signal.reason)
+	if (ms <= 0) return Promise.resolve()
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer)
+			reject(signal.reason)
+		}
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort)
+			resolve()
+		}, ms)
+		signal.addEventListener("abort", onAbort, { once: true })
+	})
+}
 
 /** A turn that failed for good, already classified and logged. */
 class TurnFailed extends Error {
@@ -288,7 +306,19 @@ async function handle(
 			// first time ever, a note saying where it is).
 			let linkSent = false
 			let subturnSteps = 0
+			let activeTurnRetry: { id: string; title: string } | null = null
+			const clearTurnRetry = () => {
+				if (!activeTurnRetry) return
+				notifyStep({
+					id: activeTurnRetry.id,
+					title: activeTurnRetry.title,
+					status: "complete",
+					notice: true,
+				})
+				activeTurnRetry = null
+			}
 			const notifyStep = (step: Step) => {
+				if (step.notice && quiet && !started) return
 				if (!started) {
 					started = true
 					agent.start(as).catch(() => {})
@@ -308,7 +338,10 @@ async function handle(
 				)
 			}
 			const onStep = (step: Step) => {
-				subturnSteps++
+				if (!step.notice) {
+					clearTurnRetry()
+					subturnSteps++
+				}
 				notifyStep(step)
 			}
 			const personal = await configFor(config, user)
@@ -375,6 +408,7 @@ async function handle(
 						},
 					})
 					if (personal.agent === "codex") clearUsagePause(user)
+					clearTurnRetry()
 					break
 				} catch (error) {
 					if (agent.signal.aborted) throw error
@@ -389,7 +423,31 @@ async function handle(
 					}
 					if (!failure.retry || attempt >= MAX_ATTEMPTS)
 						throw new TurnFailed(failure)
-					await Bun.sleep(failure.retryAfterMs)
+					const retryId = `turn-retry-${attempt}`
+					const waitingTitle = retryStepTitle(failure)
+					const detail =
+						error instanceof Error ? error.message : String(error)
+					activeTurnRetry = { id: retryId, title: waitingTitle }
+					notifyStep({
+						id: retryId,
+						title: waitingTitle,
+						status: "in_progress",
+						details: detail,
+						notice: true,
+					})
+					await sleepWithSignal(failure.retryAfterMs, agent.signal)
+					const retryingTitle = retryStepTitle(failure, {
+						retrying: true,
+						attempt: attempt + 1,
+						maxAttempts: MAX_ATTEMPTS,
+					})
+					activeTurnRetry = { id: retryId, title: retryingTitle }
+					notifyStep({
+						id: retryId,
+						title: retryingTitle,
+						status: "in_progress",
+						notice: true,
+					})
 				}
 			}
 			// If the agent stopped mid-task with unfinished to-dos or self-reported incomplete work
@@ -450,6 +508,7 @@ async function handle(
 									steering.delete(key)
 							},
 						})
+						clearTurnRetry()
 						break
 					} catch (error) {
 						if (agent.signal.aborted) throw error
@@ -465,7 +524,36 @@ async function handle(
 						}
 						if (!failure.retry || attempt >= MAX_ATTEMPTS)
 							throw new TurnFailed(failure)
-						await Bun.sleep(failure.retryAfterMs)
+						const retryId = `continue-${continuations + 1}-retry-${attempt}`
+						const waitingTitle = retryStepTitle(failure)
+						const detail =
+							error instanceof Error
+								? error.message
+								: String(error)
+						activeTurnRetry = { id: retryId, title: waitingTitle }
+						notifyStep({
+							id: retryId,
+							title: waitingTitle,
+							status: "in_progress",
+							details: detail,
+							notice: true,
+						})
+						await sleepWithSignal(
+							failure.retryAfterMs,
+							agent.signal,
+						)
+						const retryingTitle = retryStepTitle(failure, {
+							retrying: true,
+							attempt: attempt + 1,
+							maxAttempts: MAX_ATTEMPTS,
+						})
+						activeTurnRetry = { id: retryId, title: retryingTitle }
+						notifyStep({
+							id: retryId,
+							title: retryingTitle,
+							status: "in_progress",
+							notice: true,
+						})
 					}
 				}
 				notifyStep({
@@ -1175,8 +1263,8 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 					scheduled: true,
 				},
 				onAttribution,
-				onStep: () => {
-					subturnSteps++
+				onStep: step => {
+					if (!step.notice) subturnSteps++
 				},
 			})
 			if (personal.agent === "codex") clearUsagePause(user)
@@ -1207,8 +1295,8 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 						scheduled: true,
 					},
 					onAttribution,
-					onStep: () => {
-						subturnSteps++
+					onStep: step => {
+						if (!step.notice) subturnSteps++
 					},
 				})
 				const resolved = resolveContinuationFiles(previous, next, {

@@ -24,7 +24,7 @@ import {
 	ensureContainer,
 	stopRun,
 } from "./containers"
-import { ClaudeLimitError, NotSignedInError } from "./errors"
+import { ClaudeLimitError, formatRetryDelay, NotSignedInError } from "./errors"
 import { stepTracker, type AgentItem, type Todos } from "./steps"
 import { runTool } from "./tools"
 import {
@@ -428,6 +428,11 @@ type ClaudeEvent = {
 	parent_tool_use_id?: string | null
 	/** Why an assistant message is an error instead (authentication_failed, rate_limit…). */
 	error?: string
+	/** Retry details on `system` / `api_retry` events. */
+	attempt?: number
+	max_retries?: number
+	retry_delay_ms?: number
+	error_status?: number | null
 	/** Model reported on system init events. */
 	model?: string
 	message?: { content?: ContentBlock[] | string; model?: string }
@@ -450,6 +455,41 @@ type ContentBlock = {
 	tool_use_id?: string
 	is_error?: boolean
 	content?: unknown
+}
+
+/** Plain-language Slack step notice for a Claude Code `system` / `api_retry` event. */
+export function claudeRetryNotice(event: {
+	attempt?: number
+	max_retries?: number
+	retry_delay_ms?: number
+	error_status?: number | null
+	error?: string
+}): { title: string; details?: string } {
+	const status = event.error_status ?? undefined
+	const kind = event.error?.trim() || ""
+	let reason: string
+	if (status === 429 || /rate[_ ]?limit/i.test(kind))
+		reason = status === 429 ? "Rate limited (429)" : "Rate limited"
+	else if (status === 529 || status === 503 || /overload/i.test(kind))
+		reason = "Model overloaded"
+	else if (status !== undefined && status >= 500)
+		reason = `Model server error (${status})`
+	else reason = "Connection interrupted"
+	const count =
+		event.attempt && event.max_retries
+			? ` ${event.attempt}/${event.max_retries}`
+			: ""
+	const wait =
+		event.retry_delay_ms && event.retry_delay_ms >= 1000
+			? ` in ${formatRetryDelay(event.retry_delay_ms)}`
+			: ""
+	const title = `${reason} — retrying${count}${wait}`
+	const parts = [
+		status ? `HTTP ${status}` : "",
+		kind,
+		event.retry_delay_ms ? `retry_delay_ms=${event.retry_delay_ms}` : "",
+	].filter(Boolean)
+	return parts.length ? { title, details: parts.join(" · ") } : { title }
 }
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -612,11 +652,45 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 			}
 			options.onAttribution?.(attribution)
 		}
+		let activeRetry: { id: string; title: string } | null = null
+		let retrySequence = 0
+		const clearRetry = () => {
+			if (!activeRetry) return
+			options.onStep?.({
+				id: activeRetry.id,
+				title: activeRetry.title,
+				status: "complete",
+				notice: true,
+			})
+			activeRetry = null
+		}
 		for await (const event of events(proc.stdout)) {
 			if (event.session_id) sessionId = event.session_id
 			if (event.parent_tool_use_id) continue
-			if (event.type === "system" && event.model) updateModel(event.model)
+			if (event.type === "system") {
+				if (event.model) updateModel(event.model)
+				if (event.subtype === "api_retry") {
+					const notice = claudeRetryNotice(event)
+					console.warn(
+						`[claude] ${sessionId || turnId} retrying: ${notice.title}${notice.details ? ` (${notice.details})` : ""}`,
+					)
+					if (!activeRetry)
+						activeRetry = {
+							id: `claude-retry-${++retrySequence}`,
+							title: notice.title,
+						}
+					else activeRetry.title = notice.title
+					options.onStep?.({
+						id: activeRetry.id,
+						title: notice.title,
+						status: "in_progress",
+						details: notice.details,
+						notice: true,
+					})
+				}
+			}
 			if (event.type === "assistant") {
+				clearRetry()
 				if (event.message?.model) updateModel(event.message.model)
 				if (event.error) failure = event.error
 				for (const block of blocks(event))
@@ -627,6 +701,7 @@ export async function runClaudeTurn(options: TurnOptions): Promise<TurnResult> {
 				for (const block of blocks(event))
 					if (block.type === "tool_result") tools.end(block)
 			} else if (event.type === "result") {
+				if (!event.is_error) clearRetry()
 				for (const uuid of event.user_message_uuids ?? [])
 					waiting.delete(uuid)
 				result = event
