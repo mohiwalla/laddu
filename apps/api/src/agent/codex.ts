@@ -16,8 +16,8 @@ import {
 	stopRun,
 } from "./containers"
 import { AppServer, asThreadItem } from "./app-server"
-import { CodexLimitError, NotSignedInError } from "./errors"
-import { stepTracker } from "./steps"
+import { CodexLimitError, formatRetryDelay, NotSignedInError } from "./errors"
+import { stepTracker, type Step } from "./steps"
 import { runTool } from "./tools"
 import {
 	childEnv,
@@ -222,8 +222,65 @@ export function isCodexUsageLimit(
 	return !!text && /usage limit/i.test(text)
 }
 
-/** Plain-language Slack step notice for a Codex `error` notification with `willRetry: true`. */
-export function codexRetryNotice(error: CodexErrorPayload | null | undefined): {
+/** Parsed retry line from Codex's `codex_core::responses_retry` stderr log. */
+export type CodexRetryLog = {
+	attempt?: string
+	delayMs?: number
+	turnId?: string
+	error?: string
+}
+
+const ANSI_ESCAPE = new RegExp("\\u001b\\[[0-9;]*[A-Za-z]", "g")
+
+/**
+ * Parses a `codex_core::responses_retry` warning line from `codex app-server` stderr.
+ * Codex suppresses the JSON-RPC `error` notification on WebSocket retry 1/5, so stderr is the
+ * only live signal during a multi-minute first Retry-After backoff (and also carries the exact
+ * wait duration).
+ */
+export function parseCodexRetryLog(line: string): CodexRetryLog | null {
+	const clean = line.replace(ANSI_ESCAPE, "")
+	if (!clean.includes("codex_core::responses_retry:")) return null
+	const parenAttempt = clean.match(
+		/retrying sampling request\s*\((\d+\/\d+)(?:\s+in\s+(\d+(?:\.\d+)?)(ms|s|µs|us|ns))?\)/i,
+	)
+	const retries = clean.match(/\bretries=(\d+)/)?.[1]
+	const maxRetries = clean.match(/\bmax_retries=(\d+)/)?.[1]
+	const attempt =
+		parenAttempt?.[1] ??
+		(retries && maxRetries ? `${retries}/${maxRetries}` : undefined)
+	if (!parenAttempt && !attempt) return null
+
+	let delayMs: number | undefined
+	if (parenAttempt?.[2] && parenAttempt[3]) {
+		const value = Number(parenAttempt[2])
+		const unit = parenAttempt[3].toLowerCase()
+		if (Number.isFinite(value)) {
+			if (unit === "s") delayMs = Math.round(value * 1000)
+			else if (unit === "ms") delayMs = Math.round(value)
+			else delayMs = 0
+		}
+	}
+	const turnId = clean.match(/\bturn_id=([^\s]+)/)?.[1]
+	const error =
+		clean.match(/\bsampling_error=(.+)$/)?.[1]?.trim() || undefined
+	return {
+		...(attempt ? { attempt } : {}),
+		...(delayMs !== undefined ? { delayMs } : {}),
+		...(turnId ? { turnId } : {}),
+		...(error ? { error } : {}),
+	}
+}
+
+/** Extracts `"1/5"`-style attempt counts from a Codex error payload. */
+const codexRetryAttempt = (error: CodexErrorPayload | null | undefined) =>
+	error?.message?.match(/\b(\d+\/\d+)\b/)?.[1]
+
+/** Plain-language Slack step notice for a Codex retry (`error` notification or stderr log). */
+export function codexRetryNotice(
+	error: CodexErrorPayload | null | undefined,
+	options?: { delayMs?: number },
+): {
 	title: string
 	details?: string
 } {
@@ -234,7 +291,7 @@ export function codexRetryNotice(error: CodexErrorPayload | null | undefined): {
 	const statusMatch = combined.match(/\b(429|5\d\d)\b/)?.[1]
 	const httpStatus =
 		httpStatusCode ?? (statusMatch ? Number(statusMatch) : undefined)
-	const attempt = message.match(/\b(\d+\/\d+)\b/)?.[1]
+	const attempt = codexRetryAttempt(error)
 
 	let reason: string
 	if (
@@ -278,11 +335,89 @@ export function codexRetryNotice(error: CodexErrorPayload | null | undefined): {
 		reason = first || "Temporary model error"
 	}
 
-	const title = `${reason} — retrying${attempt ? ` ${attempt}` : ""}`
+	const wait =
+		options?.delayMs && options.delayMs >= 1000
+			? ` in ${formatRetryDelay(options.delayMs)}`
+			: ""
+	const title = `${reason} — retrying${attempt ? ` ${attempt}` : ""}${wait}`
 	const details =
 		additional ||
 		(message && !/^reconnecting\b/i.test(message) ? message : undefined)
 	return details ? { title, details } : { title }
+}
+
+/**
+ * Tracks a turn's live retry notice across both Codex's JSON-RPC `error` notifications and its
+ * `codex_core::responses_retry` stderr logs, keeping the richer wait-time title without duplicate
+ * Slack updates or logs when both channels report the same attempt.
+ */
+export function codexRetryTracker(
+	turnId: string,
+	onStep?: (step: Step) => void,
+	onLog?: (notice: { title: string; details?: string }) => void,
+) {
+	let active: {
+		id: string
+		title: string
+		attempt?: string
+		hasDelay: boolean
+	} | null = null
+	let sequence = 0
+
+	const report = (
+		notice: { title: string; details?: string },
+		meta?: { attempt?: string; delayMs?: number },
+	) => {
+		const hasDelay = (meta?.delayMs ?? 0) >= 1000
+		if (active && meta?.attempt && active.attempt === meta.attempt) {
+			if (active.hasDelay || !hasDelay) return
+			active.title = notice.title
+			active.hasDelay = true
+			onLog?.(notice)
+			onStep?.({
+				id: active.id,
+				title: notice.title,
+				status: "in_progress",
+				details: notice.details,
+				notice: true,
+			})
+			return
+		}
+		if (active && !meta?.attempt && active.title === notice.title) return
+		if (!active)
+			active = {
+				id: `codex-retry-${turnId}-${++sequence}`,
+				title: notice.title,
+				attempt: meta?.attempt,
+				hasDelay,
+			}
+		else {
+			active.title = notice.title
+			active.attempt = meta?.attempt
+			active.hasDelay = hasDelay
+		}
+		onLog?.(notice)
+		onStep?.({
+			id: active.id,
+			title: notice.title,
+			status: "in_progress",
+			details: notice.details,
+			notice: true,
+		})
+	}
+
+	const clear = () => {
+		if (!active) return
+		onStep?.({
+			id: active.id,
+			title: active.title,
+			status: "complete",
+			notice: true,
+		})
+		active = null
+	}
+
+	return { report, clear }
 }
 
 /** Whether a Codex thread's reported `serviceTier` is fast mode ("priority" or "fast"). */
@@ -349,18 +484,12 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 	let threadId = options.threadId ?? null
 	let activeTurn: string | null = null
 	let finished = false
-	let activeRetry: { id: string; title: string } | null = null
-	let retrySequence = 0
-	const clearRetry = () => {
-		if (!activeRetry) return
-		options.onStep?.({
-			id: activeRetry.id,
-			title: activeRetry.title,
-			status: "complete",
-			notice: true,
-		})
-		activeRetry = null
-	}
+	const retries = codexRetryTracker(turnId, options.onStep, notice => {
+		console.warn(
+			`[codex] ${threadId ?? turnId} retrying: ${notice.title}${notice.details ? ` (${notice.details})` : ""}`,
+		)
+	})
+	let unlistenStderr: (() => void) | undefined
 	// Stopping: ask Codex to end the turn (it reports it as interrupted), then end the process.
 	let stopping: Promise<void> | undefined
 	const onAbort = () => {
@@ -434,6 +563,26 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 		let lastError: string | null = null
 		let lastUsageLimit = false
 		// Subscribed before the turn starts, so no event is missed.
+		unlistenStderr = server.listenStderr(line => {
+			if (finished) return
+			const parsed = parseCodexRetryLog(line)
+			if (!parsed) return
+			if (parsed.turnId && activeTurn && parsed.turnId !== activeTurn)
+				return
+			const notice = codexRetryNotice(
+				{
+					message: parsed.attempt
+						? `Reconnecting... ${parsed.attempt}`
+						: "Reconnecting...",
+					additionalDetails: parsed.error ?? null,
+				},
+				{ delayMs: parsed.delayMs },
+			)
+			retries.report(notice, {
+				attempt: parsed.attempt,
+				delayMs: parsed.delayMs,
+			})
+		})
 		const outcome = new Promise<{
 			status: string
 			error: string | null
@@ -449,7 +598,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 					case "item/started":
 					case "item/completed": {
 						const raw = params.item as Record<string, unknown>
-						if (raw?.type !== "userMessage") clearRetry()
+						if (raw?.type !== "userMessage") retries.clear()
 						const item = asThreadItem(raw)
 						if (!item) return
 						// The last message is the answer; earlier ones are notes before actions (see steps.ts).
@@ -462,7 +611,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 						return
 					}
 					case "turn/plan/updated": {
-						clearRetry()
+						retries.clear()
 						const plan =
 							(params.plan as
 								| { step: string; status: string }[]
@@ -516,22 +665,8 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 								usageLimit: true,
 							})
 						} else {
-							const notice = codexRetryNotice(err)
-							console.warn(
-								`[codex] ${threadId} retrying: ${notice.title}${notice.details ? ` (${notice.details})` : ""}`,
-							)
-							if (!activeRetry)
-								activeRetry = {
-									id: `codex-retry-${turnId}-${++retrySequence}`,
-									title: notice.title,
-								}
-							else activeRetry.title = notice.title
-							options.onStep?.({
-								id: activeRetry.id,
-								title: notice.title,
-								status: "in_progress",
-								details: notice.details,
-								notice: true,
+							retries.report(codexRetryNotice(err), {
+								attempt: codexRetryAttempt(err),
 							})
 						}
 						return
@@ -543,7 +678,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 							error: CodexErrorPayload | null
 						}
 						if (activeTurn && turn.id !== activeTurn) return
-						if (turn.status === "completed") clearRetry()
+						if (turn.status === "completed") retries.clear()
 						resolve({
 							status: turn.status,
 							error: codexErrorText(turn.error),
@@ -624,7 +759,8 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			attribution,
 		}
 	} finally {
-		clearRetry()
+		unlistenStderr?.()
+		retries.clear()
 		finished = true
 		options.onSteerable?.(null)
 		options.signal?.removeEventListener("abort", onAbort)

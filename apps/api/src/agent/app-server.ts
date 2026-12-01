@@ -24,6 +24,7 @@ export class AppServer {
 		{ resolve: (result: unknown) => void; reject: (error: Error) => void }
 	>()
 	private listeners = new Set<(notification: Notification) => void>()
+	private stderrListeners = new Set<(line: string) => void>()
 	private stderr = ""
 	/** Resolves when the process ends; pending requests fail then. */
 	readonly exited: Promise<number>
@@ -36,8 +37,10 @@ export class AppServer {
 			stderr: "pipe",
 		})
 		void this.readLines()
-		void this.readStderr()
-		this.exited = this.child.exited.then(code => {
+		const stderrDone = this.readStderr()
+		this.exited = this.child.exited.then(async code => {
+			// Give the stderr reader a moment to drain the final chunk without blocking on grandchildren.
+			await Promise.race([stderrDone, Bun.sleep(200)])
 			const error = new Error(
 				`Codex app-server exited (${code})${this.stderr ? `: ${this.stderr.trim().split("\n").slice(-5).join("\n")}` : ""}`,
 			)
@@ -69,6 +72,12 @@ export class AppServer {
 		return () => this.listeners.delete(listener)
 	}
 
+	/** Every stderr line; returns a function that stops listening. */
+	listenStderr(listener: (line: string) => void): () => void {
+		this.stderrListeners.add(listener)
+		return () => this.stderrListeners.delete(listener)
+	}
+
 	close() {
 		this.child.kill()
 	}
@@ -90,10 +99,27 @@ export class AppServer {
 	}
 
 	private async readStderr() {
+		let rest = ""
 		const decoder = new TextDecoder()
-		for await (const chunk of this.child.stderr)
+		const emit = (line: string) => {
+			const trimmed = line.replace(/\r$/, "")
+			if (!trimmed) return
+			for (const listener of this.stderrListeners) listener(trimmed)
+		}
+		for await (const chunk of this.child.stderr) {
+			const text = decoder.decode(chunk, { stream: true })
 			// Kept short: only the end matters, for the exit error.
-			this.stderr = (this.stderr + decoder.decode(chunk)).slice(-4000)
+			this.stderr = (this.stderr + text).slice(-4000)
+			rest += text
+			const lines = rest.split("\n")
+			rest = lines.pop() ?? ""
+			for (const line of lines) emit(line)
+		}
+		const tail = rest + decoder.decode()
+		if (tail) {
+			this.stderr = (this.stderr + tail).slice(-4000)
+			emit(tail)
+		}
 	}
 
 	private receive(line: string) {
@@ -112,7 +138,10 @@ export class AppServer {
 				result === undefined
 					? {
 							id: message.id,
-							error: { code: -32601, message: "not supported by laddu" },
+							error: {
+								code: -32601,
+								message: "not supported by laddu",
+							},
 						}
 					: { id: message.id, result },
 			)
@@ -188,14 +217,18 @@ export function asThreadItem(item: Record<string, unknown>): ThreadItem | null {
 				command: String(item.command ?? ""),
 				aggregated_output: String(item.aggregatedOutput ?? ""),
 				exit_code: (item.exitCode as number | null) ?? undefined,
-				status: status(item.status) as "in_progress" | "completed" | "failed",
+				status: status(item.status) as
+					"in_progress" | "completed" | "failed",
 			}
 		case "fileChange":
 			return {
 				id,
 				type: "file_change",
 				changes: (
-					(item.changes as { path: string; kind: { type: string } }[]) ?? []
+					(item.changes as {
+						path: string
+						kind: { type: string }
+					}[]) ?? []
 				).map(change => ({
 					path: change.path,
 					kind: change.kind.type as "add" | "delete" | "update",
@@ -209,7 +242,8 @@ export function asThreadItem(item: Record<string, unknown>): ThreadItem | null {
 				server: String(item.server ?? ""),
 				tool: String(item.tool ?? ""),
 				arguments: item.arguments,
-				status: status(item.status) as "in_progress" | "completed" | "failed",
+				status: status(item.status) as
+					"in_progress" | "completed" | "failed",
 			}
 		case "webSearch":
 			return { id, type: "web_search", query: String(item.query ?? "") }
