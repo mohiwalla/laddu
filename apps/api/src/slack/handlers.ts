@@ -337,10 +337,11 @@ async function handle(
 				suppressedNotices.clear()
 			}
 			const notifyStep = (step: Step) => {
+				if (step.notice && step.status !== "in_progress")
+					suppressedNotices.delete(step.id)
 				if (step.notice && quiet && !started) {
 					if (step.status === "in_progress")
 						suppressedNotices.set(step.id, step)
-					else suppressedNotices.delete(step.id)
 					return
 				}
 				if (!started) {

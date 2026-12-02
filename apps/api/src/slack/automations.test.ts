@@ -259,6 +259,13 @@ test("user and topLevelOnly filters drop non-matching authors and thread replies
 			topLevelOnly: true,
 		}),
 	).rejects.toThrow("message events")
+	await expect(
+		filtered.manage(owner, {
+			...welcome,
+			event: "message",
+			user: "<@>",
+		}),
+	).rejects.toThrow("Slack user ID")
 
 	// Other author top-level message and thread reply from Yash must be dropped before users.info or queueing.
 	await filtered.receive(owner.teamId, "other-author", {

@@ -173,7 +173,10 @@ export class SlackAutomations {
 						.replace(/^<@([^|>]+)(?:\|[^>]*)?>$/, "$1")
 						.trim()
 				: undefined
-		if (input.user !== undefined && !ruleUser)
+		if (
+			input.user !== undefined &&
+			(!ruleUser || !/^[UW][A-Z0-9_]+$/.test(ruleUser))
+		)
 			throw new SlackToolError("user must be a Slack user ID.")
 		if (
 			input.topLevelOnly !== undefined &&
