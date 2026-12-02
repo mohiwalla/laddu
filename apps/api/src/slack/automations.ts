@@ -33,6 +33,7 @@ type Event = {
 	channel?: string
 	user: string
 	ts?: string
+	threadTs?: string
 	text?: string
 	reaction?: string
 	file?: string
@@ -43,6 +44,8 @@ type Rule = Person & {
 	name: string
 	event: RuleEvent
 	channel: string
+	user?: string
+	topLevelOnly?: boolean
 	contains?: string
 	reaction?: string
 	domain?: string
@@ -154,7 +157,7 @@ export class SlackAutomations {
 			throw new SlackToolError(
 				"Action must be message, task or reaction.",
 			)
-		for (const key of ["contains", "reaction", "domain", "name"])
+		for (const key of ["contains", "reaction", "domain", "name", "user"])
 			if (
 				input[key] !== undefined &&
 				(typeof input[key] !== "string" ||
@@ -163,6 +166,24 @@ export class SlackAutomations {
 				throw new SlackToolError(
 					`${key} must be a string of at most 200 characters.`,
 				)
+		const ruleUser =
+			typeof input.user === "string"
+				? input.user
+						.trim()
+						.replace(/^<@([^|>]+)(?:\|[^>]*)?>$/, "$1")
+						.trim()
+				: undefined
+		if (input.user !== undefined && !ruleUser)
+			throw new SlackToolError("user must be a Slack user ID.")
+		if (
+			input.topLevelOnly !== undefined &&
+			typeof input.topLevelOnly !== "boolean"
+		)
+			throw new SlackToolError("topLevelOnly must be true or false.")
+		if (input.topLevelOnly && input.event !== "message")
+			throw new SlackToolError(
+				"topLevelOnly only applies to message events.",
+			)
 		if (input.action === "reaction" && !/^[a-z0-9_+\-]+$/.test(input.text))
 			throw new SlackToolError(
 				"Give an emoji name for a reaction action.",
@@ -199,6 +220,8 @@ export class SlackAutomations {
 					: `${input.event} in ${channel}`,
 			enabled: true,
 			createdAt: new Date().toISOString(),
+			...(ruleUser ? { user: ruleUser } : {}),
+			...(input.topLevelOnly ? { topLevelOnly: true } : {}),
 			...(typeof input.contains === "string"
 				? { contains: input.contains }
 				: {}),
@@ -220,6 +243,8 @@ export class SlackAutomations {
 						existing.channel === channel &&
 						existing.action === rule.action &&
 						existing.text === rule.text &&
+						existing.user === rule.user &&
+						existing.topLevelOnly === rule.topLevelOnly &&
 						existing.contains === rule.contains &&
 						existing.reaction === rule.reaction &&
 						existing.domain === rule.domain,
@@ -236,16 +261,6 @@ export class SlackAutomations {
 		raw: Record<string, unknown>,
 	) {
 		if (!ruleEvents.includes(raw.type as RuleEvent) || !eventId) return
-		await this.chain
-		if (
-			!(await this.read()).rules.some(
-				rule =>
-					rule.enabled &&
-					rule.teamId === teamId &&
-					rule.event === raw.type,
-			)
-		)
-			return
 		if (
 			raw.type === "message" &&
 			((raw.subtype !== undefined && raw.subtype !== "file_share") ||
@@ -268,6 +283,32 @@ export class SlackAutomations {
 			"channel_archive",
 		].includes(String(raw.type))
 		if ((!user && !systemEvent) || user === this.botUserId) return
+		const channel = object(raw.item)
+			? raw.item.channel
+			: object(raw.channel)
+				? raw.channel.id
+				: (raw.channel ?? raw.channel_id)
+		const ts = object(raw.item) ? raw.item.ts : (raw.message_ts ?? raw.ts)
+		const threadTs =
+			typeof raw.thread_ts === "string" ? raw.thread_ts : undefined
+		const isThreadReply =
+			threadTs !== undefined && typeof ts === "string" && threadTs !== ts
+		await this.chain
+		if (
+			!(await this.read()).rules.some(
+				rule =>
+					rule.enabled &&
+					rule.teamId === teamId &&
+					rule.event === raw.type &&
+					(["team_join", "channel_created"].includes(
+						String(raw.type),
+					) ||
+						rule.channel === channel) &&
+					(!rule.user || rule.user === user) &&
+					!(rule.topLevelOnly && isThreadReply),
+			)
+		)
+			return
 		// Bots and app-generated messages cannot create automation loops.
 		if (user) {
 			const profile = await this.client.users.info({ user })
@@ -279,12 +320,6 @@ export class SlackAutomations {
 			)
 				return
 		}
-		const channel = object(raw.item)
-			? raw.item.channel
-			: object(raw.channel)
-				? raw.channel.id
-				: (raw.channel ?? raw.channel_id)
-		const ts = object(raw.item) ? raw.item.ts : (raw.message_ts ?? raw.ts)
 		const event: Event = {
 			type: raw.type as RuleEvent,
 			id: eventId,
@@ -292,6 +327,7 @@ export class SlackAutomations {
 			user,
 			...(typeof channel === "string" ? { channel } : {}),
 			...(typeof ts === "string" ? { ts } : {}),
+			...(threadTs ? { threadTs } : {}),
 			...(typeof raw.text === "string"
 				? { text: raw.text.slice(0, 8000) }
 				: {}),
@@ -327,6 +363,13 @@ export class SlackAutomations {
 					rule.event !== event.type ||
 					(!["team_join", "channel_created"].includes(event.type) &&
 						rule.channel !== event.channel)
+				)
+					continue
+				if (rule.user && rule.user !== event.user) continue
+				if (
+					rule.topLevelOnly &&
+					event.threadTs &&
+					event.threadTs !== event.ts
 				)
 					continue
 				if (
@@ -465,6 +508,7 @@ export class SlackAutomations {
 							)[key],
 						),
 				)
+				const replyThread = event.threadTs ?? event.ts
 				if (rule.action === "message")
 					await this.client.apiCall("chat.postMessage", {
 						channel:
@@ -472,7 +516,7 @@ export class SlackAutomations {
 								? rule.userId
 								: rule.channel,
 						text: text.slice(0, 40_000),
-						...(event.ts ? { thread_ts: event.ts } : {}),
+						...(replyThread ? { thread_ts: replyThread } : {}),
 						client_msg_id: delivery.id,
 						unfurl_links: false,
 						unfurl_media: false,
@@ -506,11 +550,11 @@ export class SlackAutomations {
 						post:
 							event.type === "channel_archive"
 								? "dm"
-								: event.ts
+								: replyThread
 									? "thread"
 									: "channel",
 						channel: rule.channel,
-						threadTs: event.ts ?? "",
+						threadTs: replyThread ?? "",
 						createdAt: rule.createdAt,
 						failures: 99,
 					})

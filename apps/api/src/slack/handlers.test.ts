@@ -1517,3 +1517,198 @@ test("turn retry surfaces waiting and retrying steps and settles them on recover
 		for (const spy of extraSpies) spy.mockRestore()
 	}
 })
+
+test("explicit @mention steered into a quiet group turn promotes status and surfaces suppressed retry notices", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	let steerableReady!: () => void
+	const waitingSteerable = new Promise<void>(resolve => {
+		steerableReady = resolve
+	})
+	let releaseTurn!: () => void
+	const holdTurn = new Promise<void>(resolve => {
+		releaseTurn = resolve
+	})
+	const steps: Parameters<replies.Reply["step"]>[0][] = []
+	const reply = {
+		ts: "12.001",
+		streaming: true,
+		step: mock((step: Parameters<replies.Reply["step"]>[0]) => {
+			steps.push(step)
+		}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const steerCalls: string[] = []
+	const run = spyOn(agents, "runTurn").mockImplementation(
+		async ({ onStep, onSteerable }) => {
+			onSteerable?.(async text => {
+				steerCalls.push(text)
+				return true
+			})
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5 in 4m 41s",
+				status: "in_progress",
+				details:
+					"exceeded retry limit, last status: 429 Too Many Requests",
+				notice: true,
+			})
+			steerableReady()
+			await holdTurn
+			onStep?.({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5 in 4m 41s",
+				status: "complete",
+				notice: true,
+			})
+			onSteerable?.(null)
+			return {
+				threadId: "codex-thread-promoted",
+				text: "Here is your WhatsApp draft.",
+				files: [],
+				skipped: [],
+			}
+		},
+	)
+	extraSpies.push(
+		run,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "draft me message",
+			transcript: "draft me message",
+			attachments: [],
+			linked: [],
+			place: "#pipeline",
+		}),
+		spyOn(context, "steerInput").mockResolvedValue({
+			text: "New message from Kamal: @you",
+			attachments: [],
+			line: "Kamal: @you",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		let onMention!: (args: unknown) => Promise<void>
+		const apiCall = mock(async () => ({ ok: true }))
+		const reactAdd = mock(async () => ({ ok: true }))
+		const threadTs = `1793300000.${String(++sequence).padStart(6, "0")}`
+		const firstTs = `1793300001.${String(sequence).padStart(6, "0")}`
+		const mentionTs = `1793300002.${String(sequence).padStart(6, "0")}`
+		const client = {
+			apiCall,
+			reactions: { add: reactAdd },
+			conversations: {
+				replies: mock(async () => ({
+					messages: [
+						{ ts: threadTs, user: "U_YASH", text: "Prospect post" },
+						{
+							ts: `${threadTs}1`,
+							thread_ts: threadTs,
+							user: botUserId,
+							text: "Verified match",
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			event: (name: string, handler: typeof onMention) => {
+				if (name === "app_mention") onMention = handler
+			},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		context.recognizeOwnMessages("B_LADDU", botUserId)
+
+		// 1. Untagged reply in a multi-person thread starts quiet and suppresses the 429 notice.
+		await onMessage({
+			message: {
+				channel: "C_PROMOTE",
+				channel_type: "channel",
+				user: userId,
+				text: "This number is on whatsapp, draft me message",
+				ts: firstTs,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await waitingSteerable
+		expect(apiCall).not.toHaveBeenCalled()
+		expect(steps).toEqual([])
+
+		// 2. Explicit @mention steers into the running quiet turn and immediately promotes it.
+		await onMention({
+			event: {
+				channel: "C_PROMOTE",
+				user: userId,
+				text: `<@${botUserId}>`,
+				ts: mentionTs,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await Bun.sleep(0)
+		expect(steerCalls).toHaveLength(1)
+		expect(steerCalls[0]).toContain("do not reply [SKIP]")
+		expect(apiCall).toHaveBeenCalledWith(
+			"agents.sessions.setStatus",
+			expect.objectContaining({
+				channel_id: "C_PROMOTE",
+				thread_ts: threadTs,
+				status: "processing",
+			}),
+		)
+		expect(steps).toEqual([
+			expect.objectContaining({
+				id: "codex-retry-1",
+				title: "Rate limited (429) — retrying 1/5 in 4m 41s",
+				status: "in_progress",
+				notice: true,
+			}),
+		])
+		expect(reactAdd).toHaveBeenCalledWith({
+			channel: "C_PROMOTE",
+			timestamp: mentionTs,
+			name: "eyes",
+		})
+
+		releaseTurn()
+		await done
+		expect(reply.finish).toHaveBeenCalledWith(
+			"Here is your WhatsApp draft.",
+			"Codex",
+		)
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})

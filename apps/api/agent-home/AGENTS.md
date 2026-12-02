@@ -210,7 +210,10 @@ and granted user scopes. `slack --help` lists the commands. JSON arguments accep
   Supported events: member_joined_channel, member_left_channel, team_join, message, reaction_added,
   reaction_removed, file_shared, channel_created, channel_rename, channel_archive, link_shared.
   Actions: message (saved template), reaction (emoji name), task (fresh turn as the rule owner).
-  Optional filters: contains, reaction, domain. Templates expand {user}, {channel}, {text}, {reaction},
+  Optional filters: user (Slack user ID, e.g. `"U123"`), topLevelOnly (`true` on `message` events to
+  skip thread replies), contains, reaction, domain. Always set `user` and `topLevelOnly` on the rule
+  when the person asks to watch one author or only new top-level posts so unrelated messages don't
+  spawn background turns. Templates expand {user}, {channel}, {text}, {reaction},
   {file}. Rules run only in a channel the owner and laddu can access. Up to 20 rules per person and
   20 deliveries per rule per hour. For team_join and channel_created, channel is the notification
   destination; other events filter that channel. Archive notifications go to the owner by DM.

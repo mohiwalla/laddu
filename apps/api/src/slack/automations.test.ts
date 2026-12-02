@@ -228,3 +228,106 @@ test("message filters and disabled rules suppress unrequested work", async () =>
 	await rules.tick()
 	expect(task).toHaveBeenCalledTimes(1)
 })
+
+test("user and topLevelOnly filters drop non-matching authors and thread replies before queueing", async () => {
+	const userInfo = mock(async ({ user }: { user: string }) => ({
+		user: { id: user, is_bot: user === "U_BOT" },
+	}))
+	const filteredClient = {
+		...client,
+		users: { info: userInfo },
+	} as unknown as SlackClient
+	const filtered = new SlackAutomations(filteredClient, "U_LADDU", {
+		file,
+		task,
+	})
+	const saved = (await filtered.manage(owner, {
+		...welcome,
+		event: "message",
+		user: "<@U_YASH>",
+		topLevelOnly: true,
+		action: "task",
+		text: "Research the prospect.",
+	})) as { user?: string; topLevelOnly?: boolean }
+	expect(saved.user).toBe("U_YASH")
+	expect(saved.topLevelOnly).toBe(true)
+
+	await expect(
+		filtered.manage(owner, {
+			...welcome,
+			event: "member_joined_channel",
+			topLevelOnly: true,
+		}),
+	).rejects.toThrow("message events")
+
+	// Other author top-level message and thread reply from Yash must be dropped before users.info or queueing.
+	await filtered.receive(owner.teamId, "other-author", {
+		type: "message",
+		channel: "C123",
+		user: "U_OWNER",
+		ts: "200.001",
+		text: "treg",
+	})
+	await filtered.receive(owner.teamId, "yash-reply", {
+		type: "message",
+		channel: "C123",
+		user: "U_YASH",
+		ts: "200.002",
+		thread_ts: "100.000",
+		text: "reply inside thread",
+	})
+	expect(userInfo).not.toHaveBeenCalled()
+	expect(await filtered.manage(owner, { operation: "history" })).toEqual([])
+
+	// Top-level message from Yash matches (both without thread_ts and with thread_ts === ts).
+	await filtered.receive(owner.teamId, "yash-top", {
+		type: "message",
+		channel: "C123",
+		user: "U_YASH",
+		ts: "200.003",
+		text: "Prospect name: Cory",
+	})
+	await filtered.receive(owner.teamId, "yash-parent", {
+		type: "message",
+		channel: "C123",
+		user: "U_YASH",
+		ts: "200.004",
+		thread_ts: "200.004",
+		text: "Prospect name: Ken",
+	})
+	await filtered.tick()
+	await filtered.tick()
+	expect(task).toHaveBeenCalledTimes(2)
+	expect(task.mock.calls[0]?.[0]).toMatchObject({
+		post: "thread",
+		threadTs: "200.003",
+	})
+	expect(task.mock.calls[1]?.[0]).toMatchObject({
+		post: "thread",
+		threadTs: "200.004",
+	})
+})
+
+test("thread replies without topLevelOnly keep threadTs and target the parent thread", async () => {
+	await rules.manage(owner, {
+		...welcome,
+		event: "message",
+		action: "task",
+		text: "Handle thread message.",
+	})
+	await rules.receive(owner.teamId, "thread-reply", {
+		type: "message",
+		channel: "C123",
+		user: "U_NEW",
+		ts: "300.002",
+		thread_ts: "300.001",
+		text: "follow up",
+	})
+	await rules.tick()
+	expect(task).toHaveBeenCalledTimes(1)
+	expect(task.mock.calls[0]?.[0]).toMatchObject({
+		post: "thread",
+		threadTs: "300.001",
+		task: expect.stringContaining('"threadTs":"300.001"'),
+	})
+})

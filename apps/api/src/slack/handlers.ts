@@ -149,7 +149,15 @@ type Steered = { seen: string; lines: string[] }
  * Turns running now that can take more input, by session (channel:thread:user): what the person
  * says in the thread meanwhile goes into the turn instead of waiting for it to end.
  */
-const steering = new Map<string, { steer: Steer; steered: Steered }>()
+const steering = new Map<
+	string,
+	{
+		steer: Steer
+		steered: Steered
+		promote: () => Promise<void>
+		isQuiet: () => boolean
+	}
+>()
 
 /**
  * Threads laddu has looked at, by channel:thread: whether it's part of each and who wrote there,
@@ -223,8 +231,8 @@ async function handle(
 	joinThread(trigger)
 	const threadTs = trigger.threadTs ?? trigger.ts
 	// Untagged in a thread with others: laddu may decide it isn't for it, so it shows nothing
-	// (no status, no reply, no errors) until it starts working on it.
-	const quiet = trigger.untagged === "group"
+	// (no status, no reply, no errors) until it starts working on it (or they explicitly address it).
+	let quiet = trigger.untagged === "group"
 	// Per user: each person in a shared thread has their own Codex thread, in their own container.
 	const key = sessionKey(trigger.channel, threadTs, trigger.userId)
 	// STOP ends this person's work in this thread (running and queued), nobody else's; their reply
@@ -307,6 +315,7 @@ async function handle(
 			let linkSent = false
 			let subturnSteps = 0
 			let activeTurnRetry: { id: string; title: string } | null = null
+			const suppressedNotices = new Map<string, Step>()
 			const clearTurnRetry = () => {
 				if (!activeTurnRetry) return
 				notifyStep({
@@ -317,10 +326,26 @@ async function handle(
 				})
 				activeTurnRetry = null
 			}
-			const notifyStep = (step: Step) => {
-				if (step.notice && quiet && !started) return
+			const promote = async () => {
+				if (!quiet) return
+				quiet = false
 				if (!started) {
 					started = true
+					await agent.start(as).catch(() => {})
+				}
+				for (const step of suppressedNotices.values()) reply!.step(step)
+				suppressedNotices.clear()
+			}
+			const notifyStep = (step: Step) => {
+				if (step.notice && quiet && !started) {
+					if (step.status === "in_progress")
+						suppressedNotices.set(step.id, step)
+					else suppressedNotices.delete(step.id)
+					return
+				}
+				if (!started) {
+					started = true
+					suppressedNotices.clear()
 					agent.start(as).catch(() => {})
 				}
 				reply!.step(step)
@@ -402,7 +427,13 @@ async function handle(
 						onTodos: todos => reply!.todos(todos),
 						onAttribution,
 						onSteerable: steer => {
-							if (steer) steering.set(key, { steer, steered })
+							if (steer)
+								steering.set(key, {
+									steer,
+									steered,
+									promote,
+									isQuiet: () => quiet,
+								})
 							else if (steering.get(key)?.steered === steered)
 								steering.delete(key)
 						},
@@ -503,7 +534,13 @@ async function handle(
 							onTodos: todos => reply!.todos(todos),
 							onAttribution,
 							onSteerable: steer => {
-								if (steer) steering.set(key, { steer, steered })
+								if (steer)
+									steering.set(key, {
+										steer,
+										steered,
+										promote,
+										isQuiet: () => quiet,
+									})
 								else if (steering.get(key)?.steered === steered)
 									steering.delete(key)
 							},
@@ -751,14 +788,20 @@ async function steerInto(
 			input.attachments,
 		)
 		// It may have ended while the message was read.
+		const explicit = trigger.untagged !== "group"
+		const steerText =
+			explicit && running.isQuiet()
+				? `${input.text}\nThey explicitly addressed you — this request is definitely for you; do not reply ${SKIP}.`
+				: input.text
 		if (
 			steering.get(key) !== running ||
-			!(await running.steer(input.text, files))
+			!(await running.steer(steerText, files))
 		)
 			return false
 		running.steered.seen = trigger.ts
 		hearWords(key, trigger.text)
 		running.steered.lines.push(input.line)
+		if (explicit) await running.promote()
 		await react(client, trigger.channel, trigger.ts, "eyes")
 		return true
 	} catch (error) {
