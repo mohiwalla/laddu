@@ -861,6 +861,8 @@ type Rule = {
 	name: string
 	event: string
 	channel: string
+	user?: string
+	topLevelOnly?: boolean
 	contains?: string
 	reaction?: string
 	domain?: string
@@ -888,17 +890,21 @@ const ACTIONS: Record<Rule["action"], () => string> = {
 }
 
 function describeRule(rule: Rule): string {
+	const eventLabel =
+		rule.event === "message" && rule.topLevelOnly
+			? "a top-level message is posted"
+			: (EVENTS[rule.event] ?? rule.event)
 	const where = ["team_join", "channel_created"].includes(rule.event)
 		? ""
 		: ` in <#${rule.channel}>`
-	const filter = rule.contains
-		? ` containing “${escape(rule.contains)}”`
-		: rule.reaction
-			? ` with :${rule.reaction}:`
-			: rule.domain
-				? ` from ${escape(rule.domain)}`
-				: ""
-	return `When ${EVENTS[rule.event] ?? rule.event}${where}${filter}, ${ACTIONS[rule.action]()}`
+	const filters = [
+		rule.user ? `by <@${rule.user}>` : "",
+		rule.contains ? `containing “${escape(rule.contains)}”` : "",
+		rule.reaction ? `with :${rule.reaction}:` : "",
+		rule.domain ? `from ${escape(rule.domain)}` : "",
+	].filter(Boolean)
+	const filter = filters.length ? ` ${filters.join(" ")}` : ""
+	return `When ${eventLabel}${where}${filter}, ${ACTIONS[rule.action]()}`
 }
 
 async function automationsSection(
