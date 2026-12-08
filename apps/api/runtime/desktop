@@ -131,29 +131,81 @@ def chromium_lock_alive(profile_dir=None, hostname=None, proc_root=Path("/proc")
     return True
 
 
+def reset_chromium_crash_state(profile_dir=None):
+    """Mark Chromium profile Preferences as cleanly exited so 'Restore pages?' won't appear."""
+    profile_dir = CHROMIUM_DIR if profile_dir is None else profile_dir
+    if not profile_dir.is_dir():
+        return False
+    pref_files = []
+    default_prefs = profile_dir / "Default" / "Preferences"
+    if default_prefs.is_file():
+        pref_files.append(default_prefs)
+    try:
+        for entry in sorted(profile_dir.glob("Profile */Preferences")):
+            if entry.is_file():
+                pref_files.append(entry)
+    except OSError:
+        pass
+    updated = False
+    for prefs_path in pref_files:
+        try:
+            data = json.loads(prefs_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        profile = data.get("profile")
+        if not isinstance(profile, dict):
+            continue
+        changed = False
+        if profile.get("exit_type") != "Normal":
+            profile["exit_type"] = "Normal"
+            changed = True
+        if profile.get("exited_cleanly") is not True:
+            profile["exited_cleanly"] = True
+            changed = True
+        if not changed:
+            continue
+        tmp_path = prefs_path.with_name(f"{prefs_path.name}.tmp.{os.getpid()}")
+        try:
+            tmp_path.write_text(
+                json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, prefs_path)
+            updated = True
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return updated
+
+
 def clear_stale_chromium_locks(profile_dir=None, hostname=None, proc_root=Path("/proc")):
-    """Remove leftover Chromium Singleton* symlinks when no live Chromium owns the profile.
+    """Remove leftover Chromium Singleton* symlinks and crash state when no live Chromium owns the profile.
 
     Persistent home volumes keep ~/.config/chromium across container restarts, hostname changes
     (such as dot -> laddu), and desktop stops, while /tmp (SingletonSocket) is ephemeral. A stale
-    lock from another hostname or a recycled PID makes Chromium block on an xmessage dialog.
+    lock from another hostname or a recycled PID makes Chromium block on an xmessage dialog, and
+    stopping the desktop with pkill leaves exit_type="Crashed" which shows a "Restore pages?" bubble.
     """
     profile_dir = CHROMIUM_DIR if profile_dir is None else profile_dir
-    lock = profile_dir / "SingletonLock"
-    if not os.path.lexists(lock):
-        return False
     if chromium_lock_alive(profile_dir, hostname=hostname, proc_root=proc_root):
         return False
     removed = False
-    for name in CHROMIUM_LOCKS:
-        path = profile_dir / name
-        if os.path.lexists(path):
-            try:
-                path.unlink()
-                removed = True
-            except OSError:
-                pass
-    return removed
+    lock = profile_dir / "SingletonLock"
+    if os.path.lexists(lock):
+        for name in CHROMIUM_LOCKS:
+            path = profile_dir / name
+            if os.path.lexists(path):
+                try:
+                    path.unlink()
+                    removed = True
+                except OSError:
+                    pass
+    reset = reset_chromium_crash_state(profile_dir)
+    return removed or reset
 
 
 def start():
