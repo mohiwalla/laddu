@@ -644,3 +644,134 @@ test("reply inside a DM thread still includes that thread's messages", async () 
 	expect(turn.text).toContain("you (the bot): Here is the Q3 outline.")
 	expect(turn.text).toContain("Kamaljot Singh: Add a risks section")
 })
+
+test("plain message trigger already covered by session.lastSeenTs returns an empty turn", async () => {
+	const client = baseClient({
+		info: async () => ({
+			channel: { id: "C0RACE001", name: "general" },
+		}),
+		replies: async () => ({
+			messages: [
+				{
+					ts: "1796800300.000100",
+					user: "U0KAMAL01",
+					text: "Earlier message",
+				},
+			],
+		}),
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0RACE001",
+			ts: "1796800300.000100",
+			threadTs: "1796800300.000050",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "Earlier message",
+		},
+		session: {
+			agent: "codex",
+			threadId: "t-race",
+			lastSeenTs: "1796800300.000200",
+		},
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(turn.empty).toBe(true)
+	expect(turn.transcript).toBe("")
+	expect(turn.attachments).toEqual([])
+})
+
+test("via answer trigger with ts <= session.lastSeenTs is not empty and includes the answer cleanly", async () => {
+	const client = baseClient({
+		info: async () => ({
+			channel: { id: "C0RACE002", name: "general" },
+		}),
+		replies: async () => ({
+			messages: [
+				{
+					ts: "1796800400.000100",
+					user: "U0BOT0003",
+					text: "Should I ship this?",
+				},
+			],
+		}),
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0RACE002",
+			ts: "1796800400.000100",
+			threadTs: "1796800400.000050",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			via: "answer",
+			request: 'They answered "Ship it".',
+		},
+		session: {
+			agent: "codex",
+			threadId: "t-ans",
+			lastSeenTs: "1796800400.000300",
+		},
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(turn.empty).toBe(false)
+	expect(turn.text).toContain('They answered "Ship it".')
+	expect(turn.text).not.toContain("New Slack messages in the same thread")
+})
+
+test.each([
+	["reaction", "robot_face", "reacted with :robot_face:"],
+	["shortcut", "Summarize this", 'used "Ask'],
+] as const)(
+	"via %s trigger with ts <= session.lastSeenTs still includes the targeted message",
+	async (via, request, expectedPrompt) => {
+		const client = baseClient({
+			info: async () => ({
+				channel: { id: "C0RACE003", name: "general" },
+			}),
+			replies: async () => ({
+				messages: [
+					{
+						ts: "1796800500.000100",
+						user: "U0KAMAL01",
+						text: "Draft the Q4 report",
+					},
+				],
+			}),
+		})
+
+		const turn = await buildTurnInput({
+			client: client as unknown as App["client"],
+			trigger: {
+				channel: "C0RACE003",
+				ts: "1796800500.000100",
+				threadTs: "1796800500.000050",
+				isDm: false,
+				teamId: "T0TEST001",
+				userId: "U0KAMAL01",
+				via,
+				request,
+			},
+			session: {
+				agent: "codex",
+				threadId: "t-via",
+				lastSeenTs: "1796800500.000300",
+			},
+			botUserId: "U0BOT0003",
+			contextMessages: 20,
+		})
+
+		expect(turn.empty).toBe(false)
+		expect(turn.text).toContain("Kamaljot Singh: Draft the Q4 report")
+		expect(turn.text).toContain(expectedPrompt)
+	},
+)
