@@ -12,8 +12,16 @@ type Person = microsoft.Person
 const GRAPH = "https://graph.microsoft.com"
 const MAX_RESPONSE_BYTES = 400_000
 export const MAX_FILE_BYTES = 100 * 1024 * 1024
-/** Request headers `ms` may set: time zone and immutable IDs, advanced queries, Planner ETags. */
-const PASSED_HEADERS = ["prefer", "consistencylevel", "if-match"]
+/** Request headers `ms` may set: time zone and immutable IDs, advanced queries, Planner ETags, Excel workbook sessions. */
+const PASSED_HEADERS = [
+	"prefer",
+	"consistencylevel",
+	"if-match",
+	"workbook-session-id",
+]
+const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504])
+const RETRY_BACKOFF_MS = [500, 1500]
+const MAX_RETRY_DELAY_MS = 10_000
 
 export type GraphRequest = {
 	method?: string
@@ -21,6 +29,10 @@ export type GraphRequest = {
 	path: string
 	body?: unknown
 	headers?: Record<string, string>
+}
+
+export type GraphRequestOptions = {
+	sleep?: (ms: number) => Promise<void>
 }
 
 type Result = { status: number; text: string }
@@ -78,57 +90,95 @@ function reason(text: string): string {
 	return text.slice(0, 500)
 }
 
+function retryDelayMs(response: Response, retryIndex: number): number {
+	const retryAfter = response.headers.get("retry-after")?.trim()
+	if (retryAfter && /^\d+(\.\d+)?$/.test(retryAfter)) {
+		const seconds = Number(retryAfter)
+		if (Number.isFinite(seconds) && seconds >= 0)
+			return Math.min(Math.round(seconds * 1000), MAX_RETRY_DELAY_MS)
+	}
+	return RETRY_BACKOFF_MS[retryIndex] ?? RETRY_BACKOFF_MS.at(-1)!
+}
+
 /**
  * Any Graph request as the person. Changes (anything but GET) are logged. A 403 is retried once
  * with a fresh token: permissions added to the app since the cached one was minted apply then.
+ * Transient failures (429, 500, 502, 503, 504) are retried up to twice with backoff, honoring
+ * numeric Retry-After headers.
  */
 export async function request(
 	settings: Settings,
 	person: Person,
 	input: GraphRequest,
-	retried = false,
+	options?: GraphRequestOptions,
 ): Promise<Result> {
-	const accessToken = await token(settings, person)
+	let accessToken = await token(settings, person)
 	if (typeof accessToken !== "string") return accessToken
 	const url = resolve(input.path)
 	if (!(url instanceof URL)) return url
 	const method = (input.method ?? "GET").toUpperCase()
-	const body = input.body ?? undefined
-	const response = await fetch(url, {
-		method,
-		headers: {
-			...headersFrom(input.headers),
-			authorization: `Bearer ${accessToken}`,
-			accept: "application/json",
-			...(body !== undefined
-				? { "content-type": "application/json" }
-				: {}),
-		},
-		body: body !== undefined ? JSON.stringify(body) : undefined,
-	})
-	let text = await response.text()
-	if (method !== "GET")
-		console.log(
-			`[graph] ${person.teamId}-${person.userId}: ${method} ${url.pathname} → ${response.status}`,
-		)
-	if (response.status === 403 && !retried) {
-		await microsoft.forgetToken(person, "graph")
-		return request(settings, person, input, true)
-	}
-	if (!response.ok) {
-		const hint =
-			response.status === 403
-				? ". They may not have approved this permission yet: run `ms connect` so they sign in again and approve it. If it keeps failing, the app lacks this Microsoft Graph permission (the person running laddu adds it in Entra) or they don't have access."
-				: ""
-		return {
-			status: response.status,
-			text: `Microsoft Graph refused it (HTTP ${response.status}): ${reason(text)}${hint}`,
+	const serializedBody =
+		input.body !== undefined ? JSON.stringify(input.body) : undefined
+	const forwarded = headersFrom(input.headers)
+	const sleep = options?.sleep ?? (ms => Bun.sleep(ms))
+
+	let refreshedToken = false
+	for (let attempt = 0; ;) {
+		const response = await fetch(url, {
+			method,
+			headers: {
+				...forwarded,
+				authorization: `Bearer ${accessToken}`,
+				accept: "application/json",
+				...(serializedBody !== undefined
+					? { "content-type": "application/json" }
+					: {}),
+			},
+			body: serializedBody,
+		})
+		let text = await response.text()
+		if (response.status === 403 && !refreshedToken) {
+			if (method !== "GET")
+				console.log(
+					`[graph] ${person.teamId}-${person.userId}: ${method} ${url.pathname} → ${response.status}`,
+				)
+			refreshedToken = true
+			await microsoft.forgetToken(person, "graph")
+			accessToken = await token(settings, person)
+			if (typeof accessToken !== "string") return accessToken
+			continue
 		}
+		if (
+			TRANSIENT_STATUSES.has(response.status) &&
+			attempt < RETRY_BACKOFF_MS.length
+		) {
+			const delay = retryDelayMs(response, attempt)
+			console.warn(
+				`[graph] ${person.teamId}-${person.userId}: ${method} ${url.pathname} → ${response.status}; retrying in ${delay}ms (attempt ${attempt + 2}/${RETRY_BACKOFF_MS.length + 1})`,
+			)
+			attempt++
+			await sleep(delay)
+			continue
+		}
+		if (method !== "GET")
+			console.log(
+				`[graph] ${person.teamId}-${person.userId}: ${method} ${url.pathname} → ${response.status}`,
+			)
+		if (!response.ok) {
+			const hint =
+				response.status === 403
+					? ". They may not have approved this permission yet: run `ms connect` so they sign in again and approve it. If it keeps failing, the app lacks this Microsoft Graph permission (the person running laddu adds it in Entra) or they don't have access."
+					: ""
+			return {
+				status: response.status,
+				text: `Microsoft Graph refused it (HTTP ${response.status}): ${reason(text)}${hint}`,
+			}
+		}
+		if (!text) text = `Done (HTTP ${response.status}).`
+		if (text.length > MAX_RESPONSE_BYTES)
+			text = `${text.slice(0, MAX_RESPONSE_BYTES)}\n…[truncated: ${text.length} bytes; use $select, $top or $filter]`
+		return { status: response.status, text }
 	}
-	if (!text) text = `Done (HTTP ${response.status}).`
-	if (text.length > MAX_RESPONSE_BYTES)
-		text = `${text.slice(0, MAX_RESPONSE_BYTES)}\n…[truncated: ${text.length} bytes; use $select, $top or $filter]`
-	return { status: response.status, text }
 }
 
 /** A file's bytes (e.g. drive item `/content`), as the person. */
