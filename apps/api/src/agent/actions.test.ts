@@ -27,7 +27,8 @@ describe("needsOk", () => {
 			}),
 		)
 		expect(risky?.label).toBe("send a Slack DM as them to <@U1>")
-		expect(risky?.detail).toContain("> hi &lt;!channel&gt;")
+		expect(risky?.detail).toContain("> hi @channel")
+		expect(risky?.detail).not.toContain("<!channel>")
 		expect(
 			needsOk(
 				request({
@@ -151,6 +152,143 @@ describe("OK requests read plainly", () => {
 		expect(detail).toBe(
 			'Send an email *as you* to ana@example.com, subject "Lunch":\n> Pizza at 1?',
 		)
+	})
+
+	test("Slack DM preview renders mentions, links and Markdown like the sent message", () => {
+		const sharepoint =
+			"https://sifars.sharepoint.com/sites/sales-navigator/_layouts/15/Doc.aspx?sourcedoc=%7BB1B9A2CF-E786-42AE-AD14-5CE04B07A522%7D&amp;file=Sales%20Navigator%20-%20Call%20Log.xlsx&amp;action=default"
+		const mrkdwnDm = needsOk(
+			request({
+				action: "dm",
+				asPerson: true,
+				body: {
+					to: "U09KFGV3U2Y",
+					text: `Hi <@U09KFGV3U2Y>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
+				},
+			}),
+		)!.detail
+		expect(mrkdwnDm).toBe(
+			`Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> Hi <@U09KFGV3U2Y>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
+		)
+
+		const markdownDm = needsOk(
+			request({
+				action: "dm",
+				asPerson: true,
+				body: {
+					to: "U09KFGV3U2Y",
+					text: "Hi <@U09KFGV3U2Y|Spoof>, added **67 leads** in [Sales Navigator - Call Log.xlsx](https://example.com/doc?a=1&b=2) and `**code** [not](https://x.test)`.",
+				},
+			}),
+		)!.detail
+		expect(markdownDm).toBe(
+			"Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> Hi <@U09KFGV3U2Y>, added *67 leads* in <https://example.com/doc?a=1&amp;b=2|Sales Navigator - Call Log.xlsx> and `**code** [not](https://x.test)`.",
+		)
+
+		const nestedAndWrapped = needsOk(
+			request({
+				action: "dm",
+				asPerson: true,
+				body: {
+					to: "U09KFGV3U2Y",
+					text: "**See [Doc](<https://example.com/a(b)>)**, [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)), and [hi <!channel>](https://example.com/x).",
+				},
+			}),
+		)!.detail
+		expect(nestedAndWrapped).toBe(
+			"Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> *See <https://example.com/a(b)|Doc>*, <https://en.wikipedia.org/wiki/Foo_(bar)|Wiki>, and <https://example.com/x|hi &lt;!channel&gt;>.",
+		)
+	})
+
+	test("Slack channel posts render mrkdwn tokens and defuse broadcast pings", () => {
+		const posted = needsOk(
+			request({
+				action: "api",
+				asPerson: true,
+				slackWrite: true,
+				body: {
+					method: "chat.postMessage",
+					args: {
+						channel: "C0B7T5KD15H",
+						text: "Hi <!here> & <!subteam^S01234567|@sales>, see <#C0B7T5KD15H|sales>, <https://example.com/?a=1&b=2|Q4 Plan>, and <javascript:alert(1)|nope> where a < b.",
+					},
+				},
+			}),
+		)!.detail
+		expect(posted).toBe(
+			"Post in <#C0B7T5KD15H> *as you*:\n> Hi @here &amp; @sales, see <#C0B7T5KD15H>, <https://example.com/?a=1&amp;b=2|Q4 Plan>, and &lt;javascript:alert(1)|nope&gt; where a &lt; b.",
+		)
+		expect(posted).not.toContain("<!here>")
+		expect(posted).not.toContain("<!subteam")
+
+		// Plain chat.postMessage `text` does not convert Markdown links, while `markdown_text` does.
+		const plainTextPost = needsOk(
+			request({
+				action: "api",
+				asPerson: true,
+				slackWrite: true,
+				body: {
+					method: "chat.postMessage",
+					args: {
+						channel: "C0B7T5KD15H",
+						text: "See [Q4 Plan](https://example.com/q4)",
+					},
+				},
+			}),
+		)!.detail
+		expect(plainTextPost).toContain(
+			"> See [Q4 Plan](https://example.com/q4)",
+		)
+
+		const markdownPost = needsOk(
+			request({
+				action: "api",
+				asPerson: true,
+				slackWrite: true,
+				body: {
+					method: "chat.postMessage",
+					args: {
+						channel: "C0B7T5KD15H",
+						markdown_text: "See [Q4 Plan](https://example.com/q4)",
+					},
+				},
+			}),
+		)!.detail
+		expect(markdownPost).toContain("> See <https://example.com/q4|Q4 Plan>")
+	})
+
+	test("long URLs don't eat the preview budget or get sliced mid-tag", () => {
+		const longUrl = `https://sifars.sharepoint.com/sites/sales-navigator/${"a".repeat(350)}?x=1&y=2`
+		const detail = needsOk(
+			request({
+				action: "dm",
+				asPerson: true,
+				body: {
+					to: "U09KFGV3U2Y",
+					text: `First <${longUrl}|Sheet 1> and second <${longUrl}|Sheet 2> — done.`,
+				},
+			}),
+		)!.detail
+		expect(detail).toContain(`<${longUrl.replace("&", "&amp;")}|Sheet 1>`)
+		expect(detail).toContain(`<${longUrl.replace("&", "&amp;")}|Sheet 2>`)
+		expect(detail).toContain("— done.")
+		expect(detail).not.toEndWith("…")
+
+		// Extremely huge URL past Slack's raw budget falls back to its label instead of a broken half-tag.
+		const hugeUrl = `https://example.com/${"x".repeat(2600)}`
+		const huge = needsOk(
+			request({
+				action: "dm",
+				asPerson: true,
+				body: {
+					to: "U09KFGV3U2Y",
+					text: `Check <${hugeUrl}|Sales Log.xlsx> today.`,
+				},
+			}),
+		)!.detail
+		expect(huge).toContain("Sales Log.xlsx")
+		expect(huge).not.toContain("<https://")
+		expect(huge.length).toBeLessThan(3000)
 	})
 })
 

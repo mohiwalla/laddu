@@ -122,6 +122,8 @@ export async function requestOk(
 		thread_ts: asker.threadTs,
 		text: `Needs your OK: ${risky.label}`,
 		blocks: openBlocks(approval),
+		unfurl_links: false,
+		unfurl_media: false,
 		...(await postAs(asker)),
 	})
 	approval.ts = posted.ts!
