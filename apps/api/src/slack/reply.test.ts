@@ -1,5 +1,6 @@
 import { expect, mock, spyOn, test } from "bun:test"
 import type { App } from "@slack/bolt"
+import { postAs, setAppearance } from "../appearance"
 import { openReply, showTodos } from "./reply"
 
 type StreamArgs = Parameters<App["client"]["chat"]["appendStream"]>[0]
@@ -1071,4 +1072,172 @@ test("a carried step that completes while rollover startStream is awaiting is no
 			status: "error",
 		}),
 	)
+})
+
+test("mid-turn appearance change closes the stream cleanly and posts the answer with the new identity", async () => {
+	const { client, startStream, stopStream, postMessage } = streamingClient()
+	const initialAs = {
+		username: "OldBot",
+		icon_url: "https://laddu.example.com/_laddu/pictures/jalebi.png?v=2",
+	}
+	let currentAs = { ...initialAs }
+	const recorded = mock(
+		async (_message: { ts: string; streaming: boolean }) => {},
+	)
+	const reply = await openReply(
+		client,
+		{ ...target, as: initialAs },
+		recorded,
+		async () => currentAs,
+	)
+	reply.step({
+		id: "rename",
+		title: "Updating appearance",
+		status: "in_progress",
+	})
+	currentAs = {
+		username: "Rasgulla",
+		icon_url: "https://laddu.example.com/_laddu/pictures/rasgulla.png?v=2",
+	}
+	await reply.finish("I'm Rasgulla now.", "Codex 6.2 Astra high fast")
+
+	expect(startStream).toHaveBeenCalledWith(expect.objectContaining(initialAs))
+	expect(stopStream).toHaveBeenCalledTimes(1)
+	const stopCall = stopStream.mock.calls[0]![0]
+	expect(stopCall.blocks).toBeUndefined()
+	expect(
+		(stopCall.chunks ?? []).some(chunk => chunk.type === "markdown_text"),
+	).toBe(false)
+	expect(stopCall.chunks).toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "rename",
+			status: "complete",
+		}),
+	)
+	expect(stopCall.chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Done · 1 step · /),
+		}),
+	)
+	expect(postMessage).toHaveBeenCalledTimes(1)
+	expect(postMessage).toHaveBeenCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		text: "I'm Rasgulla now.",
+		blocks: [
+			{ type: "markdown", text: "I'm Rasgulla now." },
+			{
+				type: "context",
+				elements: [
+					{ type: "mrkdwn", text: "Codex 6.2 Astra high fast" },
+				],
+			},
+		],
+		username: "Rasgulla",
+		icon_url: "https://laddu.example.com/_laddu/pictures/rasgulla.png?v=2",
+	})
+	expect(recorded).toHaveBeenLastCalledWith({
+		ts: "3.001",
+		streaming: false,
+	})
+})
+
+test("mid-turn appearance reset deletes a placeholder reply and posts fresh with default identity", async () => {
+	const { client, startStream, postMessage, update, remove } =
+		streamingClient()
+	startStream.mockRejectedValue({ data: { error: "feature_disabled" } })
+	let currentAs: { username?: string; icon_url?: string } = {
+		username: "OldBot",
+	}
+	const reply = await openReply(
+		client,
+		{ ...target, as: currentAs },
+		async () => {},
+		async () => currentAs,
+	)
+	reply.step({
+		id: "reset",
+		title: "Resetting appearance",
+		status: "in_progress",
+	})
+	currentAs = {}
+	await reply.finish("Back to default.")
+
+	expect(update).not.toHaveBeenCalled()
+	expect(remove).toHaveBeenCalledWith({
+		channel: target.channel,
+		ts: "3.001",
+	})
+	expect(postMessage).toHaveBeenCalledTimes(2)
+	expect(postMessage).toHaveBeenLastCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text: "Back to default.",
+	})
+})
+
+test("unchanged appearance keeps the streamed answer inline in stopStream", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	const initialAs = {
+		username: "Jalebi",
+		icon_url: "https://laddu.example.com/_laddu/pictures/jalebi.png?v=2",
+	}
+	const reply = await openReply(
+		client,
+		{ ...target, as: initialAs },
+		async () => {},
+		async () => ({ ...initialAs }),
+	)
+	reply.step({ id: "s1", title: "Reading", status: "complete" })
+	await reply.finish("Still Jalebi.", "Claude Sonnet 5.5 max")
+
+	expect(postMessage).not.toHaveBeenCalled()
+	expect(stopStream).toHaveBeenCalledTimes(1)
+	expect(stopStream.mock.calls[0]![0].chunks).toContainEqual({
+		type: "markdown_text",
+		text: "Still Jalebi.",
+	})
+	expect(stopStream.mock.calls[0]![0].blocks).toEqual([
+		{
+			type: "context",
+			elements: [{ type: "mrkdwn", text: "Claude Sonnet 5.5 max" }],
+		},
+	])
+})
+
+test("mid-turn setAppearance updates the reply identity via default postAs lookup", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	const person = { teamId: "T_APPEARANCE", userId: "U_APPEARANCE" }
+	await setAppearance(person, { name: undefined, picture: undefined })
+	try {
+		const initialAs = await postAs(person)
+		const reply = await openReply(client, {
+			...target,
+			...person,
+			as: initialAs,
+		})
+		reply.step({
+			id: "rename",
+			title: "Changing name",
+			status: "complete",
+		})
+		await setAppearance(person, { name: "Jalebi" })
+		await reply.finish("Call me Jalebi.")
+
+		expect(
+			(stopStream.mock.calls[0]![0].chunks ?? []).some(
+				chunk => chunk.type === "markdown_text",
+			),
+		).toBe(false)
+		expect(postMessage).toHaveBeenCalledWith({
+			channel: target.channel,
+			thread_ts: target.threadTs,
+			markdown_text: "Call me Jalebi.",
+			username: "Jalebi",
+		})
+	} finally {
+		await setAppearance(person, { name: undefined, picture: undefined })
+	}
 })
