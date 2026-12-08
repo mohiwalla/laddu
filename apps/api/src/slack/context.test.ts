@@ -488,3 +488,159 @@ test("steerInput makes untagged group steers conditional so unrelated side-talk 
 	})
 	expect(directSteer?.text).toContain("It updates their request")
 })
+
+test("new top-level DM includes only the triggering message and excludes older DM messages", async () => {
+	const historyCalls: Record<string, unknown>[] = []
+	const client = baseClient({
+		history: async args => {
+			historyCalls.push(args)
+			return {
+				messages: [
+					{
+						ts: "1796800000.000200",
+						user: "U0KAMAL01",
+						text: "Fresh unrelated question",
+					},
+					{
+						ts: "1796700000.000100",
+						user: "U0KAMAL01",
+						text: "Old task from last week",
+					},
+					{
+						ts: "1796600000.000100",
+						user: "U0BOT0003",
+						text: "Enter device code ABCD-1234",
+					},
+				],
+			}
+		},
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "D0KAMAL01",
+			ts: "1796800000.000200",
+			isDm: true,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "Fresh unrelated question",
+		},
+		session: undefined,
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(historyCalls).toEqual([
+		{
+			channel: "D0KAMAL01",
+			latest: "1796800000.000200",
+			oldest: "1796800000.000200",
+			inclusive: true,
+			limit: 1,
+		},
+	])
+	expect(turn.text).toContain("Kamaljot Singh: Fresh unrelated question")
+	expect(turn.text).not.toContain("Old task from last week")
+	expect(turn.text).not.toContain("Enter device code ABCD-1234")
+	expect(turn.transcript).not.toContain("Old task from last week")
+})
+
+test("top-level channel mention still includes surrounding channel messages", async () => {
+	const historyCalls: Record<string, unknown>[] = []
+	const client = baseClient({
+		info: async () => ({
+			channel: { id: "C0GEN0001", name: "general" },
+		}),
+		history: async args => {
+			historyCalls.push(args)
+			return {
+				messages: [
+					{
+						ts: "1796800100.000200",
+						user: "U0KAMAL01",
+						text: "<@U0BOT0003> summarize what was just decided",
+					},
+					{
+						ts: "1796800050.000100",
+						user: "U0MOAZZ02",
+						text: "Let's ship v2 on Friday",
+					},
+				],
+			}
+		},
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0GEN0001",
+			ts: "1796800100.000200",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "<@U0BOT0003> summarize what was just decided",
+		},
+		session: undefined,
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(historyCalls).toEqual([
+		{
+			channel: "C0GEN0001",
+			latest: "1796800100.000200",
+			inclusive: true,
+			limit: 20,
+		},
+	])
+	expect(turn.text).toContain("Moazzam Rahman: Let's ship v2 on Friday")
+	expect(turn.text).toContain(
+		"Kamaljot Singh: @you summarize what was just decided",
+	)
+})
+
+test("reply inside a DM thread still includes that thread's messages", async () => {
+	const client = baseClient({
+		replies: async () => ({
+			messages: [
+				{
+					ts: "1796800200.000100",
+					user: "U0KAMAL01",
+					text: "Draft an outline for Q3",
+				},
+				{
+					ts: "1796800210.000100",
+					user: "U0BOT0003",
+					text: "Here is the Q3 outline.",
+				},
+				{
+					ts: "1796800220.000100",
+					user: "U0KAMAL01",
+					text: "Add a risks section",
+				},
+			],
+		}),
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "D0KAMAL01",
+			ts: "1796800220.000100",
+			threadTs: "1796800200.000100",
+			isDm: true,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "Add a risks section",
+		},
+		session: undefined,
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(client.conversations.history).not.toHaveBeenCalled()
+	expect(turn.text).toContain("Kamaljot Singh: Draft an outline for Q3")
+	expect(turn.text).toContain("you (the bot): Here is the Q3 outline.")
+	expect(turn.text).toContain("Kamaljot Singh: Add a risks section")
+})

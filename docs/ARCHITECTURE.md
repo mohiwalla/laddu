@@ -126,6 +126,7 @@ Expected later: `packages/integrations-*` (MCP servers) and a dashboard app for 
    2. set the native agent status to working (no reply placeholder)
    3. build transcript:
         in a thread  → thread replies (conversations.replies)
+        top-level DM → only the triggering message (conversations.history, limit 1)
         top-level    → last N channel messages up to the tag (conversations.history)
         follow-up    → only messages newer than the last turn
    4. a turn on the requester's agent, in their container: new conversation, or resume theirs

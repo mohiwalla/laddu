@@ -406,6 +406,19 @@ async function fetchMessages(
 		all = await threadMessages(client, trigger.channel, trigger.threadTs, {
 			latest: trigger.ts,
 		})
+	} else if (trigger.isDm) {
+		// Each top-level DM starts its own thread: fetch only the triggering message,
+		// not unrelated older top-level DM messages.
+		const history = await client.conversations.history({
+			channel: trigger.channel,
+			latest: trigger.ts,
+			oldest: trigger.ts,
+			inclusive: true,
+			limit: 1,
+		})
+		all = ((history.messages ?? []) as SlackMessage[])
+			.filter(message => message.ts === trigger.ts)
+			.map(asOwn)
 	} else {
 		// Top-level mention: the channel messages just before it are the surrounding context.
 		const history = await client.conversations.history({
