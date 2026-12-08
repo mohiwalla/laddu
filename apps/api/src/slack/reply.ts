@@ -6,6 +6,7 @@
  * goes, with the steps (and the answer) moved below it whenever it's posted anew.
  */
 import type { App } from "@slack/bolt"
+import { postAs } from "../appearance"
 import {
 	contextFooterBlock,
 	escapeMrkdwn,
@@ -201,10 +202,15 @@ export async function postMarkdownMessage(
 	}
 }
 
+const sameAs = (a: ReplyTarget["as"], b: ReplyTarget["as"]) =>
+	(a?.username ?? undefined) === (b?.username ?? undefined) &&
+	(a?.icon_url ?? undefined) === (b?.icon_url ?? undefined)
+
 export async function openReply(
 	client: WebClient,
 	target: ReplyTarget,
 	onPosted: (message: ReplyMessage) => Promise<void> = async () => {},
+	resolveAs: () => Promise<ReplyTarget["as"]> = () => postAs(target),
 ): Promise<Reply> {
 	const started = Date.now()
 	let posted: Promise<PostedReply> | undefined
@@ -232,7 +238,11 @@ export async function openReply(
 		await remember({ ts: reply.ts, streaming: reply.streaming })
 		return reply
 	}
-	const postText = async (text: string, footer?: string) => {
+	const postText = async (
+		text: string,
+		footer?: string,
+		as: ReplyTarget["as"] = target.as,
+	) => {
 		const parts = text ? chunkMarkdown(text) : []
 		for (let i = 0; i < parts.length; i++) {
 			const message = await postMarkdown(client, {
@@ -240,7 +250,7 @@ export async function openReply(
 				thread_ts: target.threadTs,
 				text: parts[i]!,
 				footer: i === parts.length - 1 ? footer : undefined,
-				...target.as,
+				...as,
 			})
 			if (i === 0 && message.ts)
 				await remember({ ts: message.ts, streaming: false })
@@ -304,8 +314,15 @@ export async function openReply(
 		},
 		async finish(text, footer) {
 			const reply = await settle()
-			if (reply) await reply.finish(text, footer)
-			else await postText(text, footer)
+			const latestAs = await resolveAs().catch(() => target.as)
+			if (reply && (!text || sameAs(target.as, latestAs))) {
+				await reply.finish(text, footer)
+				return
+			}
+			// Slack locks username/icon_url on message creation, so a mid-turn appearance change
+			// closes the existing progress stream/placeholder cleanly and posts the answer fresh.
+			if (reply) await reply.finish("")
+			await postText(text, footer, latestAs)
 		},
 		async fail(message) {
 			const reply = await settle()
