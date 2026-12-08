@@ -15,29 +15,54 @@ const safeName = (name: string) =>
 		.replace(/^\.+/, "")
 		.slice(-100) || "file"
 
-/** Fetches each attachment with the bot token (needs `files:read`). Ones that fail are skipped, not fatal. */
+async function fetchAttachment(
+	url: string,
+	token: string,
+	mimetype: string,
+): Promise<Uint8Array> {
+	const response = await fetch(url, {
+		headers: { authorization: `Bearer ${token}` },
+	})
+	// Without access Slack answers 200 with its HTML sign-in page.
+	const type = response.headers.get("content-type") ?? ""
+	const signInPage = type.startsWith("text/html") && mimetype !== "text/html"
+	if (!response.ok || signInPage)
+		throw new Error(`HTTP ${response.status} ${type}`)
+	return response.bytes()
+}
+
+/**
+ * Fetches each attachment with the bot token (needs `files:read`), falling back to the requester's
+ * user token for files from DMs or channels the bot isn't in. Ones that fail are skipped, not fatal.
+ */
 export async function downloadAttachments(
 	token: string,
 	attachments: SlackAttachment[],
+	fallbackToken?: string | null,
 ): Promise<TurnFile[]> {
 	const results = await Promise.all(
 		attachments.map(async (attachment): Promise<TurnFile | null> => {
 			try {
-				const response = await fetch(attachment.url, {
-					headers: { authorization: `Bearer ${token}` },
-				})
-				// Without access Slack answers 200 with its HTML sign-in page.
-				const type = response.headers.get("content-type") ?? ""
-				const signInPage =
-					type.startsWith("text/html") &&
-					attachment.mimetype !== "text/html"
-				if (!response.ok || signInPage)
-					throw new Error(`HTTP ${response.status} ${type}`)
+				let data: Uint8Array
+				try {
+					data = await fetchAttachment(
+						attachment.url,
+						token,
+						attachment.mimetype,
+					)
+				} catch (error) {
+					if (!fallbackToken) throw error
+					data = await fetchAttachment(
+						attachment.url,
+						fallbackToken,
+						attachment.mimetype,
+					)
+				}
 				return {
 					// Prefixed with the Slack file ID: two attachments can share a name.
 					fileName: `${attachment.id}-${safeName(attachment.name)}`,
 					title: attachment.title,
-					data: await response.bytes(),
+					data,
 					image: attachment.image,
 				}
 			} catch (error) {

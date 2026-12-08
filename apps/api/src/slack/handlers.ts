@@ -44,6 +44,7 @@ import {
 	type TurnInput,
 } from "./context"
 import { downloadAttachments, uploadFiles } from "./attachments"
+import { userToken } from "./user-tokens"
 import {
 	closeInterrupted,
 	keepList,
@@ -409,6 +410,7 @@ async function handle(
 					const files = await downloadAttachments(
 						config.slackBotToken,
 						turn.attachments,
+						turn.attachments.length ? await userToken(user) : null,
 					)
 					result = await runTurn({
 						signal: agent.signal,
@@ -787,6 +789,12 @@ async function steerInto(
 		const files = await downloadAttachments(
 			config.slackBotToken,
 			input.attachments,
+			input.attachments.length
+				? await userToken({
+						teamId: trigger.teamId,
+						userId: trigger.userId,
+					})
+				: null,
 		)
 		// It may have ended while the message was read.
 		const explicit = trigger.untagged !== "group"

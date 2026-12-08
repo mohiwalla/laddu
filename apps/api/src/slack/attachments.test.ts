@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import type { App } from "@slack/bolt"
-import { uploadFiles } from "./attachments"
+import { downloadAttachments, uploadFiles } from "./attachments"
 
 afterEach(() => {
 	;(globalThis.fetch as unknown as { mockRestore?(): void }).mockRestore?.()
@@ -64,4 +64,43 @@ test("without a name or picture, files are shared as the app", async () => {
 		],
 		channel_id: "C1",
 	})
+})
+
+test("downloadAttachments falls back to the requester's user token when the bot gets a sign-in page", async () => {
+	const tokens: string[] = []
+	spyOn(globalThis, "fetch").mockImplementation((async (
+		_url: string | URL | Request,
+		init?: RequestInit,
+	) => {
+		const auth = (init?.headers as Record<string, string>)?.authorization
+		tokens.push(auth ?? "")
+		if (auth === "Bearer xoxb-bot")
+			return new Response("<html>Sign in</html>", {
+				status: 200,
+				headers: { "content-type": "text/html; charset=utf-8" },
+			})
+		return new Response(new Uint8Array([9, 8, 7]), {
+			status: 200,
+			headers: { "content-type": "image/png" },
+		})
+	}) as unknown as typeof fetch)
+
+	const downloaded = await downloadAttachments(
+		"xoxb-bot",
+		[
+			{
+				id: "F99",
+				name: "shot.png",
+				title: "shot.png",
+				mimetype: "image/png",
+				url: "https://files.slack.com/files-pri/T1-F99/download/shot.png",
+				image: true,
+			},
+		],
+		"xoxp-user",
+	)
+	expect(tokens).toEqual(["Bearer xoxb-bot", "Bearer xoxp-user"])
+	expect(downloaded).toHaveLength(1)
+	expect(downloaded[0]!.fileName).toBe("F99-shot.png")
+	expect([...downloaded[0]!.data]).toEqual([9, 8, 7])
 })

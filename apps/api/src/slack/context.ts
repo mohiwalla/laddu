@@ -4,8 +4,31 @@
 import type { App } from "@slack/bolt"
 import type { Session } from "../sessions"
 import { commandName, systemName } from "./system"
+import { forget, userToken } from "./user-tokens"
 
 type WebClient = App["client"]
+type Person = { teamId: string; userId: string }
+
+const DEAD_TOKEN = new Set([
+	"token_revoked",
+	"invalid_auth",
+	"account_inactive",
+])
+
+type SlackMessageAttachment = {
+	from_url?: string
+	is_share?: boolean
+	is_msg_unfurl?: boolean
+	author_id?: string
+	author_name?: string
+	author_subname?: string
+	text?: string
+	fallback?: string
+	channel_id?: string
+	channel_name?: string
+	ts?: string
+	files?: SlackFile[]
+}
 
 type SlackMessage = {
 	ts?: string
@@ -17,7 +40,7 @@ type SlackMessage = {
 	/** Set on thread parents. */
 	reply_count?: number
 	/** Unfurls and forwarded messages; `from_url` is the original message's link. */
-	attachments?: { from_url?: string }[]
+	attachments?: SlackMessageAttachment[]
 }
 
 type SlackFile = {
@@ -167,6 +190,92 @@ async function channelName(
 	return name
 }
 
+const MENTION = /<@([A-Z0-9]+)(?:\|[^>]*)?>/g
+
+/** Replaces `<@ID>` mentions with `@Name` and records mentioned users in `people`. */
+async function resolveMentions(
+	client: WebClient,
+	raw: string,
+	botUserId: string,
+	people: Set<string>,
+): Promise<string> {
+	const ids = new Set(Array.from(raw.matchAll(MENTION), match => match[1]!))
+	for (const id of ids) if (id !== botUserId) people.add(id)
+	const resolved = new Map(
+		await Promise.all(
+			[...ids].map(
+				async id =>
+					[
+						id,
+						id === botUserId ? "you" : await userName(client, id),
+					] as const,
+			),
+		),
+	)
+	return raw.replace(MENTION, (_, id: string) => `@${resolved.get(id)}`)
+}
+
+function formatFiles(files?: SlackFile[]): string {
+	return (
+		files
+			?.map(
+				file =>
+					`[attached ${asAttachment(file)?.image ? "image" : "file"}: ${file.title ?? file.name ?? "untitled"}]`,
+			)
+			.join(" ") ?? ""
+	)
+}
+
+/** Whether a Slack attachment represents a forwarded or unfurled Slack message. */
+const isSlackShare = (attachment: SlackMessageAttachment) =>
+	Boolean(
+		attachment.is_share ||
+		attachment.is_msg_unfurl ||
+		(attachment.from_url && PERMALINK_TEST.test(attachment.from_url)),
+	)
+
+/** Files on a message itself plus any files inside forwarded Slack message attachments. */
+const messageFiles = (message: SlackMessage): SlackFile[] => [
+	...(message.files ?? []),
+	...(message.attachments ?? [])
+		.filter(isSlackShare)
+		.flatMap(attachment => attachment.files ?? []),
+]
+
+/** Formats a forwarded/shared Slack message attachment inline so its text is never lost. */
+async function formatSharedAttachment(
+	client: WebClient,
+	attachment: SlackMessageAttachment,
+	botUserId: string,
+	people: Set<string>,
+): Promise<string | null> {
+	if (!isSlackShare(attachment)) return null
+	if (attachment.author_id && attachment.author_id !== botUserId)
+		people.add(attachment.author_id)
+	const author =
+		attachment.author_id === botUserId
+			? "you (the bot)"
+			: attachment.author_id
+				? await userName(client, attachment.author_id)
+				: attachment.author_name || attachment.author_subname || ""
+	const rawBody = attachment.text?.trim() || attachment.fallback?.trim() || ""
+	const body = rawBody
+		? await resolveMentions(client, rawBody, botUserId, people)
+		: ""
+	const files = formatFiles(attachment.files)
+	const content = [body, files].filter(Boolean).join(" ")
+	if (!content) return null
+	const where = attachment.channel_name?.trim()
+	const label = author
+		? where
+			? `forwarded from ${author} (${where})`
+			: `forwarded from ${author}`
+		: where
+			? `forwarded (${where})`
+			: "forwarded"
+	return `[${label}: ${content}]`
+}
+
 /** Formats one message; adds its author and everyone it mentions to `people` (user IDs). */
 async function formatMessage(
 	client: WebClient,
@@ -180,7 +289,7 @@ async function formatMessage(
 			: message.user
 				? await userName(client, message.user)
 				: "a bot"
-	const mention = /<@([A-Z0-9]+)(?:\|[^>]*)?>/g
+	if (message.user && message.user !== botUserId) people.add(message.user)
 	// A streamed reply's text starts with its progress title ("Done in 9s"); that's not what it said.
 	const raw = (message.text ?? "").replace(
 		message.user === botUserId
@@ -188,27 +297,15 @@ async function formatMessage(
 			: /^$/,
 		"",
 	)
-	const ids = new Set(Array.from(raw.matchAll(mention), match => match[1]!))
-	for (const id of [message.user, ...ids])
-		if (id && id !== botUserId) people.add(id)
-	const resolved = new Map(
+	const text = await resolveMentions(client, raw, botUserId, people)
+	const shared = (
 		await Promise.all(
-			[...ids].map(
-				async id =>
-					[
-						id,
-						id === botUserId ? "you" : await userName(client, id),
-					] as const,
+			(message.attachments ?? []).map(attachment =>
+				formatSharedAttachment(client, attachment, botUserId, people),
 			),
-		),
-	)
-	const text = raw.replace(mention, (_, id: string) => `@${resolved.get(id)}`)
-	const files = message.files
-		?.map(
-			file =>
-				`[attached ${asAttachment(file)?.image ? "image" : "file"}: ${file.title ?? file.name ?? "untitled"}]`,
 		)
-		.join(" ")
+	).filter((item): item is string => item !== null)
+	const files = formatFiles(message.files)
 	const time = new Date(Number(message.ts) * 1000)
 		.toISOString()
 		.slice(0, 16)
@@ -216,7 +313,7 @@ async function formatMessage(
 	const replies = message.reply_count
 		? `[${message.reply_count} replies in its thread]`
 		: ""
-	return `[${time} UTC] ${author}: ${[text, files, replies].filter(Boolean).join(" ")}`
+	return `[${time} UTC] ${author}: ${[text, ...shared, files, replies].filter(Boolean).join(" ")}`
 }
 
 let ownBot: { botId: string; userId: string } | null = null
@@ -252,6 +349,7 @@ async function threadMessages(
 	channel: string,
 	ts: string,
 	range: { oldest?: string; latest?: string } = {},
+	token?: string,
 ) {
 	const byTs = new Map<string, SlackMessage>()
 	let cursor: string | undefined
@@ -260,6 +358,7 @@ async function threadMessages(
 			channel,
 			ts,
 			...range,
+			...(token ? { token } : {}),
 			inclusive: true,
 			limit: 200,
 			cursor,
@@ -329,6 +428,8 @@ async function fetchMessages(
 /** Slack message links: https://<team>.slack.com/archives/<channel>/p<ts without the dot>[?thread_ts=…]. */
 const PERMALINK =
 	/https:\/\/[\w.-]+\.slack\.com\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})(?:\?[^\s|>]*?thread_ts=(\d+\.\d+))?/g
+const PERMALINK_TEST =
+	/https:\/\/[\w.-]+\.slack\.com\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})(?:\?[^\s|>]*?thread_ts=(\d+\.\d+))?/
 const MAX_LINKS = 3
 const MAX_LINKED_MESSAGES = 100
 
@@ -337,9 +438,39 @@ type LinkedConversation =
 	| { link: SlackLink; label: string; messages: SlackMessage[] }
 	| { link: SlackLink; note: string }
 
+const slackErrorCode = (error: unknown) =>
+	(error as { data?: { error?: string } }).data?.error
+
+async function forgetIfDead(person: Person, error: unknown): Promise<void> {
+	const code = slackErrorCode(error)
+	if (code && DEAD_TOKEN.has(code)) await forget(person)
+}
+
+async function channelLabel(
+	client: WebClient,
+	channel: {
+		is_im?: boolean
+		is_mpim?: boolean
+		name?: string
+		user?: string
+	},
+): Promise<string> {
+	if (channel.is_im)
+		return channel.user
+			? `a direct message with ${await userName(client, channel.user)}`
+			: "a direct message"
+	if (channel.is_mpim) return "a group DM"
+	return `#${channel.name}`
+}
+
 /** Slack links in the messages (typed, unfurled or forwarded), one per conversation, most recent last. */
 function findLinks(messages: SlackMessage[]): SlackLink[] {
 	const found = new Map<string, SlackLink>()
+	const record = (link: SlackLink) => {
+		const id = `${link.channel}:${link.threadTs ?? link.ts}`
+		found.delete(id)
+		found.set(id, link)
+	}
 	for (const message of messages) {
 		const text = [
 			message.text ?? "",
@@ -347,47 +478,69 @@ function findLinks(messages: SlackMessage[]): SlackLink[] {
 				attachment => attachment.from_url ?? "",
 			),
 		].join(" ")
-		for (const match of text.matchAll(PERMALINK)) {
-			const link = {
+		for (const match of text.matchAll(PERMALINK))
+			record({
 				channel: match[1]!,
 				ts: `${match[2]}.${match[3]}`,
 				threadTs: match[4],
-			}
-			found.delete(`${link.channel}:${link.threadTs ?? link.ts}`)
-			found.set(`${link.channel}:${link.threadTs ?? link.ts}`, link)
-		}
+			})
+		for (const attachment of message.attachments ?? [])
+			if (
+				attachment.is_share &&
+				!attachment.from_url &&
+				attachment.channel_id &&
+				attachment.ts
+			)
+				record({
+					channel: attachment.channel_id,
+					ts: attachment.ts,
+				})
 	}
 	return [...found.values()].slice(-MAX_LINKS)
 }
 
 /**
- * Fetches a linked conversation for the person asking. Public channels are open to anyone in the
- * workspace; private channels and DMs only to their members, so a link can't be used to read a
- * conversation through the bot that the asker couldn't read themselves.
- */
-/**
  * Whether the person asking may read a conversation through laddu: public channels are open to anyone
  * in the workspace; private channels and DMs only to their members, so laddu can't be used to read a
- * conversation they couldn't read themselves.
+ * conversation they couldn't read themselves. When the bot isn't in the conversation (such as a 1:1
+ * DM between two people), falls back to the requester's own connected Slack token.
  */
 async function readableBy(
 	client: WebClient,
 	channelId: string,
-	userId: string,
-): Promise<{ label: string } | { note: string }> {
+	person: Person,
+	getToken: () => Promise<string | null>,
+): Promise<{ label: string; token?: string } | { note: string }> {
 	const info = await client.conversations
 		.info({ channel: channelId })
 		.catch(() => null)
 	const channel = info?.channel
-	if (!channel)
+	if (!channel) {
+		const token = await getToken()
+		if (token) {
+			try {
+				const userInfo = await client.conversations.info({
+					token,
+					channel: channelId,
+				})
+				if (userInfo.channel)
+					return {
+						label: await channelLabel(client, userInfo.channel),
+						token,
+					}
+			} catch (error) {
+				await forgetIfDead(person, error)
+				if (slackErrorCode(error) === "missing_scope")
+					return {
+						note: "I couldn't read that conversation with their Slack connection (missing_scope); they can reconnect with `slack connect`.",
+					}
+			}
+		}
 		return {
 			note: "I can't see that conversation; I'm probably not in it.",
 		}
-	const label = channel.is_im
-		? "a direct message"
-		: channel.is_mpim
-			? "a group DM"
-			: `#${channel.name}`
+	}
+	const label = await channelLabel(client, channel)
 	if (!channel.is_private && !channel.is_im && !channel.is_mpim)
 		return { label }
 
@@ -397,7 +550,7 @@ async function readableBy(
 		const page = await client.conversations
 			.members({ channel: channelId, limit: 1000, cursor })
 			.catch(() => null)
-		member = page?.members?.includes(userId) ?? false
+		member = page?.members?.includes(person.userId) ?? false
 		cursor = page?.response_metadata?.next_cursor || undefined
 	} while (!member && cursor)
 	return member
@@ -429,7 +582,8 @@ function findChannels(messages: SlackMessage[]): string[] {
 async function readChannel(
 	client: WebClient,
 	channelId: string,
-	userId: string,
+	person: Person,
+	getToken: () => Promise<string | null>,
 ): Promise<
 	| {
 			label: string
@@ -438,12 +592,13 @@ async function readChannel(
 	  }
 	| { note: string }
 > {
-	const access = await readableBy(client, channelId, userId)
+	const access = await readableBy(client, channelId, person, getToken)
 	if ("note" in access) return access
-	try {
+	const fetchHistory = async (token?: string) => {
 		const history = await client.conversations.history({
 			channel: channelId,
 			limit: CHANNEL_MESSAGES,
+			...(token ? { token } : {}),
 		})
 		const messages = ((history.messages ?? []) as SlackMessage[])
 			.reverse()
@@ -460,6 +615,8 @@ async function readChannel(
 						client,
 						channelId,
 						parent.ts!,
+						{},
+						token,
 					).catch(() => [])
 					const latest = thread.filter(
 						reply =>
@@ -470,13 +627,38 @@ async function readChannel(
 			),
 		)
 		return { label: access.label, messages, replies }
+	}
+	let usedToken = access.token
+	try {
+		return await fetchHistory(usedToken)
 	} catch (error) {
-		const code = (error as { data?: { error?: string } }).data?.error
+		if (!usedToken && slackErrorCode(error) === "not_in_channel") {
+			const fallback = await getToken()
+			if (fallback) {
+				usedToken = fallback
+				try {
+					return await fetchHistory(fallback)
+				} catch (fallbackError) {
+					await forgetIfDead(person, fallbackError)
+					const fallbackCode = slackErrorCode(fallbackError)
+					return {
+						note:
+							fallbackCode === "missing_scope"
+								? `I couldn't read ${access.label} with their Slack connection (missing_scope); they can reconnect with \`slack connect\`.`
+								: `I couldn't read ${access.label} (${fallbackCode ?? fallbackError}).`,
+					}
+				}
+			}
+		}
+		if (usedToken) await forgetIfDead(person, error)
+		const code = slackErrorCode(error)
 		return {
 			note:
 				code === "not_in_channel"
 					? `I'm not in ${access.label}; someone can add me with /invite @${systemName()}.`
-					: `I couldn't read ${access.label} (${code ?? error}).`,
+					: code === "missing_scope"
+						? `I couldn't read ${access.label} with their Slack connection (missing_scope); they can reconnect with \`slack connect\`.`
+						: `I couldn't read ${access.label} (${code ?? error}).`,
 		}
 	}
 }
@@ -484,15 +666,21 @@ async function readChannel(
 async function resolveLink(
 	client: WebClient,
 	link: SlackLink,
-	userId: string,
+	person: Person,
+	getToken: () => Promise<string | null>,
 ): Promise<LinkedConversation> {
-	const access = await readableBy(client, link.channel, userId)
+	const access = await readableBy(client, link.channel, person, getToken)
 	if ("note" in access) return { link, note: access.note }
 	const { label } = access
-
-	try {
+	const fetchThread = async (token?: string) => {
 		let messages = (
-			await threadMessages(client, link.channel, link.threadTs ?? link.ts)
+			await threadMessages(
+				client,
+				link.channel,
+				link.threadTs ?? link.ts,
+				{},
+				token,
+			)
 		).filter(isConversation)
 		// Very long threads: the start and the most recent part.
 		if (messages.length > MAX_LINKED_MESSAGES)
@@ -501,12 +689,39 @@ async function resolveLink(
 				...messages.slice(-(MAX_LINKED_MESSAGES - 1)),
 			]
 		return { link, label, messages }
+	}
+
+	let usedToken = access.token
+	try {
+		return await fetchThread(usedToken)
 	} catch (error) {
-		const code = (error as { data?: { error?: string } }).data?.error
+		if (!usedToken && slackErrorCode(error) === "not_in_channel") {
+			const fallback = await getToken()
+			if (fallback) {
+				usedToken = fallback
+				try {
+					return await fetchThread(fallback)
+				} catch (fallbackError) {
+					await forgetIfDead(person, fallbackError)
+					const fallbackCode = slackErrorCode(fallbackError)
+					return {
+						link,
+						note:
+							fallbackCode === "missing_scope"
+								? "I couldn't read it with their Slack connection (missing_scope); they can reconnect with `slack connect`."
+								: `I couldn't read it (${fallbackCode ?? fallbackError}).`,
+					}
+				}
+			}
+		}
+		if (usedToken) await forgetIfDead(person, error)
+		const code = slackErrorCode(error)
 		const note =
 			code === "not_in_channel"
 				? `I'm not in ${label}; someone can add me with /invite @${systemName()}.`
-				: `I couldn't read it (${code ?? error}).`
+				: code === "missing_scope"
+					? "I couldn't read it with their Slack connection (missing_scope); they can reconnect with `slack connect`."
+					: `I couldn't read it (${code ?? error}).`
 		return { link, note }
 	}
 }
@@ -540,7 +755,7 @@ export async function steerInput(options: {
 		botUserId,
 		new Set([trigger.userId]),
 	)
-	const attachments = (message.files ?? [])
+	const attachments = messageFiles(message)
 		.map(asAttachment)
 		.filter(attachment => attachment !== null)
 		.slice(-MAX_ATTACHMENTS)
@@ -589,6 +804,9 @@ export async function buildTurnInput(options: {
 
 	// Conversations linked anywhere in the thread that Codex hasn't been given yet (not this thread
 	// itself), read like the thread. Earlier ones are already in its history.
+	const person: Person = { teamId: trigger.teamId, userId: trigger.userId }
+	let tokenPromise: Promise<string | null> | undefined
+	const getToken = () => (tokenPromise ??= userToken(person))
 	const linkKey = (link: SlackLink) =>
 		`${link.channel}:${link.threadTs ?? link.ts}`
 	const given = new Set([
@@ -597,12 +815,12 @@ export async function buildTurnInput(options: {
 	])
 	const links = findLinks(seen).filter(link => !given.has(linkKey(link)))
 	const linked = await Promise.all(
-		links.map(link => resolveLink(client, link, trigger.userId)),
+		links.map(link => resolveLink(client, link, person, getToken)),
 	)
 	const linkedSections = await Promise.all(
 		linked.map(async conversation => {
 			if ("note" in conversation)
-				return `Linked conversation (not included): ${conversation.note}`
+				return `Linked conversation (${linkKey(conversation.link)}, not included): ${conversation.note}`
 			const kind = conversation.messages.length > 1 ? "thread" : "message"
 			const body = await Promise.all(
 				conversation.messages.map(message =>
@@ -623,7 +841,12 @@ export async function buildTurnInput(options: {
 	// fresh each time they're mentioned. Left out of the person's history log (too bulky).
 	const channelSections = await Promise.all(
 		findChannels(messages).map(async channelId => {
-			const channel = await readChannel(client, channelId, trigger.userId)
+			const channel = await readChannel(
+				client,
+				channelId,
+				person,
+				getToken,
+			)
 			if ("note" in channel)
 				return `Mentioned channel <#${channelId}> (not included): ${channel.note}`
 			const body = await Promise.all(
@@ -652,7 +875,7 @@ export async function buildTurnInput(options: {
 
 	// Linked conversations' files first, so this thread's own most recent ones win the cap.
 	const attachments = [...linkedMessages, ...messages]
-		.flatMap(message => message.files ?? [])
+		.flatMap(messageFiles)
 		.map(asAttachment)
 		.filter(attachment => attachment !== null)
 		.filter(
