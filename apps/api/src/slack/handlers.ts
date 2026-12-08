@@ -218,6 +218,21 @@ const isStop = (trigger: Trigger, botUserId: string) =>
 		.replace(new RegExp(`<@${botUserId}(?:\\|[^>]*)?>`, "g"), "")
 		.trim() === "STOP"
 
+/** Ordinary mention, DM or thread-reply triggers (not answers, reactions, shortcuts or commands). */
+const isPlainMessageTrigger = (trigger: Trigger) =>
+	!trigger.via && !trigger.request?.trim()
+
+/** Keeps the newer Slack timestamp so older callbacks or out-of-order events never rewind lastSeenTs. */
+function newerTs(a: string | undefined, b: string | undefined): string {
+	if (!a) return b ?? ""
+	if (!b) return a
+	const na = Number(a)
+	const nb = Number(b)
+	if (Number.isNaN(na)) return b
+	if (Number.isNaN(nb)) return a
+	return nb > na ? b : a
+}
+
 /** Adds a reaction; false if Slack refused it (unknown emoji, no access). */
 async function react(
 	client: WebClient,
@@ -307,6 +322,19 @@ async function handle(
 			scheduled: false,
 		}
 		try {
+			const personal = await configFor(config, user)
+			agentName = personal.agent
+			// Their agent's own conversation; one from another agent (they switched) starts over.
+			let session = await getSession(key).then(found =>
+				found?.agent === personal.agent ? found : undefined,
+			)
+			// An earlier turn already included this message (out-of-order delivery or steering).
+			if (
+				isPlainMessageTrigger(trigger) &&
+				session &&
+				Number(trigger.ts) <= Number(session.lastSeenTs)
+			)
+				return
 			const as = await postAs(user)
 			if (!quiet) {
 				await agent.start(as)
@@ -391,9 +419,7 @@ async function handle(
 				}
 				notifyStep(step)
 			}
-			const personal = await configFor(config, user)
 			const showAttribution = await attributionEnabled(user)
-			agentName = personal.agent
 			let currentAttribution: Attribution = {
 				agent: personal.agent,
 				model: personal.model || undefined,
@@ -405,13 +431,12 @@ async function handle(
 				currentAttribution = next
 				setTurnAttribution(turnTarget, next)
 			}
-			// Their agent's own conversation; one from another agent (they switched) starts over.
-			let session = await getSession(key).then(found =>
-				found?.agent === personal.agent ? found : undefined,
-			)
 			let turn: TurnInput
 			// Messages added to this turn while it runs (steerInto).
-			const steered: Steered = { seen: trigger.ts, lines: [] }
+			const steered: Steered = {
+				seen: newerTs(session?.lastSeenTs, trigger.ts),
+				lines: [],
+			}
 			const timezone = await userTimezone(client, trigger.userId)
 			let result: TurnResult
 			for (let attempt = 1; ; attempt++) {
@@ -426,6 +451,10 @@ async function handle(
 						botUserId,
 						contextMessages: config.contextMessages,
 					})
+					if (isPlainMessageTrigger(trigger) && turn.empty) {
+						await reply.discard()
+						return
+					}
 					const files = await downloadAttachments(
 						config.slackBotToken,
 						turn.attachments,
@@ -473,6 +502,7 @@ async function handle(
 					if (failure.resetThread && session) {
 						await deleteSession(key)
 						session = undefined
+						steered.seen = trigger.ts
 					}
 					if (!failure.retry || attempt >= MAX_ATTEMPTS)
 						throw new TurnFailed(failure)
@@ -630,7 +660,7 @@ async function handle(
 			await saveSession(key, {
 				agent: personal.agent,
 				threadId: result.threadId,
-				lastSeenTs: steered.seen,
+				lastSeenTs: newerTs(session?.lastSeenTs, steered.seen),
 				linked: [
 					...new Set([...(session?.linked ?? []), ...turn.linked]),
 				],
@@ -803,6 +833,7 @@ async function steerInto(
 ): Promise<boolean> {
 	const running = steering.get(key)
 	if (!running || trigger.via) return false
+	if (Number(trigger.ts) <= Number(running.steered.seen)) return false
 	try {
 		const input = await steerInput({ client, trigger, botUserId })
 		if (!input) return false
@@ -827,7 +858,7 @@ async function steerInto(
 			!(await running.steer(steerText, files))
 		)
 			return false
-		running.steered.seen = trigger.ts
+		running.steered.seen = newerTs(running.steered.seen, trigger.ts)
 		hearWords(key, trigger.text)
 		running.steered.lines.push(input.line)
 		if (explicit) {

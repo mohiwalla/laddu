@@ -2082,3 +2082,344 @@ test("untagged group message steered into a running turn does not add an eyes re
 		for (const spy of extraSpies) spy.mockRestore()
 	}
 })
+
+test("skips a normal message trigger whose ts <= session.lastSeenTs without invoking runTurn", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	const reply = {
+		ts: "15.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const run = spyOn(agents, "runTurn").mockResolvedValue({
+		threadId: "t-seen",
+		text: "Your last message came through empty.",
+		files: [],
+		skipped: [],
+	})
+	const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
+	const opened = spyOn(replies, "openReply").mockResolvedValue(reply)
+	const threadTs = `1793600000.${String(++sequence).padStart(6, "0")}`
+	const olderTs = `1793600001.${String(sequence).padStart(6, "0")}`
+	const newerSeenTs = `1793600002.${String(sequence).padStart(6, "0")}`
+	extraSpies.push(
+		run,
+		save,
+		opened,
+		spyOn(sessions, "getSession").mockResolvedValue({
+			agent: "codex",
+			threadId: "t-seen",
+			lastSeenTs: newerSeenTs,
+		}),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMention!: (args: unknown) => Promise<void>
+		const apiCall = mock(async () => ({ ok: true }))
+		const client = {
+			apiCall,
+			reactions: { add: mock(async () => ({ ok: true })) },
+			users: {
+				info: mock(async ({ user }: { user: string }) => ({
+					user: { real_name: user, tz: "UTC" },
+				})),
+			},
+			conversations: {
+				info: mock(async () => ({
+					channel: { id: "C_SEEN", name: "general" },
+				})),
+				replies: mock(async () => ({
+					messages: [
+						{
+							ts: olderTs,
+							user: userId,
+							text: `<@${botUserId}> earlier message`,
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			event: (name: string, handler: typeof onMention) => {
+				if (name === "app_mention") onMention = handler
+			},
+			message: () => {},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		await onMention({
+			event: {
+				channel: "C_SEEN",
+				user: userId,
+				text: `<@${botUserId}> earlier message`,
+				ts: olderTs,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await done
+		expect(run).not.toHaveBeenCalled()
+		expect(save).not.toHaveBeenCalled()
+		expect(reply.finish).not.toHaveBeenCalled()
+		expect(opened).not.toHaveBeenCalled()
+		expect(apiCall).not.toHaveBeenCalled()
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("skips a normal message trigger when buildTurnInput produces an empty turn", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	const reply = {
+		ts: "16.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const run = spyOn(agents, "runTurn").mockResolvedValue({
+		threadId: "t-deleted",
+		text: "Your last message came through empty.",
+		files: [],
+		skipped: [],
+	})
+	const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
+	const threadTs = `1793700000.${String(++sequence).padStart(6, "0")}`
+	const seenTs = `1793700001.${String(sequence).padStart(6, "0")}`
+	const deletedTs = `1793700002.${String(sequence).padStart(6, "0")}`
+	extraSpies.push(
+		run,
+		save,
+		spyOn(sessions, "getSession").mockResolvedValue({
+			agent: "codex",
+			threadId: "t-deleted",
+			lastSeenTs: seenTs,
+		}),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMention!: (args: unknown) => Promise<void>
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({ ok: true })) },
+			users: {
+				info: mock(async ({ user }: { user: string }) => ({
+					user: { real_name: user, tz: "UTC" },
+				})),
+			},
+			conversations: {
+				info: mock(async () => ({
+					channel: { id: "C_DELETED", name: "general" },
+				})),
+				// Triggering message was already deleted before fetchMessages ran.
+				replies: mock(async () => ({
+					messages: [
+						{
+							ts: seenTs,
+							user: userId,
+							text: "already seen message",
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			event: (name: string, handler: typeof onMention) => {
+				if (name === "app_mention") onMention = handler
+			},
+			message: () => {},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		await onMention({
+			event: {
+				channel: "C_DELETED",
+				user: userId,
+				text: `<@${botUserId}> deleted right away`,
+				ts: deletedTs,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await done
+		expect(run).not.toHaveBeenCalled()
+		expect(save).not.toHaveBeenCalled()
+		expect(reply.discard).toHaveBeenCalledTimes(1)
+		expect(reply.finish).not.toHaveBeenCalled()
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("via answer trigger with ts <= session.lastSeenTs still runs with trigger.request and does not rewind lastSeenTs", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	const reply = {
+		ts: "17.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const threadTs = `1793800000.${String(++sequence).padStart(6, "0")}`
+	const olderCardTs = `1793800001.${String(sequence).padStart(6, "0")}`
+	const newerSeenTs = `1793800005.${String(sequence).padStart(6, "0")}`
+	let capturedInput = ""
+	const run = spyOn(agents, "runTurn").mockImplementation(async options => {
+		capturedInput = options.input
+		return {
+			threadId: "t-answer",
+			text: "Proceeding with option B.",
+			files: [],
+			skipped: [],
+		}
+	})
+	const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
+	let onAnswer!: Parameters<typeof questions.registerQuestions>[1]
+	extraSpies.push(
+		run,
+		save,
+		spyOn(questions, "registerQuestions").mockImplementation(
+			(_app, handler) => {
+				onAnswer = handler
+			},
+		),
+		spyOn(sessions, "getSession").mockResolvedValue({
+			agent: "codex",
+			threadId: "t-answer",
+			lastSeenTs: newerSeenTs,
+		}),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({ ok: true })) },
+			users: {
+				info: mock(async ({ user }: { user: string }) => ({
+					user: { real_name: user, tz: "UTC" },
+				})),
+			},
+			conversations: {
+				info: mock(async () => ({
+					channel: { id: "C_ANSWER", name: "general" },
+				})),
+				replies: mock(async () => ({
+					messages: [
+						{
+							ts: olderCardTs,
+							user: botUserId,
+							text: "Which option should I use?",
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			client,
+			event: () => {},
+			message: () => {},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		onAnswer(
+			{
+				teamId: "T_TEAM",
+				userId,
+				channel: "C_ANSWER",
+				threadTs,
+				ts: olderCardTs,
+			},
+			'They answered "Proceed with option B".',
+		)
+		await done
+		expect(run).toHaveBeenCalledTimes(1)
+		expect(capturedInput).toContain(
+			'They answered "Proceed with option B".',
+		)
+		expect(save).toHaveBeenCalledWith(
+			`C_ANSWER:${threadTs}:${userId}`,
+			expect.objectContaining({
+				agent: "codex",
+				threadId: "t-answer",
+				lastSeenTs: newerSeenTs,
+			}),
+		)
+		expect(reply.finish).toHaveBeenCalledWith(
+			"Proceeding with option B.",
+			"Codex",
+		)
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
