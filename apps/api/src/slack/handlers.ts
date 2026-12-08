@@ -211,8 +211,12 @@ const typedRequest = (trigger: Trigger) =>
 			? trigger.request
 			: undefined
 
-/** "STOP" on its own, in capitals (a mention of laddu around it is fine). */
-const isStop = (trigger: Trigger) => ownWords(trigger) === "STOP"
+/** "STOP" on its own, in capitals (a mention of laddu around it is fine, not someone else). */
+const isStop = (trigger: Trigger, botUserId: string) =>
+	!trigger.via &&
+	(trigger.text ?? "")
+		.replace(new RegExp(`<@${botUserId}(?:\\|[^>]*)?>`, "g"), "")
+		.trim() === "STOP"
 
 /** Adds a reaction; false if Slack refused it (unknown emoji, no access). */
 async function react(
@@ -243,7 +247,7 @@ async function handle(
 	const key = sessionKey(trigger.channel, threadTs, trigger.userId)
 	// STOP ends this person's work in this thread (running and queued), nobody else's; their reply
 	// there says Stopped.
-	if (isStop(trigger)) {
+	if (isStop(trigger, botUserId)) {
 		const stopped = agentSessions.stop(
 			trigger.channel,
 			threadTs,
@@ -268,7 +272,9 @@ async function handle(
 		return
 	}
 	// laddu asked them something here (`slack ask`): a typed reply answers it, as their next message.
-	if (ownWords(trigger)) closeWithMessage(client, key)
+	// For quiet group replies, defer closing until the model accepts the message (doesn't [SKIP]).
+	const hasTypedWords = Boolean(ownWords(trigger))
+	if (!quiet && hasTypedWords) closeWithMessage(client, key)
 	// laddu is already working on something of theirs here: this message goes into that turn.
 	if (
 		steering.has(key) &&
@@ -332,9 +338,17 @@ async function handle(
 				})
 				activeTurnRetry = null
 			}
+			const turnStarted = Date.now()
+			let questionClosed = !quiet
+			const closeDeferredQuestions = () => {
+				if (questionClosed || !hasTypedWords) return
+				questionClosed = true
+				closeWithMessage(client, key, turnStarted)
+			}
 			const promote = async () => {
 				if (!quiet) return
 				quiet = false
+				closeDeferredQuestions()
 				if (!started) {
 					started = true
 					await agent.start(as).catch(() => {})
@@ -350,6 +364,7 @@ async function handle(
 						suppressedNotices.set(step.id, step)
 					return
 				}
+				if (!step.notice) closeDeferredQuestions()
 				if (!started) {
 					started = true
 					suppressedNotices.clear()
@@ -397,7 +412,6 @@ async function handle(
 			let turn: TurnInput
 			// Messages added to this turn while it runs (steerInto).
 			const steered: Steered = { seen: trigger.ts, lines: [] }
-			const turnStarted = Date.now()
 			const timezone = await userTimezone(client, trigger.userId)
 			let result: TurnResult
 			for (let attempt = 1; ; attempt++) {
@@ -626,6 +640,7 @@ async function handle(
 				await reply.discard()
 				return
 			}
+			closeDeferredQuestions()
 			// Nothing to say (e.g. "thanks"): Codex answers with just [REACT:emoji] and laddu only reacts.
 			// Asking them for a key: the private request is its message, and it carries on once they've
 			// added it.
@@ -815,8 +830,10 @@ async function steerInto(
 		running.steered.seen = trigger.ts
 		hearWords(key, trigger.text)
 		running.steered.lines.push(input.line)
-		if (explicit) await running.promote()
-		await react(client, trigger.channel, trigger.ts, "eyes")
+		if (explicit) {
+			await running.promote()
+			await react(client, trigger.channel, trigger.ts, "eyes")
+		}
 		return true
 	} catch (error) {
 		console.warn(

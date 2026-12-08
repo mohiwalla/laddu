@@ -403,11 +403,16 @@ export async function ask(
 
 /**
  * A message from them in the thread: their reply to whatever laddu asked them there, so it closes
- * those questions and goes on as their next message. Whether any were open.
+ * those questions and goes on as their next message. Pass `before` to close only questions asked
+ * earlier than a given timestamp (e.g. before a deferred quiet turn started). Whether any were open.
  */
-export function closeWithMessage(client: WebClient, key: string): boolean {
+export function closeWithMessage(
+	client: WebClient,
+	key: string,
+	before = Infinity,
+): boolean {
 	const open = [...questions.values()].filter(
-		question => question.key === key,
+		question => question.key === key && question.askedAt < before,
 	)
 	for (const question of open) {
 		questions.delete(question.id)

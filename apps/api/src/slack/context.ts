@@ -760,8 +760,12 @@ export async function steerInput(options: {
 		.map(asAttachment)
 		.filter(attachment => attachment !== null)
 		.slice(-MAX_ATTACHMENTS)
+	const intro =
+		trigger.untagged === "group"
+			? `New untagged message from ${await userName(client, trigger.userId)} in this thread, sent while you were working (others are involved here). Decide whether it's meant for you (e.g. a follow-up or asking you to act on or notify someone else like "inform @Name"); if so, incorporate it into your current work. If they're talking directly to someone else or among themselves (e.g. "@Name what do you think?"), ignore it and keep working on your current task unchanged:`
+			: `New message from ${await userName(client, trigger.userId)} in this thread, sent while you were working. It updates their request; where it conflicts with what they asked before, follow this one:`
 	return {
-		text: `New message from ${await userName(client, trigger.userId)} in this thread, sent while you were working. It updates their request; where it conflicts with what they asked before, follow this one:\n${line}`,
+		text: `${intro}\n${line}`,
 		attachments,
 		line,
 	}
