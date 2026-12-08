@@ -47,8 +47,9 @@ RUN arch="$(dpkg --print-architecture)" \
  && rm -rf /var/lib/apt/lists/* /tmp/kasmvnc.deb
 # For every Chromium launch (from laddu, the menu, or someone who took control): the container is
 # the sandbox (Chromium's own needs namespaces the container doesn't grant), pages appear in the
-# accessibility tree, and saved passwords work without a desktop keyring.
-RUN printf '%s\n' 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --test-type --force-renderer-accessibility --password-store=basic --no-first-run --no-default-browser-check"' \
+# accessibility tree, saved passwords work without a desktop keyring, and crash/restore bubbles
+# don't block the browser after desktop stops.
+RUN printf '%s\n' 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --test-type --force-renderer-accessibility --password-store=basic --no-first-run --no-default-browser-check --disable-session-crashed-bubble --noerrdialogs"' \
       > /etc/chromium.d/laddu
 # Fonts for the desktop and the pages it shows: Inter for the interface and sans-serif text
 # (instead of DejaVu), also where pages ask for Apple, Windows or Android UI fonts by name;

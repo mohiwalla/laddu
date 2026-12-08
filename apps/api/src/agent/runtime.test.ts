@@ -215,3 +215,166 @@ with tempfile.TemporaryDirectory() as tmp:
 	expect(stdout).toBe("")
 	expect(code).toBe(0)
 })
+
+test("desktop clears Chromium crash state in Preferences only when no live Chromium owns the profile", async () => {
+	const command = Bun.fileURLToPath(
+		new URL("../../runtime/desktop", import.meta.url),
+	)
+	const child = Bun.spawn(
+		[
+			"python3",
+			"-c",
+			`
+import json, os, runpy, sys, tempfile
+from pathlib import Path
+
+module = runpy.run_path(sys.argv[1])
+clear = module["clear_stale_chromium_locks"]
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    proc = root / "proc"
+
+    def make_proc(pid, argv0):
+        d = proc / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "cmdline").write_bytes(argv0.encode() + b"\\0--no-sandbox\\0")
+
+    def write_prefs(profile_dir, subdir, payload):
+        target = profile_dir / subdir / "Preferences"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(payload, str):
+            target.write_text(payload, encoding="utf-8")
+        else:
+            target.write_text(json.dumps(payload), encoding="utf-8")
+        return target
+
+    # 1. No SingletonLock: resets Default and Profile * Preferences without clobbering other keys
+    p1 = root / "no-lock-crashed"
+    p1.mkdir()
+    default_p1 = write_prefs(p1, "Default", {
+        "browser": {"check_default_browser": False},
+        "profile": {"name": "Laddu", "exit_type": "Crashed", "exited_cleanly": False},
+    })
+    extra_p1 = write_prefs(p1, "Profile 1", {
+        "homepage": "https://example.com",
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    assert clear(p1, hostname="laddu", proc_root=proc) is True
+    assert json.loads(default_p1.read_text(encoding="utf-8")) == {
+        "browser": {"check_default_browser": False},
+        "profile": {"name": "Laddu", "exit_type": "Normal", "exited_cleanly": True},
+    }
+    assert json.loads(extra_p1.read_text(encoding="utf-8")) == {
+        "homepage": "https://example.com",
+        "profile": {"exit_type": "Normal", "exited_cleanly": True},
+    }
+    # Second run is a no-op once already clean
+    assert clear(p1, hostname="laddu", proc_root=proc) is False
+
+    # 2. Stale SingletonLock + crashed Preferences: removes lock files and resets Preferences
+    p_stale = root / "stale-lock-crashed"
+    p_stale.mkdir()
+    os.symlink("dot-9117", p_stale / "SingletonLock")
+    os.symlink("123456789", p_stale / "SingletonCookie")
+    default_stale = write_prefs(p_stale, "Default", {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    assert clear(p_stale, hostname="laddu", proc_root=proc) is True
+    assert not os.path.lexists(p_stale / "SingletonLock")
+    assert not os.path.lexists(p_stale / "SingletonCookie")
+    assert json.loads(default_stale.read_text(encoding="utf-8")) == {
+        "profile": {"exit_type": "Normal", "exited_cleanly": True},
+    }
+
+    # 3. Missing profile directory returns False cleanly
+    assert clear(root / "does-not-exist", hostname="laddu", proc_root=proc) is False
+
+    # 4. Live Chromium owning SingletonLock: leaves Preferences untouched
+    make_proc(500, "/usr/lib/chromium/chromium")
+    p2 = root / "live-crashed"
+    p2.mkdir()
+    os.symlink("laddu-500", p2 / "SingletonLock")
+    default_p2 = write_prefs(p2, "Default", {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    assert clear(p2, hostname="laddu", proc_root=proc) is False
+    assert json.loads(default_p2.read_text(encoding="utf-8")) == {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    }
+
+    # 5. Malformed / non-object JSON does not crash and does not block sibling profile cleanup
+    p3 = root / "malformed"
+    p3.mkdir()
+    bad_p3 = write_prefs(p3, "Default", "{not valid json")
+    list_p3 = write_prefs(p3, "Profile 1", "[1, 2, 3]")
+    good_p3 = write_prefs(p3, "Profile 2", {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    assert clear(p3, hostname="laddu", proc_root=proc) is True
+    assert bad_p3.read_text(encoding="utf-8") == "{not valid json"
+    assert list_p3.read_text(encoding="utf-8") == "[1, 2, 3]"
+    assert json.loads(good_p3.read_text(encoding="utf-8")) == {
+        "profile": {"exit_type": "Normal", "exited_cleanly": True},
+    }
+
+    # 6. desktop stop() resets crash state once Chromium is not running
+    p4 = root / "stop-cleanup"
+    p4.mkdir()
+    default_p4 = write_prefs(p4, "Default", {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    g = module["stop"].__globals__
+    g.update(
+        CHROMIUM_DIR=p4,
+        ENV_FILE=root / "stop-env.json",
+        run=lambda *args, **kwargs: None,
+    )
+    module["stop"]()
+    assert json.loads(default_p4.read_text(encoding="utf-8")) == {
+        "profile": {"exit_type": "Normal", "exited_cleanly": True},
+    }
+
+    # 7. desktop start() resets crash state even when X is already running and no SingletonLock exists
+    p5 = root / "start-cleanup"
+    p5.mkdir()
+    default_p5 = write_prefs(p5, "Default", {
+        "profile": {"exit_type": "Crashed", "exited_cleanly": False},
+    })
+    start_env = root / "start-env.json"
+    start_env.write_text("{}")
+    g.update(
+        CHROMIUM_DIR=p5,
+        ENV_FILE=start_env,
+        x_running=lambda: True,
+    )
+    assert module["start"]() is False
+    assert json.loads(default_p5.read_text(encoding="utf-8")) == {
+        "profile": {"exit_type": "Normal", "exited_cleanly": True},
+    }
+`,
+			command,
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	)
+	const [code, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	])
+	expect(stderr).toBe("")
+	expect(stdout).toBe("")
+	expect(code).toBe(0)
+})
+
+test("runtime Dockerfile disables Chromium session crashed bubble and error dialogs", async () => {
+	const dockerfile = await Bun.file(
+		new URL("../../docker/Dockerfile", import.meta.url),
+	).text()
+	const chromiumConfig = dockerfile.match(
+		/export CHROMIUM_FLAGS="[^"]+"[\s\S]*?>\s*\/etc\/chromium\.d\/laddu/,
+	)?.[0]
+	expect(chromiumConfig).toBeDefined()
+	expect(chromiumConfig).toContain("--disable-session-crashed-bubble")
+	expect(chromiumConfig).toContain("--noerrdialogs")
+})
