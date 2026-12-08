@@ -4,6 +4,7 @@ import {
 	codexErrorText,
 	codexRetryNotice,
 	codexRetryTracker,
+	isCodexAuthError,
 	isCodexUsageLimit,
 	parseCodexRetryLog,
 } from "./codex"
@@ -90,6 +91,62 @@ test("isCodexUsageLimit detects structured usageLimitExceeded and text notices",
 			additionalDetails: "429 Too Many Requests",
 		}),
 	).toBe(false)
+})
+
+test("isCodexAuthError detects revoked refresh tokens and structured unauthorized errors", () => {
+	expect(
+		isCodexAuthError(
+			"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+		),
+	).toBe(true)
+	expect(
+		isCodexAuthError({
+			message:
+				"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+		}),
+	).toBe(true)
+	expect(
+		isCodexAuthError({
+			message: "Turn failed",
+			additionalDetails: "refresh_token_reused",
+		}),
+	).toBe(true)
+	expect(isCodexAuthError("refresh token was revoked")).toBe(true)
+	expect(isCodexAuthError("token could not be refreshed")).toBe(true)
+	expect(isCodexAuthError("invalid_grant")).toBe(true)
+	expect(isCodexAuthError("Please log out and sign in again")).toBe(true)
+	expect(
+		isCodexAuthError({
+			message: "Request failed",
+			codexErrorInfo: "unauthorized",
+		}),
+	).toBe(true)
+	expect(
+		isCodexAuthError({
+			message: "Request failed",
+			codexErrorInfo: { unauthorized: {} },
+		}),
+	).toBe(true)
+
+	expect(isCodexAuthError(null)).toBe(false)
+	expect(isCodexAuthError(undefined)).toBe(false)
+	expect(isCodexAuthError("")).toBe(false)
+	expect(
+		isCodexAuthError({
+			message: "Reconnecting... 1/5",
+			codexErrorInfo: "rateLimitExceeded",
+			additionalDetails: "429 Too Many Requests",
+		}),
+	).toBe(false)
+	expect(
+		isCodexAuthError({
+			message: "You've hit your usage limit.",
+			codexErrorInfo: "usageLimitExceeded",
+		}),
+	).toBe(false)
+	expect(isCodexAuthError("stream disconnected before completion")).toBe(
+		false,
+	)
 })
 
 test("codexErrorText combines message and additionalDetails without duplication", () => {

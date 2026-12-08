@@ -68,6 +68,28 @@ test("keeps stream disconnects and timeouts as transient connection errors", () 
 	expect(failure.retry).toBe(true)
 })
 
+test("classifies revoked or unrefreshable ChatGPT refresh tokens as auth errors", () => {
+	for (const message of [
+		"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+		"refresh token was revoked",
+		"refresh_token_reused",
+		"token could not be refreshed",
+		"invalid_grant",
+		"Please log out and sign in again",
+	]) {
+		const failure = classify(new Error(message))
+		expect(failure.kind).toBe("auth")
+		expect(failure.retry).toBe(false)
+		expect(failure.resetThread).toBe(false)
+		expect(failure.message).toContain(
+			"ChatGPT sign-in expired or was revoked",
+		)
+	}
+
+	const unknown = classify(new Error("unexpected parser failure"))
+	expect(unknown.kind).toBe("unknown")
+})
+
 test("formats retry delays and retry step titles cleanly", () => {
 	expect(formatRetryDelay(5_000)).toBe("5s")
 	expect(formatRetryDelay(15_000)).toBe("15s")

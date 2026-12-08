@@ -16,7 +16,12 @@ import {
 	stopRun,
 } from "./containers"
 import { AppServer, asThreadItem } from "./app-server"
-import { CodexLimitError, formatRetryDelay, NotSignedInError } from "./errors"
+import {
+	CODEX_AUTH_ERROR_PATTERN,
+	CodexLimitError,
+	formatRetryDelay,
+	NotSignedInError,
+} from "./errors"
 import { stepTracker, type Step } from "./steps"
 import { runTool } from "./tools"
 import {
@@ -220,6 +225,33 @@ export function isCodexUsageLimit(
 	if (kind === "usageLimitExceeded") return true
 	const text = codexErrorText(error)
 	return !!text && /usage limit/i.test(text)
+}
+
+/** True when a Codex error indicates a revoked, expired, or unrefreshable ChatGPT sign-in. */
+export function isCodexAuthError(
+	error: CodexErrorPayload | null | undefined | string,
+): boolean {
+	if (!error) return false
+	if (typeof error === "string") return CODEX_AUTH_ERROR_PATTERN.test(error)
+	const { kind } = codexErrorTag(error.codexErrorInfo)
+	if (kind?.toLowerCase() === "unauthorized") return true
+	const text = codexErrorText(error)
+	return !!text && CODEX_AUTH_ERROR_PATTERN.test(text)
+}
+
+function throwIfCodexAuthError(error: unknown, user: TurnUser): void {
+	const candidate =
+		error instanceof Error
+			? error.message
+			: typeof error === "string"
+				? error
+				: error && typeof error === "object"
+					? (error as CodexErrorPayload)
+					: null
+	if (isCodexAuthError(candidate)) {
+		forgetCodexModels(user)
+		throw new NotSignedInError("codex")
+	}
 }
 
 /** Parsed retry line from Codex's `codex_core::responses_retry` stderr log. */
@@ -490,6 +522,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 	} catch (error) {
 		server.close()
 		await stop()
+		throwIfCodexAuthError(error, options.user)
 		throw error
 	}
 	const { saveFile, outbox, listOutbox } = workspace
@@ -589,9 +622,14 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 		let answer = ""
 		let lastError: string | null = null
 		let lastUsageLimit = false
+		let lastAuthError = false
 		// Subscribed before the turn starts, so no event is missed.
 		unlistenStderr = server.listenStderr(line => {
 			if (finished) return
+			if (isCodexAuthError(line)) {
+				lastAuthError = true
+				lastError ??= line
+			}
 			const parsed = parseCodexRetryLog(line)
 			if (!parsed) return
 			if (parsed.turnId && activeTurn && parsed.turnId !== activeTurn)
@@ -615,6 +653,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			status: string
 			error: string | null
 			usageLimit?: boolean
+			authError?: boolean
 		}>(resolve => {
 			server.listen(({ method, params }) => {
 				if (
@@ -670,15 +709,30 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 							CodexErrorPayload | undefined
 						const detail = codexErrorText(err)
 						const usageLimit = isCodexUsageLimit(err)
+						const authError = isCodexAuthError(err)
 						// Retry notices ("Reconnecting... 1/5", 429s, overloads) are surfaced as live
-						// progress steps instead of silent loading; hard usage limits still fail fast.
+						// progress steps instead of silent loading; hard usage limits and auth errors fail fast.
 						if (!params.willRetry) {
 							lastError = detail
 							lastUsageLimit = usageLimit
+							lastAuthError = authError
 							if (detail)
 								console.warn(
 									`[codex] ${threadId} error: ${detail}`,
 								)
+						} else if (authError) {
+							if (threadId && activeTurn)
+								void server
+									.request("turn/interrupt", {
+										threadId,
+										turnId: activeTurn,
+									})
+									.catch(() => {})
+							resolve({
+								status: "failed",
+								error: detail ?? "Not signed in to ChatGPT",
+								authError: true,
+							})
 						} else if (usageLimit) {
 							if (threadId && activeTurn)
 								void server
@@ -712,6 +766,7 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 							status: turn.status,
 							error: codexErrorText(turn.error),
 							usageLimit: isCodexUsageLimit(turn.error),
+							authError: isCodexAuthError(turn.error),
 						})
 					}
 				}
@@ -760,6 +815,10 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 		options.onSteerable?.(null)
 		options.signal?.throwIfAborted()
 		if (!ended) {
+			if (lastAuthError || isCodexAuthError(lastError)) {
+				forgetCodexModels(options.user)
+				throw new NotSignedInError("codex")
+			}
 			if (lastUsageLimit)
 				throw new CodexLimitError(lastError ?? "usage limit")
 			throw new Error(
@@ -767,6 +826,14 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			)
 		}
 		if (ended.status === "failed") {
+			if (
+				ended.authError ||
+				lastAuthError ||
+				isCodexAuthError(ended.error ?? lastError)
+			) {
+				forgetCodexModels(options.user)
+				throw new NotSignedInError("codex")
+			}
 			if (ended.usageLimit || lastUsageLimit)
 				throw new CodexLimitError(
 					ended.error ?? lastError ?? "usage limit",
@@ -787,6 +854,9 @@ export async function runCodexTurn(options: TurnOptions): Promise<TurnResult> {
 			skipped,
 			attribution,
 		}
+	} catch (error) {
+		throwIfCodexAuthError(error, options.user)
+		throw error
 	} finally {
 		unlistenStderr?.()
 		retries.clear()
