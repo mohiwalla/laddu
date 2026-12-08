@@ -17,17 +17,20 @@ send you this:".
   slack automate welcome <channel> "Welcome <@{user}>!"
   slack automate add '<JSON rule>' | list | history | remove|enable|disable <id>
   slack form '<JSON form>'
-  slack ask "<question>" [--choice "A" --choice "B" ...] [--multiple | --buttons] [--no-other]
+  slack ask '<question>' [--choice 'A' --choice 'B' ...] [--danger 'Deny'] [--multiple | --buttons | --radio] [--no-other]
   slack post "text" [--file <path>]...                    a message in this thread now, as you
   slack todo "done: First" "now: Second" "Third" [--title "Task name"]   your to-do list here
   slack ask '<JSON question>'                              a form: several fields in a popup
 
-ask puts a question to the person in this thread. Choices show as radio buttons (checkboxes with
---multiple; a dropdown past 10 choices, up to 100), with a Send button and "Something else..." for
-a typed answer unless --no-other. --buttons: up to 5 choices as one-click buttons. No choices: a
-typed answer. Use it instead of asking in your reply when you need their answer to carry on. It
-doesn't wait: end your turn right after it, replying with just [REACT:speech_balloon] (the
-question is your message). Their answer comes to you as a new message.
+ask puts a question to the person in this thread (Standard Markdown is supported). Pass `-` as the
+question to read it from stdin (e.g. `slack ask - --choice 'Approve' --danger 'Deny' --no-other <<'EOF'`),
+or single-quote the text so bash doesn't expand `$` amounts. Up to 5 short single-select choices
+automatically render as one-click buttons (first green, destructive labels or `--danger` red); use
+`--radio` for radio buttons, `--multiple` for checkboxes, or >10 choices for a dropdown. "Something
+else..." is offered for a typed answer unless `--no-other`. No choices asks for a typed answer. Use
+it instead of asking in your reply when you need their answer to carry on. It doesn't wait: end your
+turn right after it, replying with just [REACT:speech_balloon] (the question is your message). Their
+answer comes to you as a new message.
 
 post sends part of your answer while you keep working: when they ask for results as each one is
 ready, or a long task has a useful piece done. It goes out as you (your name and picture for them),
@@ -200,6 +203,17 @@ def file_transfer(path, destination=None, upload=None):
         sys.exit(f"error: {error}")
 
 
+class AddChoice(argparse.Action):
+    def __init__(self, option_strings, dest, style=None, **kwargs):
+        self.choice_style = style
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        items = list(getattr(namespace, self.dest, None) or [])
+        items.append({"text": values, "style": self.choice_style} if self.choice_style else values)
+        setattr(namespace, self.dest, items)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="slack", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -254,10 +268,14 @@ def main():
     form = commands.add_parser("form")
     form.add_argument("definition")
     question = commands.add_parser("ask")
-    question.add_argument("text")
-    question.add_argument("--choice", action="append", default=[])
+    question.add_argument("text", help="question text, JSON, @file, or - to read from stdin")
+    question.add_argument("--choice", dest="choices", action=AddChoice, default=[], help="add a choice")
+    question.add_argument("--primary", dest="choices", action=AddChoice, style="primary", help="add a green primary button choice")
+    question.add_argument("--danger", dest="choices", action=AddChoice, style="danger", help="add a red destructive button choice")
     question.add_argument("--multiple", action="store_true", help="let them tick several choices")
-    question.add_argument("--buttons", action="store_true", help="choices as one-click buttons")
+    layout = question.add_mutually_exclusive_group()
+    layout.add_argument("--buttons", action="store_true", help="choices as one-click buttons")
+    layout.add_argument("--radio", action="store_true", help="choices as radio buttons instead of one-click buttons")
     question.add_argument("--no-other", action="store_true", help="no typed answer besides the choices")
     automate = commands.add_parser("automate")
     automation_commands = automate.add_subparsers(dest="operation", required=True)
@@ -316,10 +334,16 @@ def main():
     elif args.command == "form":
         call("/slack/form", json_input(args.definition))
     elif args.command == "ask":
-        if args.text.lstrip().startswith("{") or args.text.startswith("@"):
-            ask(json_input(args.text))
+        raw = sys.stdin.read() if args.text == "-" else args.text
+        if raw.lstrip().startswith("{") or (args.text != "-" and raw.startswith("@")):
+            ask(json_input(raw))
         else:
-            ask({"text": args.text, "choices": args.choice, "multiple": args.multiple, "buttons": args.buttons, "other": not args.no_other})
+            body = {"text": raw, "choices": args.choices, "multiple": args.multiple, "other": not args.no_other}
+            if args.buttons:
+                body["buttons"] = True
+            elif args.radio:
+                body["buttons"] = False
+            ask(body)
     elif args.command == "automate":
         if args.operation == "welcome":
             body = {"operation": "add", "event": "member_joined_channel", "channel": args.channel, "action": "message", "text": args.text}
