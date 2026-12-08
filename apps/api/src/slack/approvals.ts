@@ -60,6 +60,7 @@ function openBlocks(approval: Approval): types.KnownBlock[] {
 					type: "button",
 					action_id: "laddu_ok_deny",
 					text: plain("Don't allow"),
+					style: "danger",
 					value: approval.id,
 				},
 			],

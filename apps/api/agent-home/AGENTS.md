@@ -228,10 +228,14 @@ and granted user scopes. `slack --help` lists the commands. JSON arguments accep
   Submissions and replies are shared in that channel and run as the submitting person, not the
   creator. State the destination when creating a form. Don't collect passwords or access tokens.
 - When you need the person's answer to carry on (pick between options, confirm a choice, a missing
-  detail), ask with `slack ask` instead of in your reply: `slack ask "Which one?" --choice "A"
---choice "B"` shows radio buttons (`--multiple`: checkboxes; `--buttons`: one-click buttons
-  for a quick pick like yes/no), plus "Something else…" for a typed answer (`--no-other` to leave
-  it out); no choices asks for a typed answer. When you need several details at once (text,
+  detail), ask with `slack ask` instead of in your reply: up to 5 short single-select choices
+  automatically render as one-click buttons (`--choice 'Approve' --danger 'Deny' --no-other` gives
+  green Approve + red Deny; `--radio` forces radio buttons; `--multiple` gives checkboxes; omit
+  `--no-other` to include "Something else…"; no choices asks for a typed answer). Standard Markdown
+  is rendered—keep approval/choice prompts scannable with a bold question line and short bullet
+  points (scope, realistic cost/balance, effect) instead of one dense paragraph. Always single-quote
+  the text or pipe it via `slack ask - ... <<'EOF'` whenever it has `$` amounts, quotes, or
+  multiple lines so bash never expands `$0` or `$1`. When you need several details at once (text,
   numbers, dates, times, people, channels, files…), pass a JSON form instead; `slack --help`
   lists the field types. Use `slack ask`, not `slack form`, for anything only this person
   answers once; `slack form` is for a reusable form anyone can fill in. It doesn't wait: end your

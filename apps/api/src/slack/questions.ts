@@ -26,13 +26,22 @@ export type Asker = {
 	threadTs: string
 }
 
+type ButtonStyle = "primary" | "danger"
+
+export type Choice = {
+	text: string
+	style?: ButtonStyle
+}
+
+type QuestionBlock = types.KnownBlock | { type: "markdown"; text: string }
+
 type Question = Asker & {
 	id: string
 	/** The session (channel:thread:user) whose turn asked. */
 	key: string
 	ts: string
 	text: string
-	choices: string[]
+	choices: Choice[]
 	multiple: boolean
 	/** Each choice is a button that answers in one click. */
 	buttons: boolean
@@ -49,6 +58,74 @@ type Question = Asker & {
 /** How long a question stays answerable. */
 const OPEN_MS = 24 * 3600_000
 const MAX_OPEN = 5
+/** Single-select questions with at most this many short choices default to one-click buttons. */
+const AUTO_BUTTON_MAX_CHOICES = 5
+const AUTO_BUTTON_MAX_LABEL = 30
+/** Bash expands `$0` in double-quoted dollar amounts like `$0.05` into `/bin/bash.05`. */
+const SHELL_EXPANDED_DOLLAR_ZERO = /\/(?:usr\/)?bin\/(?:ba|da|z)?sh\.\d/
+const DANGER_LABEL =
+	/^(deny|reject|decline|disapprove|refuse|cancel|abort|delete|remove|discard|don't\s+(approve|allow|send|run|delete|proceed|do\s+it)|do\s+not\s+(approve|allow|send|run|delete|proceed|do\s+it))$/
+
+function isDangerLabel(label: string): boolean {
+	return DANGER_LABEL.test(
+		label
+			.trim()
+			.toLowerCase()
+			.replace(/\u2019/g, "'"),
+	)
+}
+
+function resolveButtonStyle(
+	choices: Choice[],
+	choice: Choice,
+	index: number,
+): ButtonStyle | undefined {
+	if (choice.style) return choice.style
+	if (isDangerLabel(choice.text)) return "danger"
+	if (index === 0 && !choices.some(item => item.style === "primary"))
+		return "primary"
+	return undefined
+}
+
+function parseChoices(raw: unknown, limit: number): Choice[] {
+	const items = Array.isArray(raw) ? raw : []
+	if (!items.length) return []
+	if (items.length === 1 || items.length > limit)
+		throw new QuestionError(
+			`Give 2–${limit} different choices of at most 75 characters, or none for a typed answer.`,
+		)
+	const parsed: Choice[] = []
+	const seen = new Set<string>()
+	for (const item of items) {
+		let text = ""
+		let style: ButtonStyle | undefined
+		if (typeof item === "string") {
+			text = item.trim()
+		} else if (item && typeof item === "object" && !Array.isArray(item)) {
+			const record = item as Record<string, unknown>
+			text = typeof record.text === "string" ? record.text.trim() : ""
+			if (record.style !== undefined) {
+				if (record.style !== "primary" && record.style !== "danger")
+					throw new QuestionError(
+						`Choice style must be "primary" or "danger".`,
+					)
+				style = record.style
+			}
+		}
+		if (!text || text.length > 75 || seen.has(text))
+			throw new QuestionError(
+				`Give 2–${limit} different choices of at most 75 characters, or none for a typed answer.`,
+			)
+		seen.add(text)
+		parsed.push(style ? { text, style } : { text })
+	}
+	return parsed
+}
+
+function isBlockFallbackError(error: unknown): boolean {
+	const code = (error as { data?: { error?: string } })?.data?.error
+	return code === "invalid_blocks" || code === "msg_too_long"
+}
 
 const questions = new Map<string, Question>()
 
@@ -65,10 +142,16 @@ const escape = (text: string) =>
 
 const plain = (text: string) => ({ type: "plain_text" as const, text })
 
-function openBlocks(question: Question): types.KnownBlock[] {
+function textBlock(text: string, markdown: boolean): QuestionBlock {
+	return markdown
+		? { type: "markdown", text }
+		: { type: "section", text: { type: "mrkdwn", text } }
+}
+
+function openBlocks(question: Question, markdown = true): QuestionBlock[] {
 	const { choices, id } = question
 	const options = choices.map((choice, index) => ({
-		text: plain(choice),
+		text: plain(choice.text),
 		value: String(index),
 	}))
 	const typed = {
@@ -80,13 +163,16 @@ function openBlocks(question: Question): types.KnownBlock[] {
 	}
 	const buttons = question.buttons
 		? [
-				...choices.map((choice, index) => ({
-					type: "button" as const,
-					action_id: `laddu_ask_choice_${index}`,
-					text: plain(choice),
-					...(index === 0 ? { style: "primary" as const } : {}),
-					value: `${id}:${index}`,
-				})),
+				...choices.map((choice, index) => {
+					const style = resolveButtonStyle(choices, choice, index)
+					return {
+						type: "button" as const,
+						action_id: `laddu_ask_choice_${index}`,
+						text: plain(choice.text),
+						...(style ? { style } : {}),
+						value: `${id}:${index}`,
+					}
+				}),
 				...(question.other ? [typed] : []),
 			]
 		: [
@@ -117,7 +203,7 @@ function openBlocks(question: Question): types.KnownBlock[] {
 				options,
 			}
 	return [
-		{ type: "section", text: { type: "mrkdwn", text: question.text } },
+		textBlock(question.text, markdown),
 		...(options.length && !question.buttons
 			? [
 					{
@@ -145,27 +231,47 @@ function openBlocks(question: Question): types.KnownBlock[] {
 	]
 }
 
+function closeBlocks(
+	question: Question,
+	outcome: string,
+	markdown = true,
+): QuestionBlock[] {
+	return [
+		textBlock(question.text, markdown),
+		{
+			type: "context",
+			elements: [{ type: "mrkdwn", text: outcome }],
+		},
+	]
+}
+
 /** The question with its outcome in place of the inputs. */
 async function close(client: WebClient, question: Question, outcome: string) {
-	await client.chat
-		.update({
+	const update = (markdown: boolean) =>
+		client.chat.update({
 			channel: question.channel,
 			ts: question.ts,
 			text: question.text,
-			blocks: [
-				{
-					type: "section",
-					text: { type: "mrkdwn", text: question.text },
-				},
-				{
-					type: "context",
-					elements: [{ type: "mrkdwn", text: outcome }],
-				},
-			],
+			blocks: closeBlocks(
+				question,
+				outcome,
+				markdown,
+			) as types.KnownBlock[],
 		})
-		.catch(error =>
-			console.warn("[ask] couldn't update the question", error),
-		)
+	try {
+		await update(true)
+	} catch (error) {
+		if (isBlockFallbackError(error)) {
+			await update(false).catch(fallbackError =>
+				console.warn(
+					"[ask] couldn't update the question",
+					fallbackError,
+				),
+			)
+			return
+		}
+		console.warn("[ask] couldn't update the question", error)
+	}
 }
 
 /** Their answer: goes to laddu as a turn (or into the one running for them there). */
@@ -207,27 +313,31 @@ export async function ask(
 	const text = typeof input.text === "string" ? input.text.trim() : ""
 	if (!text || text.length > 2500)
 		throw new QuestionError("Give the question (at most 2500 characters).")
-	const choices = Array.isArray(input.choices) ? input.choices : []
-	const buttons = input.buttons === true
-	const limit = buttons ? 5 : 100
-	if (
-		choices.length === 1 ||
-		choices.length > limit ||
-		choices.some(
-			choice =>
-				typeof choice !== "string" ||
-				!choice.trim() ||
-				choice.length > 75,
-		) ||
-		new Set(choices).size !== choices.length
-	)
+	if (SHELL_EXPANDED_DOLLAR_ZERO.test(text))
 		throw new QuestionError(
-			`Give 2–${limit} different choices of at most 75 characters, or none for a typed answer.`,
+			"The question contains '/bin/bash.…' (bash expanded $0 inside double quotes). Re-run with single quotes or stdin (`slack ask - <<'EOF'`) so dollar amounts aren't expanded.",
 		)
-	if (buttons && input.multiple === true)
+	const explicitButtons =
+		typeof input.buttons === "boolean" ? input.buttons : undefined
+	if (explicitButtons === true && input.multiple === true)
 		throw new QuestionError(
 			"Buttons answer in one click, so they can't be --multiple.",
 		)
+	const limit = explicitButtons === true ? AUTO_BUTTON_MAX_CHOICES : 100
+	const choices = parseChoices(input.choices, limit)
+	const multiple = input.multiple === true && choices.length > 0
+	const hasExplicitStyle = choices.some(choice => choice.style !== undefined)
+	const autoButtons =
+		!multiple &&
+		choices.length > 0 &&
+		choices.length <= AUTO_BUTTON_MAX_CHOICES &&
+		(hasExplicitStyle ||
+			choices.every(
+				choice => choice.text.length <= AUTO_BUTTON_MAX_LABEL,
+			))
+	const buttons =
+		choices.length > 0 &&
+		(explicitButtons === true || (explicitButtons !== false && autoButtons))
 	let fields: Field[] | undefined
 	if (input.fields !== undefined) {
 		if (choices.length)
@@ -262,21 +372,30 @@ export async function ask(
 		key,
 		ts: "",
 		text,
-		choices: choices.map(choice => (choice as string).trim()),
-		multiple: input.multiple === true && choices.length > 0,
-		buttons: buttons && choices.length > 0,
+		choices,
+		multiple,
+		buttons,
 		other: input.other !== false && !fields,
 		...(fields ? { fields } : {}),
 		title,
 		askedAt: Date.now(),
 	}
-	const posted = await client.chat.postMessage({
-		channel: asker.channel,
-		thread_ts: asker.threadTs,
-		text,
-		blocks: openBlocks(question),
-		...(await postAs(asker)),
-	})
+	const identity = await postAs(asker)
+	const post = (markdown: boolean) =>
+		client.chat.postMessage({
+			channel: asker.channel,
+			thread_ts: asker.threadTs,
+			text,
+			blocks: openBlocks(question, markdown) as types.KnownBlock[],
+			...identity,
+		})
+	let posted
+	try {
+		posted = await post(true)
+	} catch (error) {
+		if (!isBlockFallbackError(error)) throw error
+		posted = await post(false)
+	}
 	question.ts = posted.ts!
 	questions.set(question.id, question)
 	return question.id
@@ -379,7 +498,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 					: []
 		).map(option => Number(option.value))
 		const answer = indexes
-			.map(index => question.choices[index])
+			.map(index => question.choices[index]?.text)
 			.filter(choice => choice !== undefined)
 		if (!answer.length) {
 			await client.chat
@@ -415,7 +534,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 			)
 			const choice = question?.choices[Number(index)]
 			if (question && choice !== undefined)
-				settle(client, question, choice)
+				settle(client, question, choice.text)
 		},
 	)
 	app.action("laddu_ask_type", async ({ ack, body, action, client }) => {

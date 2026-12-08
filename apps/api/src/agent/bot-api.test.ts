@@ -1086,3 +1086,67 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 		setSystemName("laddu")
 	}
 })
+
+test("slack ask CLI reads stdin (-), styles --danger buttons, and supports --radio", async () => {
+	const slackBin = Bun.fileURLToPath(
+		new URL("../../runtime/slack", import.meta.url),
+	)
+	const prompt =
+		"**Approve 100 lookups?**\n- Cost: ~$1.76\n- Balance: $111.00"
+	const command = Bun.spawn(
+		[
+			"python3",
+			slackBin,
+			"ask",
+			"-",
+			"--choice",
+			"Approve",
+			"--danger",
+			"Deny",
+			"--no-other",
+		],
+		{
+			env: { ...Bun.env, LADDU_API: api.url, LADDU_CALLER: credential },
+			stdin: new Blob([prompt]),
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	)
+	const out = await new Response(command.stdout).text()
+	expect(await command.exited).toBe(0)
+	expect(out).toContain("Asked in the thread.")
+	const blocks = posts.at(-1)?.blocks as Record<string, unknown>[]
+	expect(blocks[0]).toEqual({ type: "markdown", text: prompt })
+	const actions = blocks[1] as { elements: Record<string, unknown>[] }
+	expect(actions.elements).toEqual([
+		expect.objectContaining({
+			text: { type: "plain_text", text: "Approve" },
+			style: "primary",
+		}),
+		expect.objectContaining({
+			text: { type: "plain_text", text: "Deny" },
+			style: "danger",
+		}),
+	])
+
+	const radio = Bun.spawn(
+		[
+			"python3",
+			slackBin,
+			"ask",
+			"Pick one",
+			"--choice",
+			"A",
+			"--choice",
+			"B",
+			"--radio",
+		],
+		{
+			env: { ...Bun.env, LADDU_API: api.url, LADDU_CALLER: credential },
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	)
+	expect(await radio.exited).toBe(0)
+	expect(JSON.stringify(posts.at(-1)?.blocks)).toContain('"radio_buttons"')
+})
