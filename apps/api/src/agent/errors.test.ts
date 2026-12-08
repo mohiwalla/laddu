@@ -90,6 +90,23 @@ test("classifies revoked or unrefreshable ChatGPT refresh tokens as auth errors"
 	expect(unknown.kind).toBe("unknown")
 })
 
+test("classifies safety-system blocks and resets the thread without retrying", () => {
+	for (const message of [
+		"This request was blocked by our safety systems. Reason: Potentially unintended activity.",
+		"Request blocked by safety systems",
+		"safety_system: request rejected",
+		"content_policy_violation",
+	]) {
+		const failure = classify(new Error(message))
+		expect(failure.kind).toBe("safety")
+		expect(failure.retry).toBe(false)
+		expect(failure.resetThread).toBe(true)
+		expect(failure.message).toBe(
+			"The model's safety filter blocked this request.",
+		)
+	}
+})
+
 test("formats retry delays and retry step titles cleanly", () => {
 	expect(formatRetryDelay(5_000)).toBe("5s")
 	expect(formatRetryDelay(15_000)).toBe("15s")
