@@ -22,6 +22,8 @@ export type TriggerContinuation = {
 	person: Person
 	sessionKey: string
 	trigger: Trigger
+	/** Switch their saved agent preference to `provider` before resuming (used by the multi-provider picker). */
+	switchAgent?: boolean
 	createdAt: number
 	expiresAt: number
 }
@@ -60,12 +62,19 @@ export function registerSignInResume(handler: ResumeHandler | null): void {
 	resumeHandler = handler
 }
 
+const AGENT_PROVIDERS: readonly TriggerSignInProvider[] = [
+	"codex",
+	"claude",
+	"agy",
+]
+
 /** Remembers a turn that failed before running because the person isn't signed in to their agent. */
 export function rememberTriggerSignIn(
 	provider: TriggerSignInProvider,
 	sessionKey: string,
 	trigger: Trigger,
 	ttlMs = SIGN_IN_CONTINUATION_TTL_MS,
+	switchAgent = false,
 ): void {
 	const now = Date.now()
 	prune(now)
@@ -76,9 +85,23 @@ export function rememberTriggerSignIn(
 		person,
 		sessionKey,
 		trigger,
+		...(switchAgent ? { switchAgent: true } : {}),
 		createdAt: now,
 		expiresAt: now + ttlMs,
 	})
+}
+
+/**
+ * Remembers a turn waiting on the multi-provider connect picker (ChatGPT, Claude, or Antigravity).
+ * Whichever provider they connect switches their saved agent to that provider and clears the siblings.
+ */
+export function rememberAnyAgentSignIn(
+	sessionKey: string,
+	trigger: Trigger,
+	ttlMs = SIGN_IN_CONTINUATION_TTL_MS,
+): void {
+	for (const provider of AGENT_PROVIDERS)
+		rememberTriggerSignIn(provider, sessionKey, trigger, ttlMs, true)
 }
 
 /** Remembers a mid-turn integration sign-in (`ms connect`, `ado connect`, `slack connect`/`dm`). */
@@ -147,6 +170,18 @@ export function resumeAfterSignIn(
 	const entry = pending.get(id)
 	if (!entry) return false
 	pending.delete(id)
+	if (entry.kind === "trigger" && entry.switchAgent) {
+		for (const sibling of AGENT_PROVIDERS) {
+			const siblingId = entryKey(person, sibling)
+			const candidate = pending.get(siblingId)
+			if (
+				candidate?.kind === "trigger" &&
+				candidate.switchAgent &&
+				candidate.sessionKey === entry.sessionKey
+			)
+				pending.delete(siblingId)
+		}
+	}
 	if (!resumeHandler) return false
 	return resumeHandler(entry) !== false
 }

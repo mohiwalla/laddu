@@ -15,7 +15,7 @@ import type { Steer, TurnResult } from "../agent/turn"
 import { signIn } from "../agent/account"
 import { signInAgy } from "../agent/agy"
 import { signInClaude } from "../agent/claude"
-import { systemName } from "./system"
+import { sendNotice, systemName, type Where } from "./system"
 import {
 	classify,
 	clearUsagePause,
@@ -55,7 +55,12 @@ import {
 	type Reply,
 } from "./reply"
 import { AgentSessions } from "./agent-sessions"
-import { attributionEnabled, configFor } from "../preferences"
+import {
+	attributionEnabled,
+	configFor,
+	preferences,
+	setPreferences,
+} from "../preferences"
 import {
 	clearTurnAttribution,
 	formatAttribution,
@@ -70,12 +75,13 @@ import {
 	withdrawQuestions,
 } from "./questions"
 import { computerInUse } from "../agent/desktop"
-import { registerHome } from "./home"
+import { refreshHome, registerHome } from "./home"
 import { askedForKey, registerKeys } from "./keys"
 import {
 	cancelSignInContinuations,
 	hasPendingSignIn,
 	registerSignInResume,
+	rememberAnyAgentSignIn,
 	rememberTriggerSignIn,
 } from "./continuations"
 import type { Step } from "../agent/steps"
@@ -110,6 +116,49 @@ const DEDUPE_MS = 10 * 60 * 1000
 /** A turn is tried at most this many times when its failure is worth retrying (see errors.ts). */
 const MAX_ATTEMPTS = 2
 const agentSessions = new AgentSessions()
+
+/**
+ * Prompts a first-time user (no saved agent yet) or someone who hit OpenCode's free limit to
+ * connect ChatGPT, Claude, or Antigravity privately where they asked.
+ */
+export async function sendAgentConnectPicker(
+	client: WebClient,
+	user: { teamId: string; userId: string },
+	where: Where,
+	reason: "first_time" | "free_limit",
+): Promise<void> {
+	const name = systemName()
+	await sendNotice(client, user, where, {
+		icon: ":key:",
+		title:
+			reason === "free_limit"
+				? "OpenCode's free limit is reached"
+				: "Connect an AI account",
+		text:
+			reason === "free_limit"
+				? "OpenCode's shared free tier hit its usage limit. Connect your own ChatGPT, Claude, or Antigravity plan and your request will pick up automatically:"
+				: `${name} runs on your own ChatGPT, Claude, or Antigravity plan. Pick one to connect and your request will pick up automatically:`,
+		buttons: [
+			{
+				label: "Connect ChatGPT",
+				action: "home_chatgpt",
+				value: "signin",
+				primary: true,
+			},
+			{
+				label: "Connect Claude",
+				action: "home_claude_connect",
+				value: "connect",
+			},
+			{
+				label: "Connect Antigravity",
+				action: "home_agy_connect",
+				value: "connect",
+			},
+		],
+		footer: `Only you can see this. You can also connect with an API key under Settings on ${name}'s Home tab.`,
+	})
+}
 
 /** Waits `ms`, rejecting immediately if `signal` aborts (e.g. user clicked Stop during retry backoff). */
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
@@ -779,13 +828,22 @@ async function handle(
 				pauseForUsageLimit(user, failure, agentName)
 			// Nobody asked laddu, so it doesn't post a failure about it.
 			if (quiet && !started) return
-			// Not signed in to ChatGPT, Claude or Antigravity: the sign-in comes to them, privately, where they asked.
+			// Not signed in to ChatGPT, Claude or Antigravity, or hit OpenCode's free-tier limit:
+			// bring the sign-in to them privately where they asked. First-time users without a
+			// saved agent (and OpenCode free-limit hits) get a picker for all three plans.
 			if (
 				failure.kind === "auth" ||
 				failure.kind === "claude_auth" ||
-				failure.kind === "agy_auth"
+				failure.kind === "agy_auth" ||
+				failure.kind === "free_limit"
 			) {
 				const where = { channel: trigger.channel, threadTs }
+				const picked =
+					failure.kind === "free_limit"
+						? null
+						: await preferences(user).catch(() => null)
+				const usePicker =
+					failure.kind === "free_limit" || !picked?.agent
 				const provider =
 					failure.kind === "auth"
 						? "codex"
@@ -793,11 +851,20 @@ async function handle(
 							? "claude"
 							: "agy"
 				const sent = await (
-					provider === "codex"
-						? signIn(config, client, user, where)
-						: provider === "claude"
-							? signInClaude(client, user, where)
-							: signInAgy(client, user, where)
+					usePicker
+						? sendAgentConnectPicker(
+								client,
+								user,
+								where,
+								failure.kind === "free_limit"
+									? "free_limit"
+									: "first_time",
+							)
+						: provider === "codex"
+							? signIn(config, client, user, where)
+							: provider === "claude"
+								? signInClaude(client, user, where)
+								: signInAgy(client, user, where)
 				).then(
 					() => true,
 					error => {
@@ -809,7 +876,8 @@ async function handle(
 					},
 				)
 				if (sent) {
-					rememberTriggerSignIn(provider, key, trigger)
+					if (usePicker) rememberAnyAgentSignIn(key, trigger)
+					else rememberTriggerSignIn(provider, key, trigger)
 					await reply?.discard().catch(() => {})
 					return
 				}
@@ -1019,9 +1087,22 @@ export function registerHandlers(
 			entry.kind === "trigger" ? entry.trigger.userId : entry.asker.userId
 		if (!isAllowed(userId)) return false
 		if (entry.kind === "trigger") {
-			void handle(app.client, config, botUserId, entry.trigger, {
-				skipDedupe: true,
-			})
+			void (async () => {
+				if (entry.switchAgent) {
+					await setPreferences(entry.person, {
+						agent: entry.provider,
+						model: undefined,
+						effort: undefined,
+						fast: undefined,
+					})
+					void refreshHome(app.client, entry.person).catch(() => {})
+				}
+				await handle(app.client, config, botUserId, entry.trigger, {
+					skipDedupe: true,
+				})
+			})().catch(error =>
+				console.warn("[sign-in] couldn't resume request", error),
+			)
 			return true
 		}
 		void handle(
