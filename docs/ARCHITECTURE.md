@@ -454,7 +454,7 @@ checkboxes, date/time pickers, people and channel pickers, files, rich text). On
 turn is for can answer. The command returns as soon as the question is posted and laddu ends its turn
 with just a reaction; the answer comes back as a turn of its own (`via: "answer"`), or steers into
 theirs if one is running. A reply typed in the thread is their next message and closes the question.
-STOP withdraws open questions. Questions live in memory, for 24 hours.
+STOP withdraws open questions. Questions are persisted in `.data/pending-questions.json` (mode 600), survive restarts, and expire after 24 hours.
 
 **Their OK first.** Tools are approved automatically (the container is the boundary for the
 machine), but the container can't protect the accounts the person connected. So a few bot API
@@ -478,7 +478,7 @@ of what's sent. Otherwise the bot posts what would happen in plain words with re
 the API call behind it, in the thread with Allow / Don't allow, for that person only
 (src/slack/approvals.ts), and the command gets 428 "Not done yet". On Allow the bot sends the
 stored request itself, once; the decision and result come back like an answer to `slack ask`.
-STOP withdraws open requests; they live in memory, for 24 hours.
+STOP withdraws open requests; they are persisted in `.data/pending-approvals.json` (mode 600), survive restarts, and expire after 24 hours. Open key requests (`slack/keys.ts`) are likewise persisted in `.data/pending-keys.json` (metadata only, never key values) for 24 hours.
 
 ## Ways in
 
