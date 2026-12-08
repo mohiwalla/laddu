@@ -76,6 +76,22 @@ test("keeps stream disconnects and timeouts as transient connection errors", () 
 	expect(failure.retry).toBe(true)
 })
 
+test("classifies transient DNS and network connection errors as retryable transient", () => {
+	for (const message of [
+		"API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)",
+		"getaddrinfo ENOTFOUND api.anthropic.com",
+		"connect ECONNREFUSED 127.0.0.1:443",
+		"connect ENETUNREACH 1.2.3.4:443",
+		"connect EHOSTUNREACH 1.2.3.4:443",
+	]) {
+		const failure = classify(new Error(message))
+		expect(failure.kind).toBe("transient")
+		expect(failure.retry).toBe(true)
+		expect(failure.retryAfterMs).toBe(15_000)
+		expect(failure.message).toContain("Lost the connection")
+	}
+})
+
 test("classifies revoked or unrefreshable ChatGPT refresh tokens as auth errors", () => {
 	for (const message of [
 		"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",

@@ -207,7 +207,7 @@ export function classify(error: unknown): Failure {
 		)
 	}
 	if (
-		/stream disconnected|connection failed|exceeded retry limit|timed? ?out|ECONNRESET|socket hang up/i.test(
+		/stream disconnected|connection failed|exceeded retry limit|timed? ?out|ECONNRESET|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|socket hang up|can't reach the api server/i.test(
 			text,
 		)
 	) {

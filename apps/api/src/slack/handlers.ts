@@ -1366,11 +1366,18 @@ async function postTo(
 	}
 }
 
+const SCHEDULED_MAX_ATTEMPTS = 3
+
 /**
  * Runs scheduled tasks (see scheduler.ts): a fresh Codex turn for the person who set the task up,
  * with their memory, posted where they asked unless it replies [SILENT].
  */
-export function scheduledRunner(client: WebClient, config: BotConfig) {
+export function scheduledRunner(
+	client: WebClient,
+	config: BotConfig,
+	options: { sleep?: (ms: number) => Promise<void> } = {},
+) {
+	const sleep = options.sleep ?? (ms => Bun.sleep(ms))
 	const run = async (job: Job): Promise<RunOutcome> => {
 		const user = { teamId: job.teamId, userId: job.userId }
 		const label = `_:alarm_clock: ${job.name}_`
@@ -1441,23 +1448,47 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 				return "paused"
 			}
 			let subturnSteps = 0
-			let result = await runTurn({
-				config: personal,
-				user,
-				input: [await nameNote(user), input]
-					.filter(Boolean)
-					.join("\n\n"),
-				slack: {
-					channel: job.channel,
-					threadTs: job.threadTs,
-					timezone: job.timezone,
-					scheduled: true,
-				},
-				onAttribution,
-				onStep: step => {
-					if (!step.notice) subturnSteps++
-				},
-			})
+			const runScheduledTurn = async (
+				turnInput: string,
+				initialThreadId?: string,
+			) => {
+				let resumeId = initialThreadId
+				for (let attempt = 1; ; attempt++) {
+					try {
+						subturnSteps = 0
+						return await runTurn({
+							config: personal,
+							user,
+							threadId: resumeId,
+							input: turnInput,
+							slack: {
+								channel: job.channel,
+								threadTs: job.threadTs,
+								timezone: job.timezone,
+								scheduled: true,
+							},
+							onAttribution,
+							onStep: step => {
+								if (!step.notice) subturnSteps++
+							},
+						})
+					} catch (error) {
+						const failure = classify(error)
+						if (failure.resetThread) resumeId = undefined
+						if (!failure.retry || attempt >= SCHEDULED_MAX_ATTEMPTS)
+							throw new TurnFailed(failure)
+						const delayMs = failure.retryAfterMs * attempt
+						console.warn(
+							`[scheduler] ${job.id} "${job.name}" attempt ${attempt}/${SCHEDULED_MAX_ATTEMPTS} failed (${failure.kind}); retrying in ${delayMs}ms:`,
+							error,
+						)
+						if (delayMs > 0) await sleep(delayMs)
+					}
+				}
+			}
+			let result = await runScheduledTurn(
+				[await nameNote(user), input].filter(Boolean).join("\n\n"),
+			)
 			clearUsagePause(user, personal.agent)
 			for (let continuations = 0; ; continuations++) {
 				const nudge = earlyStopContinuation({
@@ -1473,23 +1504,10 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 					`[scheduler] ${job.id} auto-continuing (${continuations + 1}/${MAX_CONTINUATIONS}): ${nudge.reason}`,
 				)
 				const previous = result
-				subturnSteps = 0
-				const next = await runTurn({
-					config: personal,
-					user,
-					threadId: previous.threadId,
-					input: nudge.prompt,
-					slack: {
-						channel: job.channel,
-						threadTs: job.threadTs,
-						timezone: job.timezone,
-						scheduled: true,
-					},
-					onAttribution,
-					onStep: step => {
-						if (!step.notice) subturnSteps++
-					},
-				})
+				const next = await runScheduledTurn(
+					nudge.prompt,
+					previous.threadId,
+				)
 				const resolved = resolveContinuationFiles(previous, next, {
 					reason: nudge.reason,
 					steps: subturnSteps,
