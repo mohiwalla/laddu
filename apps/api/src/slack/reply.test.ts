@@ -759,3 +759,316 @@ test("placeholder fallback clips fallback text and falls back to fresh post on m
 		ts: "3.001",
 	})
 })
+
+test("streamed failure closes the plan and posts the error separately on msg_too_long", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	stopStream.mockRejectedValueOnce({ data: { error: "msg_too_long" } })
+	const reply = await openReply(client, target)
+	reply.step({
+		id: "batch",
+		title: "Creating batch script",
+		status: "in_progress",
+	})
+	await reply.fail(
+		"Your ChatGPT plan hit its usage limit. It resets at 6:56 PM UTC.",
+	)
+	expect(stopStream).toHaveBeenCalledTimes(2)
+	expect(stopStream.mock.calls[1]![0].chunks).toEqual([
+		expect.objectContaining({
+			type: "task_update",
+			id: "batch",
+			status: "error",
+		}),
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Failed after /),
+		}),
+	])
+	expect(postMessage).toHaveBeenCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text:
+			":warning: Your ChatGPT plan hit its usage limit. It resets at 6:56 PM UTC.",
+	})
+})
+
+test("streamed failure still closes the header and posts the error if task updates also hit msg_too_long", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	stopStream
+		.mockRejectedValueOnce({ data: { error: "msg_too_long" } })
+		.mockRejectedValueOnce({ data: { error: "msg_too_long" } })
+	const reply = await openReply(client, target)
+	reply.step({
+		id: "batch",
+		title: "Creating batch script",
+		status: "in_progress",
+	})
+	await reply.fail("Your ChatGPT plan hit its usage limit.")
+	expect(stopStream).toHaveBeenCalledTimes(3)
+	expect(stopStream.mock.calls[2]![0].chunks).toEqual([
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Failed after /),
+		}),
+	])
+	expect(postMessage).toHaveBeenCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text: ":warning: Your ChatGPT plan hit its usage limit.",
+	})
+})
+
+test("buried streamed failure posts the error below earlier messages", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	;(client as unknown as { conversations: unknown }).conversations = {
+		replies: mock(async () => ({
+			messages: [{ ts: target.threadTs }, { ts: "9.001", bot_id: "B1" }],
+		})),
+	}
+	const reply = await openReply(client, target)
+	reply.step({ id: "post", title: "Posting update", status: "in_progress" })
+	await reply.fail("Usage limit reached.")
+	const chunks = stopStream.mock.calls[0]![0].chunks ?? []
+	expect(chunks.some(chunk => chunk.type === "markdown_text")).toBe(false)
+	expect(chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Failed after /),
+		}),
+	)
+	expect(postMessage).toHaveBeenCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text: ":warning: Usage limit reached.",
+	})
+})
+
+test("streamed stop closes the plan before posting _Stopped._ separately on msg_too_long", async () => {
+	const { client, stopStream, postMessage } = streamingClient()
+	stopStream.mockRejectedValueOnce({ data: { error: "msg_too_long" } })
+	const reply = await openReply(client, target)
+	reply.step({ id: "run", title: "Running script", status: "in_progress" })
+	await reply.cancel()
+	expect(stopStream).toHaveBeenCalledTimes(2)
+	expect(stopStream.mock.calls[1]![0].chunks).toEqual([
+		expect.objectContaining({
+			type: "task_update",
+			id: "run",
+			status: "complete",
+		}),
+		{ type: "plan_update", title: "Stopped" },
+	])
+	expect(postMessage).toHaveBeenCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text: "_Stopped._",
+	})
+})
+
+test("placeholder failure falls back to posting a fresh message on msg_too_long", async () => {
+	const { client, startStream, postMessage, update, remove } =
+		streamingClient()
+	startStream.mockRejectedValue({ data: { error: "feature_disabled" } })
+	update.mockRejectedValueOnce({ data: { error: "msg_too_long" } })
+	const reply = await openReply(client, target)
+	reply.step({ id: "s1", title: "Working", status: "in_progress" })
+	await reply.fail("Your ChatGPT plan hit its usage limit.")
+	expect(postMessage).toHaveBeenLastCalledWith({
+		channel: target.channel,
+		thread_ts: target.threadTs,
+		markdown_text: ":warning: Your ChatGPT plan hit its usage limit.",
+	})
+	expect(remove).toHaveBeenCalledWith({
+		channel: target.channel,
+		ts: "3.001",
+	})
+})
+
+test("a stream rolls over to a new message before exceeding Slack's 50-task limit", async () => {
+	const { client, startStream, appendStream, stopStream } = streamingClient()
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.002" })
+	const posted: string[] = []
+	const reply = await openReply(client, target, async message => {
+		posted.push(message.ts)
+	})
+	reply.step({ id: "s1", title: "Running parent", status: "in_progress" })
+	for (let i = 2; i <= 50; i++)
+		reply.step({ id: `s${i}`, title: `Step ${i}`, status: "complete" })
+	await Bun.sleep(900)
+	// Stream 1 now holds exactly 50 unique tasks. Step 51 must roll over cleanly.
+	reply.step({ id: "s51", title: "Step 51", status: "complete" })
+	await reply.finish("All 51 done.")
+
+	expect(posted).toEqual(["2.001", "2.002"])
+	expect(startStream).toHaveBeenCalledTimes(2)
+	const stream1Ids = new Set(
+		[
+			...(startStream.mock.calls[0]![0].chunks ?? []),
+			...appendStream.mock.calls
+				.filter(([args]) => args.ts === "2.001")
+				.flatMap(([args]) => args.chunks ?? []),
+			...(stopStream.mock.calls[0]![0].chunks ?? []),
+		].flatMap(chunk => (chunk.type === "task_update" ? [chunk.id] : [])),
+	)
+	expect(stream1Ids.size).toBe(50)
+	expect(stream1Ids.has("s51")).toBe(false)
+	expect(stopStream.mock.calls[0]![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/· continued below$/),
+		}),
+	)
+	const stream2Ids = new Set(
+		[
+			...(startStream.mock.calls[1]![0].chunks ?? []),
+			...appendStream.mock.calls
+				.filter(([args]) => args.ts === "2.002")
+				.flatMap(([args]) => args.chunks ?? []),
+			...(stopStream.mock.calls[1]![0].chunks ?? []),
+		].flatMap(chunk => (chunk.type === "task_update" ? [chunk.id] : [])),
+	)
+	expect(stream2Ids).toEqual(new Set(["s1", "s51"]))
+	expect(stopStream.mock.calls[1]![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Done · 51 steps/),
+		}),
+	)
+})
+
+test("a mid-turn flush past 50 unique tasks rolls over before sending task 51", async () => {
+	const { client, startStream, appendStream, stopStream } = streamingClient()
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.002" })
+	const reply = await openReply(client, target)
+	for (let i = 1; i <= 50; i++)
+		reply.step({ id: `s${i}`, title: `Step ${i}`, status: "complete" })
+	await Bun.sleep(900)
+	reply.step({ id: "s51", title: "Step 51", status: "in_progress" })
+	await Bun.sleep(900)
+	expect(startStream).toHaveBeenCalledTimes(2)
+	expect(
+		appendStream.mock.calls.some(
+			([args]) =>
+				args.ts === "2.001" &&
+				(args.chunks ?? []).some(
+					chunk => chunk.type === "task_update" && chunk.id === "s51",
+				),
+		),
+	).toBe(false)
+	expect(startStream.mock.calls[1]![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "s51",
+			status: "in_progress",
+		}),
+	)
+	await reply.finish("Done.")
+	expect(stopStream.mock.calls[1]![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Done · 51 steps/),
+		}),
+	)
+})
+
+test("unflushed bursts past 50 tasks distribute across streams during flush and settle without exceeding 50 per stream", async () => {
+	const { client, startStream, appendStream, stopStream } = streamingClient()
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.002" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.003" })
+	const reply = await openReply(client, target)
+	// s1 opens stream 1; s2..s53 (52 unflushed tasks) all arrive before settle.
+	reply.step({ id: "s1", title: "Step 1", status: "complete" })
+	for (let i = 2; i <= 53; i++)
+		reply.step({ id: `s${i}`, title: `Step ${i}`, status: "complete" })
+	await reply.finish("All 53 done.")
+
+	expect(startStream).toHaveBeenCalledTimes(3)
+	for (const ts of ["2.001", "2.002", "2.003"]) {
+		const ids = new Set(
+			[
+				...startStream.mock.calls
+					.filter((_, index) => `2.00${index + 1}` === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+				...appendStream.mock.calls
+					.filter(([args]) => args.ts === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+				...stopStream.mock.calls
+					.filter(([args]) => args.ts === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+			].flatMap(chunk =>
+				chunk.type === "task_update" ? [chunk.id] : [],
+			),
+		)
+		expect(ids.size).toBeLessThanOrEqual(50)
+	}
+	const delivered = new Set(
+		[
+			...startStream.mock.calls,
+			...appendStream.mock.calls,
+			...stopStream.mock.calls,
+		].flatMap(([args]) =>
+			(args.chunks ?? []).flatMap(chunk =>
+				chunk.type === "task_update" ? [chunk.id] : [],
+			),
+		),
+	)
+	expect(delivered.size).toBe(53)
+	expect(stopStream.mock.calls.at(-1)![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Done · 53 steps/),
+		}),
+	)
+})
+
+test("a carried step that completes while rollover startStream is awaiting is not marked error on fail", async () => {
+	const { client, startStream, stopStream } = streamingClient()
+	let releaseSecond!: (value: { ok: boolean; ts: string }) => void
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					releaseSecond = resolve
+				}),
+		)
+	const now = Date.now()
+	const clock = spyOn(Date, "now").mockReturnValue(now)
+	try {
+		const reply = await openReply(client, target)
+		reply.step({ id: "a", title: "Building", status: "in_progress" })
+		await Bun.sleep(900)
+		// Trigger rollover via 9-minute lifetime.
+		clock.mockReturnValue(now + 9 * 60_000 + 1_000)
+		reply.step({ id: "b", title: "Testing", status: "in_progress" })
+		await Bun.sleep(900)
+		// While the second startStream is still pending, step `a` finishes and its flush timer fires.
+		reply.step({ id: "a", title: "Building", status: "complete" })
+		await Bun.sleep(900)
+		releaseSecond({ ok: true, ts: "2.002" })
+		await reply.fail("Usage limit reached.")
+	} finally {
+		clock.mockRestore()
+	}
+	const lastStop = stopStream.mock.calls.at(-1)![0].chunks ?? []
+	expect(lastStop).not.toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "a",
+			status: "error",
+		}),
+	)
+	expect(lastStop).toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "b",
+			status: "error",
+		}),
+	)
+})
