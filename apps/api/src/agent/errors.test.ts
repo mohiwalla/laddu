@@ -1,9 +1,17 @@
 import { expect, test } from "bun:test"
 import {
+	AgyLimitError,
+	ClaudeLimitError,
 	classify,
+	clearUsagePause,
 	CodexLimitError,
 	formatRetryDelay,
+	markUsagePauseNotified,
+	parseUsagePauseMs,
+	pauseForUsageLimit,
 	retryStepTitle,
+	shouldNotifyUsagePause,
+	usagePause,
 } from "./errors"
 
 test("classifies 429 and rate limits explicitly instead of as generic connection drops", () => {
@@ -134,4 +142,66 @@ test("formats retry delays and retry step titles cleanly", () => {
 	expect(retryStepTitle(contextFull)).toBe(
 		"Thread got too long — starting fresh and retrying",
 	)
+})
+
+test("usage pauses are scoped per (user, agent), parse reset hints, and deduplicate notices per window", () => {
+	const person = { teamId: "T_ERR", userId: `U_${crypto.randomUUID()}` }
+	try {
+		const agyFailure = classify(
+			new AgyLimitError(
+				"⚠ Individual quota reached for Gemini 4 Neon (High). Resets in 45m.",
+			),
+		)
+		const claudeFailure = classify(
+			new ClaudeLimitError("Limit reached, try again in 10 minutes."),
+		)
+		const opencodeFailure = classify(
+			new Error("Hit OpenCode free usage limit"),
+		)
+		expect(opencodeFailure.kind).toBe("free_limit")
+
+		pauseForUsageLimit(person, agyFailure, "agy")
+		expect(usagePause(person, "agy")).toContain("Antigravity")
+		expect(usagePause(person, "codex")).toBeNull()
+		expect(usagePause(person)).toBeNull()
+		expect(usagePause(person, "claude")).toBeNull()
+		expect(usagePause(person, "opencode")).toBeNull()
+
+		// Notice deduplication within an active pause window.
+		expect(shouldNotifyUsagePause(person, "agy")).toBe(true)
+		markUsagePauseNotified(person, "agy")
+		expect(shouldNotifyUsagePause(person, "agy")).toBe(false)
+		// Re-pausing during the same active window preserves the notified flag.
+		pauseForUsageLimit(person, agyFailure, "agy")
+		expect(shouldNotifyUsagePause(person, "agy")).toBe(false)
+
+		// Other engines track independently.
+		pauseForUsageLimit(person, claudeFailure, "claude")
+		pauseForUsageLimit(person, opencodeFailure, "opencode")
+		pauseForUsageLimit(person, classify(new CodexLimitError("usage limit")))
+		expect(usagePause(person, "claude")).toContain("Claude")
+		expect(usagePause(person, "opencode")).toContain("OpenCode")
+		expect(usagePause(person)).toContain("ChatGPT")
+		expect(shouldNotifyUsagePause(person, "claude")).toBe(true)
+
+		// Clearing one engine leaves the others paused, and a subsequent pause notifies again.
+		clearUsagePause(person, "agy")
+		expect(usagePause(person, "agy")).toBeNull()
+		expect(usagePause(person, "claude")).not.toBeNull()
+		pauseForUsageLimit(person, agyFailure, "agy")
+		expect(shouldNotifyUsagePause(person, "agy")).toBe(true)
+
+		// Reset-hint duration parsing and 60-minute cap.
+		expect(parseUsagePauseMs("Resets in 45m.")).toBe(45 * 60 * 1000)
+		expect(parseUsagePauseMs("Try again in 10 minutes.")).toBe(
+			10 * 60 * 1000,
+		)
+		expect(parseUsagePauseMs("Resets in 3 hours.")).toBe(60 * 60 * 1000)
+		expect(parseUsagePauseMs("Resets in 1h30m")).toBe(60 * 60 * 1000)
+		expect(parseUsagePauseMs("Resets in 5 months")).toBeNull()
+		expect(parseUsagePauseMs("Try again later.")).toBeNull()
+	} finally {
+		for (const agent of ["codex", "claude", "agy", "opencode"])
+			clearUsagePause(person, agent)
+	}
 })

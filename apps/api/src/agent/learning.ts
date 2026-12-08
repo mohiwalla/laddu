@@ -57,13 +57,13 @@ export async function afterTurn(
 	const owner = `${user.teamId}-${user.userId}`
 	counts ??= (await readJson<Record<string, number>>(countsFile)) ?? {}
 	counts[owner] = (counts[owner] ?? 0) + 1
-	// Not while their ChatGPT plan is out of quota (for Codex); the count keeps, so it runs on the
+	// Not while their active engine is paused for a usage limit; the count keeps, so it runs on the
 	// next turn after.
 	const personal = await configFor(config, user)
 	const due =
 		counts[owner] >= config.memoryReviewEvery &&
 		!reviewing.has(owner) &&
-		!(personal.agent === "codex" && usagePause(user))
+		!usagePause(user, personal.agent)
 	if (due) counts[owner] = 0
 	await writeJsonPrivate(countsFile, counts).catch(() => {})
 	if (due) void review(personal, user, owner)
@@ -84,7 +84,8 @@ async function review(config: BotConfig, user: TurnUser, owner: string) {
 	} catch (error) {
 		console.warn(`[review] ${owner} failed:`, error)
 		const failure = classify(error)
-		if (failure.kind === "usage_limit") pauseForUsageLimit(user, failure)
+		if (failure.kind === "usage_limit" || failure.kind === "free_limit")
+			pauseForUsageLimit(user, failure, config.agent)
 	} finally {
 		reviewing.delete(owner)
 	}

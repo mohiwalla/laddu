@@ -492,6 +492,7 @@ export class SlackAutomations {
 			if (!work) return
 			const { rule, delivery } = work
 			let problem: string | undefined
+			let paused = false
 			try {
 				await requireMember(this.client, rule, rule.channel)
 				const event = delivery.event
@@ -561,7 +562,10 @@ export class SlackAutomations {
 						createdAt: rule.createdAt,
 						failures: 99,
 					})
-					if (outcome === "failed")
+					if (outcome === "paused") {
+						paused = true
+						problem = "Paused due to account usage or sign-in limit"
+					} else if (outcome === "failed")
 						throw new Error(
 							"Automation task failed; check its Slack reply.",
 						)
@@ -593,7 +597,7 @@ export class SlackAutomations {
 			console.info(
 				`[slack rules] ${rule.id} ${delivery.id}: ${problem ?? "done"}`,
 			)
-			if (terminal)
+			if (terminal && !paused)
 				await this.client.chat
 					.postMessage({
 						channel: rule.userId,

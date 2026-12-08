@@ -19,8 +19,10 @@ import { systemName } from "./system"
 import {
 	classify,
 	clearUsagePause,
+	markUsagePauseNotified,
 	pauseForUsageLimit,
 	retryStepTitle,
+	shouldNotifyUsagePause,
 	usagePause,
 	type Failure,
 } from "../agent/errors"
@@ -497,7 +499,7 @@ async function handle(
 								steering.delete(key)
 						},
 					})
-					if (personal.agent === "codex") clearUsagePause(user)
+					clearUsagePause(user, personal.agent)
 					clearTurnRetry()
 					break
 				} catch (error) {
@@ -769,8 +771,12 @@ async function handle(
 			const failure =
 				error instanceof TurnFailed ? error.failure : classify(error)
 			if (!(error instanceof TurnFailed)) console.error(`[${key}]`, error)
-			if (failure.kind === "usage_limit" && agentName === "codex")
-				pauseForUsageLimit(user, failure)
+			if (
+				(failure.kind === "usage_limit" ||
+					failure.kind === "free_limit") &&
+				agentName
+			)
+				pauseForUsageLimit(user, failure, agentName)
 			// Nobody asked laddu, so it doesn't post a failure about it.
 			if (quiet && !started) return
 			// Not signed in to ChatGPT, Claude or Antigravity: the sign-in comes to them, privately, where they asked.
@@ -1390,6 +1396,27 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 			threadTs: job.threadTs,
 			scheduled: true,
 		}
+		const notifyPauseOnce = async (
+			pauseAgent: BotConfig["agent"],
+			message: string,
+		) => {
+			if (willRetry(job) || !shouldNotifyUsagePause(user, pauseAgent))
+				return
+			markUsagePauseNotified(user, pauseAgent)
+			const dmTarget =
+				job.post === "dm"
+					? target
+					: await jobTarget(client, { ...job, post: "dm" }).catch(
+							() => null,
+						)
+			if (dmTarget)
+				await postTo(
+					client,
+					dmTarget,
+					`${label}\n\n:warning: Paused scheduled tasks and automations for now. ${message}`,
+					user,
+				).catch(() => {})
+		}
 		try {
 			const personal = await configFor(config, user)
 			const showAttribution = await attributionEnabled(user)
@@ -1405,12 +1432,14 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 				currentAttribution = next
 				setTurnAttribution(turnTarget, next)
 			}
-			const usage = personal.agent === "codex" && usagePause(user)
-			if (usage)
-				throw new TurnFailed({
-					...classify(new Error("usage limit")),
-					message: usage,
-				})
+			const paused = usagePause(user, personal.agent)
+			if (paused) {
+				console.info(
+					`[scheduler] ${job.id} "${job.name}" skipped (paused for ${personal.agent})`,
+				)
+				await notifyPauseOnce(personal.agent, paused)
+				return "paused"
+			}
 			let subturnSteps = 0
 			let result = await runTurn({
 				config: personal,
@@ -1429,7 +1458,7 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 					if (!step.notice) subturnSteps++
 				},
 			})
-			if (personal.agent === "codex") clearUsagePause(user)
+			clearUsagePause(user, personal.agent)
 			for (let continuations = 0; ; continuations++) {
 				const nudge = earlyStopContinuation({
 					text: result.text,
@@ -1506,8 +1535,18 @@ export function scheduledRunner(client: WebClient, config: BotConfig) {
 				`[scheduler] ${job.id} "${job.name}" failed (${failure.kind}):`,
 				error,
 			)
-			if (failure.kind === "usage_limit" && agentName === "codex")
-				pauseForUsageLimit(user, failure)
+			const pauseable =
+				failure.kind === "usage_limit" ||
+				failure.kind === "free_limit" ||
+				failure.kind === "auth" ||
+				failure.kind === "claude_auth" ||
+				failure.kind === "agy_auth"
+			if (pauseable) {
+				const pauseAgent = agentName ?? config.agent
+				pauseForUsageLimit(user, failure, pauseAgent)
+				await notifyPauseOnce(pauseAgent, failure.message)
+				return "paused"
+			}
 			if (!willRetry(job))
 				await postTo(
 					client,

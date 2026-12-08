@@ -264,7 +264,7 @@ export function removeJob(
 	})
 }
 
-export type RunOutcome = "done" | "failed"
+export type RunOutcome = "done" | "failed" | "paused"
 
 /** Whether a failed run of this job will be tried again (one-offs, on the retry ladder). */
 export const willRetry = (job: Job) =>

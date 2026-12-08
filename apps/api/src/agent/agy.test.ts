@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test"
 import type { AcpSessionInfo } from "./acp"
-import { agySignInLink, parseAgyModels } from "./agy"
+import {
+	agyLimitErrorFrom,
+	agySignInLink,
+	assertNotAgyQuotaReply,
+	parseAgyModels,
+} from "./agy"
 import { AgyLimitError, classify, NotSignedInError } from "./errors"
 
 test("a sign-in that prints after its link still ends cleanly", async () => {
@@ -142,6 +147,46 @@ test("Antigravity auth and quota errors classify cleanly", () => {
 	expect(limit.kind).toBe("usage_limit")
 	expect(limit.message).toContain("Antigravity")
 	expect(limit.message).toContain("RESOURCE_EXHAUSTED")
+})
+
+test("Antigravity quota-reached reply text throws AgyLimitError instead of posting as a normal answer", () => {
+	for (const reply of [
+		"⚠ Individual quota reached for Gemini 4 Neon (High). Resets in 45m.",
+		"⚠️ Individual quota reached. Try again in 10 minutes.",
+		":warning: Quota exceeded for this model.",
+		"Quota reached — resets in 20m.",
+	]) {
+		let caught: unknown
+		try {
+			assertNotAgyQuotaReply(reply, 0)
+		} catch (error) {
+			caught = error
+		}
+		expect(caught).toBeInstanceOf(AgyLimitError)
+		expect(classify(caught).kind).toBe("usage_limit")
+	}
+
+	// Normal warnings without quota language, replies with outbox files, and regular answers pass through.
+	expect(() =>
+		assertNotAgyQuotaReply("⚠ Back up the database before migrating.", 0),
+	).not.toThrow()
+	expect(() =>
+		assertNotAgyQuotaReply(
+			"⚠ Individual quota reached for Gemini 4 Neon (High).",
+			1,
+		),
+	).not.toThrow()
+	expect(() =>
+		assertNotAgyQuotaReply("Here is the weekly summary.", 0),
+	).not.toThrow()
+
+	expect(
+		agyLimitErrorFrom(new Error("Individual quota reached")),
+	).toBeInstanceOf(AgyLimitError)
+	expect(agyLimitErrorFrom(new Error("RESOURCE_EXHAUSTED"))).toBeInstanceOf(
+		AgyLimitError,
+	)
+	expect(agyLimitErrorFrom(new Error("random network error"))).toBeNull()
 })
 
 test("connections sync writes 0600 agy-mcp.json with resolved headers and env", async () => {
