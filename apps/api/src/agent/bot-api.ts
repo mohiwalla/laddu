@@ -63,6 +63,7 @@ import {
 import { transfer } from "../slack/transfers"
 import * as questions from "../slack/questions"
 import * as keys from "../slack/keys"
+import { rememberToolSignIn } from "../slack/continuations"
 import { uploadFiles } from "../slack/attachments"
 import { chunkMarkdown, postMarkdownMessage, showTodos } from "../slack/reply"
 import type { SlackAutomations } from "../slack/automations"
@@ -250,13 +251,22 @@ async function handleConnection(
 	if (request.method === "POST") {
 		if (caller.scheduled)
 			return reply(403, "A scheduled run can't start a sign-in.")
-		return reply(
-			200,
-			await microsoft.connect(settings, client, person, resource, {
+		const text = await microsoft.connect(
+			settings,
+			client,
+			person,
+			resource,
+			{
 				channel: caller.channel,
 				threadTs: caller.threadTs,
-			}),
+			},
 		)
+		rememberToolSignIn(
+			"microsoft",
+			caller,
+			`They've connected their Microsoft account (${microsoft.NAMES[resource]}). Carry on with their request.`,
+		)
+		return reply(200, text)
 	}
 	if (request.method === "DELETE")
 		return reply(
@@ -567,15 +577,18 @@ async function handleSlack(
 				)
 			if (caller.scheduled)
 				return reply(403, "A scheduled run can't start a sign-in.")
-			return reply(
-				200,
-				await slackSignIn.connect(
-					deps.config.slackSignIn,
-					deps.client,
-					person,
-					{ channel: caller.channel, threadTs: caller.threadTs },
-				),
+			const text = await slackSignIn.connect(
+				deps.config.slackSignIn,
+				deps.client,
+				person,
+				{ channel: caller.channel, threadTs: caller.threadTs },
 			)
+			rememberToolSignIn(
+				"slack",
+				caller,
+				"They've connected their Slack account. Carry on with their request.",
+			)
+			return reply(200, text)
 		}
 		if (action === "find")
 			return reply(
@@ -599,11 +612,23 @@ async function handleSlack(
 				result.notConnected &&
 				signIn &&
 				!caller.scheduled
-			)
+			) {
+				const text = await slackSignIn.connect(
+					signIn,
+					deps.client,
+					person,
+					{ channel: caller.channel, threadTs: caller.threadTs },
+				)
+				rememberToolSignIn(
+					"slack",
+					caller,
+					"They've connected their Slack account. Carry on with their request.",
+				)
 				return reply(
 					200,
-					`Not sent yet: their Slack account isn't connected, so it can't come from them. ${await slackSignIn.connect(signIn, deps.client, person, { channel: caller.channel, threadTs: caller.threadTs })} (Or send it from ${systemName()} now with \`slack dm --from-laddu\`.)`,
+					`Not sent yet: their Slack account isn't connected, so it can't come from them. ${text} (Or send it from ${systemName()} now with \`slack dm --from-laddu\`.)`,
 				)
+			}
 			return reply(result.ok ? 200 : 400, result.text)
 		}
 		return reply(404, "Use find, dm, status or connect.")

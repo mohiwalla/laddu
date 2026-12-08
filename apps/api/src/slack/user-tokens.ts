@@ -10,6 +10,7 @@ import type { BotConfig } from "../config"
 import { paths } from "../config"
 import { readJson, writeJsonPrivate } from "../files"
 import { type Sent, sendNotice, systemName, type Where } from "./system"
+import { resumeAfterSignIn } from "./continuations"
 
 type WebClient = App["client"]
 export type Settings = NonNullable<BotConfig["slackSignIn"]>
@@ -143,7 +144,7 @@ export async function connect(
 		link: { label: "Connect Slack", url: link },
 		footer: `Works for ${LINK_MINUTES} minutes. Didn't ask for this? Ignore it.`,
 	})
-	return `Sent them a private link to connect their Slack account${where ? " in this conversation" : ` in their DM with ${systemName()}`}; they'll see when it's connected. Ask them to send their message again after that.`
+	return `Sent them a private link to connect their Slack account${where ? " in this conversation" : ` in their DM with ${systemName()}`}; they'll see when it's connected.${where ? ` End your turn now; ${systemName()} will automatically pick up their request once they finish connecting — no need to ask them to send their message again.` : ""}`
 }
 
 export async function disconnect(
@@ -219,10 +220,13 @@ export async function oauthCallback(
 	}
 	await save()
 	console.info(`[slack sign-in] ${person.userId} connected`)
+	const resumed = resumeAfterSignIn(person, "slack")
 	const connected = {
 		icon: ":white_check_mark:",
 		title: "Slack connected",
-		text: "Send your message again.",
+		text: resumed
+			? "Picking up your request now."
+			: "Send your message again.",
 	}
 	await (
 		sent
@@ -231,6 +235,8 @@ export async function oauthCallback(
 	).catch(() => {})
 	return page(
 		200,
-		"Slack connected. You can close this tab and go back to Slack.",
+		resumed
+			? `Slack connected. ${systemName()} is picking up your request now — you can close this tab and go back to Slack.`
+			: "Slack connected. You can close this tab and go back to Slack.",
 	)
 }

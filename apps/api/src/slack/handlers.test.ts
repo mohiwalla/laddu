@@ -9,8 +9,21 @@ import * as attachments from "./attachments"
 import * as replies from "./reply"
 import * as questions from "./questions"
 import * as learning from "../agent/learning"
-import { classify, pauseForUsageLimit, usagePause } from "../agent/errors"
+import {
+	classify,
+	NotSignedInError,
+	pauseForUsageLimit,
+	usagePause,
+} from "../agent/errors"
+import * as account from "../agent/account"
+import * as agy from "../agent/agy"
+import * as claude from "../agent/claude"
 import { setPreferences } from "../preferences"
+import {
+	clearSignInContinuations,
+	rememberToolSignIn,
+	resumeAfterSignIn,
+} from "./continuations"
 import { registerHandlers, scheduledRunner } from "./handlers"
 
 const botUserId = "U_LADDU"
@@ -2421,5 +2434,296 @@ test("via answer trigger with ts <= session.lastSeenTs still runs with trigger.r
 		)
 	} finally {
 		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test.each([
+	["codex", "codex"],
+	["claude", "claude"],
+	["agy", "agy"],
+] as const)(
+	"resumes original request automatically after %s sign-in and skips duplicate dedupe",
+	async (agentKind, provider) => {
+		serialized.mockImplementation(async (_key, task) => task())
+		clearSignInContinuations()
+		const extraSpies: { mockRestore(): void }[] = []
+		let turnCount = 0
+		let secondDone!: () => void
+		const finishedSecond = new Promise<void>(resolve => {
+			secondDone = resolve
+		})
+		let firstDone!: () => void
+		const finishedFirst = new Promise<void>(resolve => {
+			firstDone = resolve
+		})
+		const reply = {
+			ts: "3.001",
+			streaming: true,
+			step: mock(() => {}),
+			todos: mock(() => {}),
+			finish: mock(async (_text: string, _footer?: string) => {}),
+			fail: mock(async () => {}),
+			cancel: mock(async () => {}),
+			discard: mock(async () => {}),
+		}
+		const run = spyOn(agents, "runTurn").mockImplementation(async () => {
+			turnCount++
+			if (turnCount === 1) throw new NotSignedInError(agentKind)
+			return {
+				threadId: `${agentKind}-thread`,
+				text: "Picked up after sign-in",
+				files: [],
+				skipped: [],
+			}
+		})
+		const signInSpy =
+			provider === "codex"
+				? spyOn(account, "signIn").mockResolvedValue(undefined)
+				: provider === "claude"
+					? spyOn(claude, "signInClaude").mockResolvedValue(undefined)
+					: spyOn(agy, "signInAgy").mockResolvedValue(undefined)
+		let doneCalls = 0
+		extraSpies.push(
+			run,
+			signInSpy,
+			spyOn(sessions, "getSession").mockResolvedValue(undefined),
+			spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+			spyOn(inflight, "markReply").mockResolvedValue(undefined),
+			spyOn(inflight, "markDone").mockImplementation(async () => {
+				doneCalls++
+				if (doneCalls === 1) firstDone()
+				if (doneCalls === 2) secondDone()
+			}),
+			spyOn(replies, "openReply").mockResolvedValue(reply),
+			spyOn(context, "buildTurnInput").mockResolvedValue({
+				text: "Summarize my emails",
+				transcript: "Summarize my emails",
+				attachments: [],
+				linked: [],
+				place: "DM",
+			}),
+			spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+			spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+			spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+			spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+		)
+		try {
+			let onMessage!: (args: unknown) => Promise<void>
+			const client = {
+				apiCall: mock(async () => ({ ok: true })),
+				reactions: { add: mock(async () => ({ ok: true })) },
+			}
+			const app = {
+				client,
+				event: () => {},
+				message: (handler: typeof onMessage) => {
+					onMessage = handler
+				},
+				action: () => {},
+				command: () => {},
+				shortcut: () => {},
+				view: () => {},
+			} as unknown as App
+			registerHandlers(
+				app,
+				{ allowedUsers: "*", agent: agentKind } as BotConfig,
+				botUserId,
+			)
+			const ts = `1792900000.${String(++sequence).padStart(6, "0")}`
+			await onMessage({
+				message: {
+					channel: "D_SIGNIN",
+					channel_type: "im",
+					user: userId,
+					text: "Summarize my emails",
+					ts,
+				},
+				client,
+				context: { teamId: "T_TEAM" },
+			})
+			await finishedFirst
+			expect(signInSpy).toHaveBeenCalledTimes(1)
+			expect(reply.discard).toHaveBeenCalledTimes(1)
+			expect(reply.finish).not.toHaveBeenCalled()
+
+			expect(
+				resumeAfterSignIn({ teamId: "T_TEAM", userId }, provider),
+			).toBe(true)
+			await finishedSecond
+			expect(run).toHaveBeenCalledTimes(2)
+			expect(reply.finish).toHaveBeenCalledWith(
+				"Picked up after sign-in",
+				expect.any(String),
+			)
+		} finally {
+			clearSignInContinuations()
+			for (const spy of extraSpies) spy.mockRestore()
+		}
+	},
+)
+
+test("STOP cancels a pending sign-in continuation and reacts with white_check_mark", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	clearSignInContinuations()
+	const extraSpies: { mockRestore(): void }[] = []
+	let firstDone!: () => void
+	const finishedFirst = new Promise<void>(resolve => {
+		firstDone = resolve
+	})
+	const reply = {
+		ts: "3.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const run = spyOn(agents, "runTurn").mockRejectedValue(
+		new NotSignedInError("codex"),
+	)
+	extraSpies.push(
+		run,
+		spyOn(account, "signIn").mockResolvedValue(undefined),
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markReply").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			firstDone()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "Do the task",
+			transcript: "Do the task",
+			attachments: [],
+			linked: [],
+			place: "DM",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		const reactAdd = mock(async () => ({ ok: true }))
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: reactAdd },
+			chat: { postMessage: mock(async () => ({ ok: true })) },
+		}
+		const app = {
+			client,
+			event: () => {},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		const ts = `1792910000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_STOP_SIGNIN",
+				channel_type: "im",
+				user: userId,
+				text: "Do the task",
+				ts,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await finishedFirst
+
+		const stopTs = `1792910000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_STOP_SIGNIN",
+				channel_type: "im",
+				user: userId,
+				text: "STOP",
+				thread_ts: ts,
+				ts: stopTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		expect(reactAdd).toHaveBeenCalledWith({
+			channel: "D_STOP_SIGNIN",
+			timestamp: stopTs,
+			name: "white_check_mark",
+		})
+		expect(resumeAfterSignIn({ teamId: "T_TEAM", userId }, "codex")).toBe(
+			false,
+		)
+		expect(run).toHaveBeenCalledTimes(1)
+	} finally {
+		clearSignInContinuations()
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("mid-turn tool sign-in resumes as an answer turn for Microsoft and Slack in the same thread", async () => {
+	clearSignInContinuations()
+	const client = {
+		apiCall: mock(async () => ({ ok: true })),
+		reactions: { add: mock(async () => ({ ok: true })) },
+	}
+	const app = {
+		client,
+		event: () => {},
+		message: () => {},
+		action: () => {},
+		command: () => {},
+		shortcut: () => {},
+		view: () => {},
+	} as unknown as App
+	registerHandlers(
+		app,
+		{ allowedUsers: "*", agent: "codex" } as BotConfig,
+		botUserId,
+	)
+	const asker = {
+		teamId: "T_TEAM",
+		userId,
+		channel: "C_TOOL_SIGNIN",
+		threadTs: "1792920000.000001",
+	}
+	try {
+		rememberToolSignIn("microsoft", asker, "Microsoft connected.")
+		expect(
+			resumeAfterSignIn({ teamId: "T_TEAM", userId }, "microsoft"),
+		).toBe(true)
+		expect(started).toHaveBeenCalledTimes(1)
+		expect(started).toHaveBeenLastCalledWith(
+			`${asker.channel}:${asker.threadTs}:answer:${userId}`,
+			expect.objectContaining({
+				channel: asker.channel,
+				threadTs: asker.threadTs,
+				via: "answer",
+				request: "Microsoft connected.",
+			}),
+		)
+
+		// A second mid-turn tool sign-in in the same thread also resumes (not blocked by dedupe).
+		rememberToolSignIn("slack", asker, "Slack connected.")
+		expect(resumeAfterSignIn({ teamId: "T_TEAM", userId }, "slack")).toBe(
+			true,
+		)
+		expect(started).toHaveBeenCalledTimes(2)
+		expect(started).toHaveBeenLastCalledWith(
+			`${asker.channel}:${asker.threadTs}:answer:${userId}`,
+			expect.objectContaining({
+				via: "answer",
+				request: "Slack connected.",
+			}),
+		)
+	} finally {
+		clearSignInContinuations()
 	}
 })
