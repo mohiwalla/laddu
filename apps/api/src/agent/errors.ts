@@ -41,6 +41,7 @@ export type Failure = {
 		| "rate_limit"
 		| "overloaded"
 		| "context_full"
+		| "safety"
 		| "lost_thread"
 		| "transient"
 		| "workspace"
@@ -155,6 +156,20 @@ export function classify(error: unknown): Failure {
 			retry: true,
 			resetThread: true,
 		})
+	}
+	if (
+		/blocked by (?:our )?safety systems|safety_system|content_policy_violation/i.test(
+			text,
+		)
+	) {
+		return fail(
+			"safety",
+			"The model's safety filter blocked this request.",
+			{
+				retry: false,
+				resetThread: true,
+			},
+		)
 	}
 	if (/\b429\b|too many requests|rate[_ ]?limit/i.test(text)) {
 		return fail(
