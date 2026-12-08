@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import type { App } from "@slack/bolt"
-import { buildTurnInput } from "./context"
+import { buildTurnInput, steerInput } from "./context"
 import * as userTokens from "./user-tokens"
 
 const restores: (() => void)[] = []
@@ -388,4 +388,103 @@ test("revoked user token during link fallback is forgotten", async () => {
 		teamId: "T0TEST001",
 		userId: "U0KAMAL01",
 	})
+})
+
+test("untagged group prompt guides the model to act on requests referencing someone else and only skip direct human-to-human talk", async () => {
+	const client = baseClient({
+		info: async () => ({
+			channel: { id: "C0SALES01", name: "sales-navigator" },
+		}),
+		replies: async () => ({
+			messages: [
+				{
+					ts: "1796738647.934709",
+					user: "U0KAMAL01",
+					text: "<@U0BOT0003> could you continue?",
+				},
+				{
+					ts: "1796738700.000100",
+					user: "U0BOT0003",
+					text: "Done — moved 4 leads.",
+				},
+				{
+					ts: "1796739200.000100",
+					user: "U0KAMAL01",
+					text: "inform <@U0MOAZZ02>",
+				},
+			],
+		}),
+	})
+
+	const turn = await buildTurnInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0SALES01",
+			ts: "1796739200.000100",
+			threadTs: "1796738647.934709",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "inform <@U0MOAZZ02>",
+			untagged: "group",
+		},
+		session: {
+			agent: "agy",
+			threadId: "t-1",
+			lastSeenTs: "1796738700.000100",
+		},
+		botUserId: "U0BOT0003",
+		contextMessages: 20,
+	})
+
+	expect(turn.text).toContain("Kamaljot Singh: inform @Moazzam Rahman")
+	expect(turn.text).toContain("- Moazzam Rahman: <@U0MOAZZ02>")
+	expect(turn.text).toContain("asking you to act on or notify someone else")
+	expect(turn.text).toContain("[SKIP]")
+})
+
+test("steerInput makes untagged group steers conditional so unrelated side-talk leaves the running task unchanged", async () => {
+	const client = baseClient({
+		replies: async () => ({
+			messages: [
+				{
+					ts: "1796739300.000100",
+					user: "U0KAMAL01",
+					text: "<@U0MOAZZ02> what do you think?",
+				},
+			],
+		}),
+	})
+
+	const groupSteer = await steerInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0SALES01",
+			ts: "1796739300.000100",
+			threadTs: "1796738647.934709",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "<@U0MOAZZ02> what do you think?",
+			untagged: "group",
+		},
+		botUserId: "U0BOT0003",
+	})
+	expect(groupSteer?.text).toContain("ignore it and keep working")
+	expect(groupSteer?.text).not.toContain("where it conflicts")
+
+	const directSteer = await steerInput({
+		client: client as unknown as App["client"],
+		trigger: {
+			channel: "C0SALES01",
+			ts: "1796739300.000100",
+			threadTs: "1796738647.934709",
+			isDm: false,
+			teamId: "T0TEST001",
+			userId: "U0KAMAL01",
+			text: "<@U0BOT0003> actually skip that",
+		},
+		botUserId: "U0BOT0003",
+	})
+	expect(directSteer?.text).toContain("It updates their request")
 })

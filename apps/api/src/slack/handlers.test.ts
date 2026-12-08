@@ -7,6 +7,7 @@ import * as agents from "../agent/agents"
 import * as context from "./context"
 import * as attachments from "./attachments"
 import * as replies from "./reply"
+import * as questions from "./questions"
 import * as learning from "../agent/learning"
 import { classify, pauseForUsageLimit, usagePause } from "../agent/errors"
 import { setPreferences } from "../preferences"
@@ -278,7 +279,7 @@ test.each(["success", "failure", "stop"] as const)(
 	},
 )
 
-async function dm(text: string) {
+async function dm(text: string, threadTs = "1792300000.000000") {
 	const ts = `1792300000.${String(++sequence).padStart(6, "0")}`
 	let onMessage!: (args: unknown) => Promise<void>
 	const app = {
@@ -298,11 +299,14 @@ async function dm(text: string) {
 			channel: "D_PERSON",
 			channel_type: "im",
 			ts,
-			thread_ts: "1792300000.000000",
+			thread_ts: threadTs,
 			user: userId,
 			text,
 		},
-		client: { chat: { postMessage } },
+		client: {
+			chat: { postMessage },
+			reactions: { add: mock(async () => ({})) },
+		},
 		context: { teamId: "T_TEAM" },
 	})
 	await Bun.sleep(0)
@@ -330,8 +334,13 @@ test.each(["stop", "Stop", "STOP please", "please STOP"])(
 async function replyInThread(
 	text: string,
 	thread: { user?: string; bot_id?: string; text?: string }[],
-	author = userId,
+	options: {
+		author?: string
+		subtype?: "file_share" | "thread_broadcast"
+		omitThreadTs?: boolean
+	} = {},
 ) {
+	const author = options.author ?? userId
 	const threadTs = `1792200000.${String(++sequence).padStart(6, "0")}`
 	const ts = `1792200001.${String(sequence).padStart(6, "0")}`
 	let onMessage!: (args: unknown) => Promise<void>
@@ -364,7 +373,11 @@ async function replyInThread(
 			user: author,
 			text,
 			ts,
-			thread_ts: threadTs,
+			...(options.subtype ? { subtype: options.subtype } : {}),
+			...(options.omitThreadTs ? {} : { thread_ts: threadTs }),
+			...(options.subtype === "thread_broadcast"
+				? { root: { thread_ts: threadTs } }
+				: {}),
 		},
 		client: { conversations: { replies } },
 		context: { teamId: "T_TEAM" },
@@ -402,16 +415,95 @@ test("untagged replies are ignored in threads laddu isn't part of", async () => 
 	expect(started).not.toHaveBeenCalled()
 })
 
-test("untagged replies tagging someone else are left alone without reading the thread", async () => {
-	const { replies } = await replyInThread(
-		"<@U0COLLEAGUE> what do you think?",
+test.each(["inform <@U0COLLEAGUE>", "<@U0COLLEAGUE> what do you think?"])(
+	"untagged reply %j mentioning someone else in laddu's thread goes to the model to decide",
+	async text => {
+		const { ts } = await replyInThread(text, [
+			{ user: userId, text: `<@${botUserId}> pull the numbers` },
+			{ user: botUserId, text: "Here they are" },
+		])
+		expect(started).toHaveBeenCalledWith(
+			`${channel}:${ts}`,
+			expect.objectContaining({ untagged: "group", text }),
+		)
+	},
+)
+
+test("untagged replies mentioning someone else are ignored in threads laddu isn't part of", async () => {
+	await replyInThread("<@U0COLLEAGUE> what do you think?", [
+		{ user: "U0COLLEAGUE", text: "lunch?" },
+	])
+	expect(started).not.toHaveBeenCalled()
+})
+
+test("untagged thread_broadcast replies in laddu's thread still reach laddu", async () => {
+	const { ts } = await replyInThread(
+		"inform <@U0COLLEAGUE>",
 		[
 			{ user: userId, text: `<@${botUserId}> pull the numbers` },
 			{ user: botUserId, text: "Here they are" },
 		],
+		{ subtype: "thread_broadcast", omitThreadTs: true },
 	)
-	expect(replies).not.toHaveBeenCalled()
-	expect(started).not.toHaveBeenCalled()
+	expect(started).toHaveBeenCalledWith(
+		`${channel}:${ts}`,
+		expect.objectContaining({ untagged: "group" }),
+	)
+})
+
+test("untagged reply arriving before laddu posts in a reaction-joined thread is not dropped", async () => {
+	const threadTs = `1792200000.${String(++sequence).padStart(6, "0")}`
+	const replyTs = `1792200001.${String(sequence).padStart(6, "0")}`
+	let onReaction!: (args: unknown) => Promise<void>
+	let onMessage!: (args: unknown) => Promise<void>
+	const app = {
+		event: (name: string, handler: typeof onReaction) => {
+			if (name === "reaction_added") onReaction = handler
+		},
+		message: (handler: typeof onMessage) => {
+			onMessage = handler
+		},
+		action: () => {},
+		command: () => {},
+		shortcut: () => {},
+		view: () => {},
+	} as unknown as App
+	registerHandlers(
+		app,
+		{ allowedUsers: "*", triggerEmoji: "robot_face" } as BotConfig,
+		botUserId,
+	)
+	context.recognizeOwnMessages("B_LADDU", botUserId)
+	// Before laddu finishes posting, Slack only has the original human parent message.
+	const replies = mock(async () => ({
+		messages: [{ ts: threadTs, user: userId, text: "enrich these leads" }],
+	}))
+	const client = { conversations: { replies } }
+	await onReaction({
+		event: {
+			reaction: "robot_face",
+			user: userId,
+			item: { type: "message", channel, ts: threadTs },
+		},
+		client,
+		context: { teamId: "T_TEAM" },
+	})
+	await onMessage({
+		message: {
+			channel,
+			channel_type: "channel",
+			user: userId,
+			text: "also include phone numbers",
+			ts: replyTs,
+			thread_ts: threadTs,
+		},
+		client,
+		context: { teamId: "T_TEAM" },
+	})
+	expect(started).toHaveBeenCalledWith(
+		`${channel}:${replyTs}`,
+		expect.objectContaining({ untagged: "alone", threadTs }),
+	)
 })
 
 test("auto-continues when an agent ends early with incomplete work or unfinished to-dos", async () => {
@@ -1708,6 +1800,284 @@ test("explicit @mention steered into a quiet group turn promotes status and surf
 			"Here is your WhatsApp draft.",
 			"Codex",
 		)
+	} finally {
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("a colleague mention with STOP does not execute STOP; only direct STOP or @bot STOP does", async () => {
+	const { ts } = await replyInThread("<@U0COLLEAGUE> STOP", [
+		{ user: userId, text: `<@${botUserId}> pull the numbers` },
+		{ user: botUserId, text: "Here they are" },
+	])
+	expect(started).toHaveBeenCalledWith(
+		`${channel}:${ts}`,
+		expect.objectContaining({
+			untagged: "group",
+			text: "<@U0COLLEAGUE> STOP",
+		}),
+	)
+	started.mockClear()
+	const postMessage = await dm(`<@${botUserId}> STOP`, "1792300099.000000")
+	expect(started).not.toHaveBeenCalled()
+	expect(postMessage).toHaveBeenCalledWith(
+		expect.objectContaining({ markdown_text: "_Nothing to stop._" }),
+	)
+})
+
+test.each([context.SKIP, "Sure, moving them now."] as const)(
+	"quiet group reply (%s) only closes open questions when the model does not skip",
+	async modelReply => {
+		serialized.mockImplementation(async (_key, task) => task())
+		const extraSpies: { mockRestore(): void }[] = []
+		let finished!: () => void
+		const done = new Promise<void>(resolve => {
+			finished = resolve
+		})
+		const reply = {
+			ts: "13.001",
+			streaming: true,
+			step: mock(() => {}),
+			todos: mock(() => {}),
+			latestTodos: () => undefined,
+			finish: mock(async () => {}),
+			fail: mock(async () => {}),
+			cancel: mock(async () => {}),
+			discard: mock(async () => {}),
+		}
+		const closeSpy = spyOn(questions, "closeWithMessage").mockReturnValue(
+			false,
+		)
+		extraSpies.push(
+			closeSpy,
+			spyOn(agents, "runTurn").mockResolvedValue({
+				threadId: "t-quiet-q",
+				text: modelReply,
+				files: [],
+				skipped: [],
+			}),
+			spyOn(sessions, "getSession").mockResolvedValue(undefined),
+			spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+			spyOn(inflight, "markDone").mockImplementation(async () => {
+				finished()
+			}),
+			spyOn(replies, "openReply").mockResolvedValue(reply),
+			spyOn(context, "buildTurnInput").mockResolvedValue({
+				text: "<@U0COLLEAGUE> what do you think?",
+				transcript: "<@U0COLLEAGUE> what do you think?",
+				attachments: [],
+				linked: [],
+				place: "#general",
+			}),
+			spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+			spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+			spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+			spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+		)
+		try {
+			const threadTs = `1793400000.${String(++sequence).padStart(6, "0")}`
+			const ts = `1793400001.${String(sequence).padStart(6, "0")}`
+			let onMessage!: (args: unknown) => Promise<void>
+			const client = {
+				apiCall: mock(async () => ({ ok: true })),
+				reactions: { add: mock(async () => ({})) },
+				conversations: {
+					replies: mock(async () => ({
+						messages: [
+							{
+								ts: threadTs,
+								user: userId,
+								text: `<@${botUserId}> pull numbers`,
+							},
+							{
+								ts: `${threadTs}1`,
+								thread_ts: threadTs,
+								user: botUserId,
+								text: "Which sheet?",
+							},
+						],
+					})),
+				},
+			}
+			const app = {
+				event: () => {},
+				message: (handler: typeof onMessage) => {
+					onMessage = handler
+				},
+				action: () => {},
+				command: () => {},
+				shortcut: () => {},
+				view: () => {},
+			} as unknown as App
+			registerHandlers(
+				app,
+				{ allowedUsers: "*", agent: "codex" } as BotConfig,
+				botUserId,
+			)
+			context.recognizeOwnMessages("B_LADDU", botUserId)
+			await onMessage({
+				message: {
+					channel: "C_QUIET_Q",
+					channel_type: "channel",
+					user: userId,
+					text: "<@U0COLLEAGUE> what do you think?",
+					ts,
+					thread_ts: threadTs,
+				},
+				client,
+				context: { teamId: "T_TEAM" },
+			})
+			await done
+			if (modelReply === context.SKIP) {
+				expect(closeSpy).not.toHaveBeenCalled()
+				expect(reply.discard).toHaveBeenCalledTimes(1)
+			} else {
+				expect(closeSpy).toHaveBeenCalledWith(
+					client,
+					`C_QUIET_Q:${threadTs}:${userId}`,
+					expect.any(Number),
+				)
+				expect(reply.finish).toHaveBeenCalledTimes(1)
+			}
+		} finally {
+			for (const spy of extraSpies) spy.mockRestore()
+		}
+	},
+)
+
+test("untagged group message steered into a running turn does not add an eyes reaction", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	const extraSpies: { mockRestore(): void }[] = []
+	let finished!: () => void
+	const done = new Promise<void>(resolve => {
+		finished = resolve
+	})
+	let steerableReady!: () => void
+	const waitingSteerable = new Promise<void>(resolve => {
+		steerableReady = resolve
+	})
+	let releaseTurn!: () => void
+	const holdTurn = new Promise<void>(resolve => {
+		releaseTurn = resolve
+	})
+	const reply = {
+		ts: "14.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		latestTodos: () => undefined,
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const steerCalls: string[] = []
+	extraSpies.push(
+		spyOn(agents, "runTurn").mockImplementation(async ({ onSteerable }) => {
+			onSteerable?.(async text => {
+				steerCalls.push(text)
+				return true
+			})
+			steerableReady()
+			await holdTurn
+			onSteerable?.(null)
+			return {
+				threadId: "t-steer-group",
+				text: "Done.",
+				files: [],
+				skipped: [],
+			}
+		}),
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			finished()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "run report",
+			transcript: "run report",
+			attachments: [],
+			linked: [],
+			place: "#general",
+		}),
+		spyOn(context, "steerInput").mockResolvedValue({
+			text: "New untagged message ... ignore it and keep working on your current task unchanged:\nKamal: @Colleague what do you think?",
+			attachments: [],
+			line: "Kamal: @Colleague what do you think?",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+	)
+	try {
+		let onMention!: (args: unknown) => Promise<void>
+		let onMessage!: (args: unknown) => Promise<void>
+		const reactAdd = mock(async () => ({ ok: true }))
+		const threadTs = `1793500000.${String(++sequence).padStart(6, "0")}`
+		const sideTs = `1793500001.${String(sequence).padStart(6, "0")}`
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: reactAdd },
+			conversations: {
+				replies: mock(async () => ({
+					messages: [
+						{
+							ts: threadTs,
+							user: userId,
+							text: `<@${botUserId}> run report`,
+						},
+					],
+				})),
+			},
+		}
+		const app = {
+			event: (name: string, handler: typeof onMention) => {
+				if (name === "app_mention") onMention = handler
+			},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		context.recognizeOwnMessages("B_LADDU", botUserId)
+		await onMention({
+			event: {
+				channel: "C_STEER_GROUP",
+				user: userId,
+				text: `<@${botUserId}> run report`,
+				ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await waitingSteerable
+		await onMessage({
+			message: {
+				channel: "C_STEER_GROUP",
+				channel_type: "channel",
+				user: userId,
+				text: "<@U0COLLEAGUE> what do you think?",
+				ts: sideTs,
+				thread_ts: threadTs,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await Bun.sleep(0)
+		expect(steerCalls).toHaveLength(1)
+		expect(reactAdd).not.toHaveBeenCalled()
+		releaseTurn()
+		await done
 	} finally {
 		for (const spy of extraSpies) spy.mockRestore()
 	}
