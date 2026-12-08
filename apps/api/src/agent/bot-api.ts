@@ -401,7 +401,7 @@ async function handleGraph(
 	}
 }
 
-/** `desktop link`: the person's link to your computer, privately in this conversation. */
+/** `desktop link`: sends the person's link to your computer privately (in their DM with laddu). */
 async function handleDesktopLink(
 	request: Request,
 	caller: Caller,
@@ -421,8 +421,9 @@ async function handleDesktopLink(
 	const { reason } = (await request.json().catch(() => ({}))) as {
 		reason?: string
 	}
+	let sentTo: Awaited<ReturnType<typeof sendDesktopLink>>
 	try {
-		await sendDesktopLink(
+		sentTo = await sendDesktopLink(
 			deps.client,
 			deps.config,
 			{
@@ -436,9 +437,15 @@ async function handleDesktopLink(
 	} catch (error) {
 		return failed(error, "Desktop link")
 	}
+	const summary =
+		sentTo === "dm"
+			? `Sent them a private link to your computer in their DM with ${systemName()}`
+			: sentTo === "thread"
+				? "Sent them a private link to your computer right here in this DM"
+				: "Sent them a private link only they can see in this thread"
 	return reply(
 		200,
-		"Sent them a private link to your computer: they can watch it and take control from there. Don't repeat or invent the link.",
+		`${summary}: they can watch it and take control from there. Don't repeat or invent the link.`,
 	)
 }
 

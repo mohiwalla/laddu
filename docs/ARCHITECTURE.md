@@ -214,8 +214,9 @@ computer-use plugin of a Linux build of Codex Desktop) and Bytebot.
   button at the top of laddu's **Home tab** in Slack (private to them). It's redrawn with a fresh
   signed link (valid 12 hours) whenever they open the tab (`app_home_opened`) and whenever laddu
   starts using the computer for them. Threads stay clean: only the first time someone's laddu uses
-  its computer does the thread get a note, visible only to them, saying where to find it
-  (`.data/…/desktop-introduced.json`). `desktop link "<why>"` still sends the link privately on
+  its computer do they get a private note in their DM with laddu (or in the DM thread when already
+  there, falling back to an ephemeral message only if opening the DM fails) saying where to find it
+  (`.data/…/desktop-introduced.json`). `desktop link "<why>"` sends the link the same way on
   request (e.g. to sign in to a site, so passwords never go through Slack). The link opens a
   gateway in the bot (`DESKTOP_VIEWER_HOST`/`PORT`, local by default; `DESKTOP_PUBLIC_URL` is what
   links point to, e.g. a tunnel or HTTPS domain) that sets a cookie

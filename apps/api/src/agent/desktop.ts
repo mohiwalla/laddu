@@ -584,7 +584,7 @@ const introducedFile = `${paths.dataDir}/desktop-introduced.json`
 
 /**
  * laddu started using its computer for someone: their Home tab gets a fresh link, and the very
- * first time, the thread gets a note (only they see it) saying where to find it.
+ * first time, they get a private note (in their DM with laddu) saying where to find it.
  */
 export async function computerInUse(
 	client: WebClient,
@@ -611,28 +611,51 @@ export async function computerInUse(
 }
 
 /**
- * Posts the person's link where only they can see it (ephemeral), in the conversation they're in.
- * Never in the thread itself: anyone there could open it.
+ * Sends the person's link privately: durably in the current DM thread if they're already in a DM
+ * with laddu, or by opening their DM with laddu when called from a channel or group DM (falling
+ * back to an ephemeral message in `target.channel` only if opening the DM fails). Never posts
+ * visibly in a shared channel or group thread: anyone there could open it.
  */
 export async function sendDesktopLink(
 	client: WebClient,
 	config: BotConfig,
 	target: Owner & { channel: string; threadTs?: string },
 	lead?: string,
-): Promise<void> {
+): Promise<"dm" | "thread" | "ephemeral"> {
 	const link = await desktopLink(config, target)
+	const message = noticeMessage({
+		icon: ":desktop_computer:",
+		title: `${systemName()}'s computer`,
+		text: lead,
+		link: { label: "Watch or take over", url: link },
+		footer: `Only for you; works for ${LINK_HOURS} hours. ${systemName()}'s Home tab always has a fresh link.`,
+	})
+	if (target.channel.startsWith("D")) {
+		await client.chat.postMessage({
+			channel: target.channel,
+			...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+			...message,
+		})
+		return "thread"
+	}
+	const dm = await client.conversations
+		.open({ users: target.userId })
+		.then(opened => opened.channel?.id)
+		.catch(() => undefined)
+	if (dm) {
+		await client.chat.postMessage({
+			channel: dm,
+			...message,
+		})
+		return "dm"
+	}
 	await client.chat.postEphemeral({
 		channel: target.channel,
 		user: target.userId,
-		thread_ts: target.threadTs,
-		...noticeMessage({
-			icon: ":desktop_computer:",
-			title: `${systemName()}'s computer`,
-			text: lead,
-			link: { label: "Watch or take over", url: link },
-			footer: `Only for you; works for ${LINK_HOURS} hours. ${systemName()}'s Home tab always has a fresh link.`,
-		}),
+		...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+		...message,
 	})
+	return "ephemeral"
 }
 
 // ---- gateway -------------------------------------------------------------------------------
