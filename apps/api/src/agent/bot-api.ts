@@ -48,7 +48,12 @@ import {
 	object,
 	slackFailure,
 } from "../slack/api"
-import { requestOk, wordsFor } from "../slack/approvals"
+import {
+	registerApprovalRunner,
+	requestOk,
+	wordsFor,
+	type ApprovalPayload,
+} from "../slack/approvals"
 import { markAction } from "../inflight"
 import { sessionKey } from "../sessions"
 import {
@@ -997,28 +1002,17 @@ async function guarded(
 			: undefined
 	if (risky && !asked)
 		try {
-			const waiting = await requestOk(
-				deps.client,
+			const payload: ApprovalPayload = {
+				url: request.url,
+				method: request.method,
+				headers: [...request.headers.entries()].filter(
+					([name]) => name.toLowerCase() !== "x-laddu-caller",
+				),
+				...(raw !== undefined ? { raw } : {}),
 				caller,
-				risky,
-				async () => {
-					const response = await dispatch(
-						fresh(),
-						caller,
-						deps,
-						attribution,
-					)
-					const { text } = (await response
-						.json()
-						.catch(() => ({}))) as {
-						text?: string
-					}
-					return {
-						ok: response.ok,
-						text: text ?? `HTTP ${response.status}`,
-					}
-				},
-			)
+				...(attribution !== undefined ? { attribution } : {}),
+			}
+			const waiting = await requestOk(deps.client, caller, risky, payload)
 			return reply(428, waiting)
 		} catch (error) {
 			return failed(error, "Slack (asking for their OK)")
@@ -1129,6 +1123,26 @@ let api: BotApi | null = null
 export const botApiUrl = () => api?.url ?? null
 
 export function startBotApi(hostname: string, deps: Deps): BotApi {
+	registerApprovalRunner(async payload => {
+		const request = new Request(payload.url, {
+			method: payload.method,
+			headers: payload.headers,
+			...(payload.raw !== undefined ? { body: payload.raw } : {}),
+		})
+		const response = await dispatch(
+			request,
+			payload.caller,
+			deps,
+			payload.attribution,
+		)
+		const { text } = (await response.json().catch(() => ({}))) as {
+			text?: string
+		}
+		return {
+			ok: response.ok,
+			text: text ?? `HTTP ${response.status}`,
+		}
+	})
 	if (api) return api
 	const server = Bun.serve({
 		hostname,

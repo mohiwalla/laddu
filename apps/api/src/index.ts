@@ -8,12 +8,15 @@ import {
 } from "./agent/containers"
 import { startDesktopGateway, startDesktopReaper } from "./agent/desktop"
 import { loadBotConfig } from "./config"
+import { loadApprovals } from "./slack/approvals"
 import { recognizeOwnMessages, userFirstName } from "./slack/context"
 import {
 	registerHandlers,
 	resumeInterrupted,
 	scheduledRunner,
 } from "./slack/handlers"
+import { loadKeys } from "./slack/keys"
+import { loadQuestions } from "./slack/questions"
 import { startBotApi } from "./agent/bot-api"
 import { startScheduler } from "./scheduler"
 import { BunSocketModeReceiver } from "./slack/socket-mode"
@@ -76,6 +79,7 @@ recognizeOwnMessages(auth.bot_id!, auth.user_id!)
 registerHandlers(app, config, auth.user_id!, slack)
 // A previous bot process may have left Codex runs going in containers (they hold thread locks).
 await stopOrphanedRuns(auth.team_id!)
+await Promise.all([loadKeys(), loadQuestions(), loadApprovals()])
 
 await app.start()
 // Turns the previous process was in the middle of: close their replies and answer again.

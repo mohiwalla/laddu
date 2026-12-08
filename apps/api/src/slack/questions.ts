@@ -4,10 +4,13 @@
  * of fields in a modal (question-fields.ts). Only the person the turn is for can answer. The
  * command doesn't wait: laddu ends its turn, and the answer comes back as a turn of its own (or goes
  * into theirs, if one is running). A reply typed in the thread is just their next message, and
- * closes the question. Kept in memory: a restart drops open questions.
+ * closes the question. Persisted in `.data/pending-questions.json` so open questions survive
+ * restarts, and expire after 24 hours.
  */
 import type { App, types } from "@slack/bolt"
 import { postAs } from "../appearance"
+import { paths } from "../config"
+import { readJson, writeJsonPrivate } from "../files"
 import { systemName } from "./system"
 import { sessionKey } from "../sessions"
 import {
@@ -127,14 +130,85 @@ function isBlockFallbackError(error: unknown): boolean {
 	return code === "invalid_blocks" || code === "msg_too_long"
 }
 
+const file = `${paths.dataDir}/pending-questions.json`
 const questions = new Map<string, Question>()
+let loaded = false
+let loading: Promise<void> | null = null
+let generation = 0
+let writeChain: Promise<unknown> = Promise.resolve()
 
 export class QuestionError extends Error {}
 
-function prune() {
+function prune(): boolean {
 	const now = Date.now()
+	let changed = false
 	for (const [id, question] of questions)
-		if (question.askedAt + OPEN_MS < now) questions.delete(id)
+		if (question.askedAt + OPEN_MS < now) {
+			questions.delete(id)
+			changed = true
+		}
+	return changed
+}
+
+function persist(): Promise<void> {
+	prune()
+	const snapshot = [...questions.values()]
+	const next = writeChain
+		.then(() => writeJsonPrivate(file, snapshot))
+		.catch(error =>
+			console.warn("[ask] couldn't save pending questions", error),
+		)
+	writeChain = next
+	return next
+}
+
+function clearFile(): Promise<void> {
+	const next = writeChain
+		.then(async () => {
+			if (await Bun.file(file).exists()) await writeJsonPrivate(file, [])
+		})
+		.catch(error =>
+			console.warn("[ask] couldn't clear pending questions", error),
+		)
+	writeChain = next
+	return next
+}
+
+/** Loads persisted open questions from disk once (safe to call repeatedly). */
+export async function loadQuestions(): Promise<void> {
+	if (loaded) return
+	loading ??= (async () => {
+		const gen = generation
+		await writeChain
+		const saved = await readJson<Question[]>(file)
+		if (gen !== generation) return
+		const now = Date.now()
+		let pruned = false
+		if (Array.isArray(saved)) {
+			for (const question of saved) {
+				if (
+					!question ||
+					typeof question.id !== "string" ||
+					typeof question.askedAt !== "number" ||
+					question.answer !== undefined
+				) {
+					pruned = true
+					continue
+				}
+				if (question.askedAt + OPEN_MS < now) {
+					pruned = true
+					continue
+				}
+				if (!questions.has(question.id))
+					questions.set(question.id, question)
+			}
+		}
+		loaded = true
+		if (pruned) await persist()
+	})().finally(() => {
+		loading = null
+	})
+	return loading
 }
 
 const escape = (text: string) =>
@@ -278,7 +352,7 @@ async function close(client: WebClient, question: Question, outcome: string) {
 type Answered = (question: Asker & { ts: string }, request: string) => void
 let answered: Answered = () => {}
 
-function settle(
+async function settle(
 	client: WebClient,
 	question: Question,
 	answer: string,
@@ -287,6 +361,7 @@ function settle(
 	if (question.answer !== undefined) return
 	question.answer = answer
 	questions.delete(question.id)
+	await persist()
 	void close(
 		client,
 		question,
@@ -309,6 +384,7 @@ export async function ask(
 		title?: unknown
 	},
 ): Promise<string> {
+	await loadQuestions()
 	prune()
 	const text = typeof input.text === "string" ? input.text.trim() : ""
 	if (!text || text.length > 2500)
@@ -398,6 +474,7 @@ export async function ask(
 	}
 	question.ts = posted.ts!
 	questions.set(question.id, question)
+	await persist()
 	return question.id
 }
 
@@ -418,12 +495,13 @@ export function closeWithMessage(
 		questions.delete(question.id)
 		void close(client, question, ":speech_balloon: Answered in the thread")
 	}
+	if (open.length > 0) void persist()
 	return open.length > 0
 }
 
 /** Whether any question opened during or after `since` is still open for this session. */
 export function hasOpenQuestion(key: string, since = 0): boolean {
-	prune()
+	if (prune()) void persist()
 	for (const question of questions.values())
 		if (
 			question.key === key &&
@@ -443,11 +521,13 @@ export function withdrawQuestions(client: WebClient, key: string): boolean {
 		void close(client, question, "_No longer needed._")
 		any = true
 	}
+	if (any) void persist()
 	return any
 }
 
 export function registerQuestions(app: App, onAnswer: Answered) {
 	answered = onAnswer
+	void loadQuestions()
 	/** The question behind a click, or null after telling the clicker why they can't answer. */
 	const clicked = async (
 		client: WebClient,
@@ -455,6 +535,8 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 		user: string,
 		channel: string | undefined,
 	) => {
+		await loadQuestions()
+		if (prune()) await persist()
 		const question = questions.get(id)
 		const tell = (text: string) =>
 			channel &&
@@ -518,7 +600,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 				.catch(() => {})
 			return
 		}
-		settle(client, question, answer.join(", "))
+		await settle(client, question, answer.join(", "))
 	})
 	app.action(
 		/^laddu_ask_choice_\d+$/,
@@ -539,7 +621,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 			)
 			const choice = question?.choices[Number(index)]
 			if (question && choice !== undefined)
-				settle(client, question, choice.text)
+				await settle(client, question, choice.text)
 		},
 	)
 	app.action("laddu_ask_type", async ({ ack, body, action, client }) => {
@@ -594,6 +676,8 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 	})
 	app.view("laddu_ask_submit", async ({ ack, body, view, client }) => {
 		await ack()
+		await loadQuestions()
+		if (prune()) await persist()
 		const question = questions.get(view.private_metadata)
 		if (!question || question.userId !== body.user.id) return
 		if (question.fields) {
@@ -604,7 +688,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 					view.state.values[field.name]?.value as never,
 				),
 			}))
-			settle(
+			await settle(
 				client,
 				question,
 				JSON.stringify(
@@ -623,11 +707,23 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 			return
 		}
 		const answer = view.state.values.answer?.value?.value?.trim()
-		if (answer) settle(client, question, answer)
+		if (answer) await settle(client, question, answer)
 	})
 }
 
-/** For tests. */
-export function clearQuestions() {
+/** For tests: drop the in-memory cache without touching disk, simulating a restart. */
+export function resetQuestionsCache() {
+	generation++
 	questions.clear()
+	loaded = false
+	loading = null
+}
+
+/** For tests. */
+export function clearQuestions(): Promise<void> {
+	generation++
+	questions.clear()
+	loaded = true
+	loading = null
+	return clearFile()
 }

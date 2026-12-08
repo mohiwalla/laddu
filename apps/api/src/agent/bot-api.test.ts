@@ -10,7 +10,13 @@ const { callerCredential, startBotApi } = await import("./bot-api")
 const { sendDesktopLink } = await import("./desktop")
 const { oauthCallback } = await import("../slack/user-tokens")
 const microsoft = await import("../integrations/microsoft")
-const { forgetWords, hearWords } = await import("../slack/approvals")
+const {
+	clearApprovals,
+	forgetWords,
+	hearWords,
+	registerApprovals,
+	resetApprovalsCache,
+} = await import("../slack/approvals")
 const { sessionKey } = await import("../sessions")
 const { setPreferences } = await import("../preferences")
 const { clearTurnAttribution, setTurnAttribution } =
@@ -33,6 +39,7 @@ const settings = {
 }
 const posts: Record<string, unknown>[] = []
 const ephemerals: Record<string, unknown>[] = []
+const updates: Record<string, unknown>[] = []
 const opens: Record<string, unknown>[] = []
 const slackCalls: { method: string; args: Record<string, unknown> }[] = []
 const client = {
@@ -57,6 +64,13 @@ const client = {
 	chat: {
 		postMessage: async (args: Record<string, unknown>) => {
 			posts.push(args)
+			return {
+				ok: true,
+				ts: `1792100000.${String(posts.length).padStart(6, "0")}`,
+			}
+		},
+		update: async (args: Record<string, unknown>) => {
+			updates.push(args)
 			return { ok: true }
 		},
 		postEphemeral: async (args: Record<string, unknown>) => {
@@ -109,6 +123,7 @@ const credential = callerCredential(caller)
 beforeEach(() => {
 	posts.length = 0
 	ephemerals.length = 0
+	updates.length = 0
 	opens.length = 0
 	slackCalls.length = 0
 })
@@ -1333,4 +1348,52 @@ test("desktop link sends a durable DM from channels, posts in-thread in DMs, and
 	} finally {
 		setSystemName("laddu")
 	}
+})
+
+test("risky bot-api approval survives a simulated restart and executes on Allow", async () => {
+	const response = await dm(false, "After-restart DM")
+	expect(response.status).toBe(428)
+	const approvalBlocks = posts.at(-1)?.blocks as Record<string, unknown>[]
+	const approvalId = (approvalBlocks[1] as { elements: { value: string }[] })
+		.elements[0]!.value
+
+	// Simulate bot restart: drop in-memory approvals without touching disk.
+	resetApprovalsCache()
+	const decisions: string[] = []
+	let onAllow!: (args: unknown) => Promise<void>
+	registerApprovals(
+		{
+			action: (id: string, handler: typeof onAllow) => {
+				if (id === "laddu_ok_allow") onAllow = handler
+			},
+		} as unknown as App,
+		(_approval, request) => decisions.push(request),
+	)
+
+	await onAllow({
+		ack: async () => {},
+		body: {
+			type: "block_actions",
+			user: { id: caller.userId },
+			channel: { id: caller.channel },
+		},
+		action: { value: approvalId },
+		client,
+	})
+
+	expect(opens.some(open => open.token === "test-user-token")).toBe(true)
+	expect(
+		posts.some(
+			post =>
+				post.channel === "D00000002" &&
+				post.token === "test-user-token" &&
+				JSON.stringify(post).includes("After-restart DM"),
+		),
+	).toBe(true)
+	expect(JSON.stringify(updates.at(-1))).toContain(
+		`Allowed by <@${caller.userId}> and done`,
+	)
+	expect(decisions[0]).toContain("They allowed you to send a Slack DM")
+	expect(decisions[0]).toContain("Done:")
+	await clearApprovals()
 })

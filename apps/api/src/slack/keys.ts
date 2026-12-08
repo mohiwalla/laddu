@@ -5,11 +5,13 @@
  * where their agent's commands and MCP servers read them. Two ways in: "Add a key" on the Home tab,
  * or laddu asking (`connections key request`), which posts a button only they can use (in a
  * channel, in a message only they can see) and, once they've added it, carries on as a turn of its
- * own. Requests are kept in memory: a restart drops open ones.
+ * own. Open requests are persisted in `.data/pending-keys.json` (metadata only, never the key
+ * values) so they survive bot restarts, and expire after 24 hours.
  */
 import type { App, types } from "@slack/bolt"
 import { postAs } from "../appearance"
-import type { BotConfig } from "../config"
+import { paths, type BotConfig } from "../config"
+import { readJson, writeJsonPrivate } from "../files"
 import { runTool } from "../agent/tools"
 import { refreshHome } from "./home"
 import { systemName } from "./system"
@@ -35,9 +37,14 @@ const MAX_VALUE = 16 * 1024
 /** How long a request stays open. */
 const OPEN_MS = 24 * 3600_000
 
+const file = `${paths.dataDir}/pending-keys.json`
 const requests = new Map<string, Request>()
 /** When laddu last asked for a key, by person and thread. */
 const lastAsked = new Map<string, number>()
+let loaded = false
+let loading: Promise<void> | null = null
+let generation = 0
+let writeChain: Promise<unknown> = Promise.resolve()
 const askerKey = (asker: Asker) =>
 	[asker.teamId, asker.userId, asker.channel, asker.threadTs].join(":")
 
@@ -166,10 +173,79 @@ export function readKeyForm(
 	return { name, note: asked?.note ?? field("note"), value }
 }
 
-function prune() {
+function prune(): boolean {
 	const now = Date.now()
+	let changed = false
 	for (const [id, request] of requests)
-		if (request.askedAt + OPEN_MS < now) requests.delete(id)
+		if (request.askedAt + OPEN_MS < now) {
+			requests.delete(id)
+			changed = true
+		}
+	return changed
+}
+
+function persist(): Promise<void> {
+	prune()
+	const snapshot = [...requests.values()]
+	const next = writeChain
+		.then(() => writeJsonPrivate(file, snapshot))
+		.catch(error =>
+			console.warn("[keys] couldn't save pending requests", error),
+		)
+	writeChain = next
+	return next
+}
+
+function clearFile(): Promise<void> {
+	const next = writeChain
+		.then(async () => {
+			if (await Bun.file(file).exists()) await writeJsonPrivate(file, [])
+		})
+		.catch(error =>
+			console.warn("[keys] couldn't clear pending requests", error),
+		)
+	writeChain = next
+	return next
+}
+
+/** Loads persisted open key requests from disk once (safe to call repeatedly). */
+export async function loadKeys(): Promise<void> {
+	if (loaded) return
+	loading ??= (async () => {
+		const gen = generation
+		await writeChain
+		const saved = await readJson<Request[]>(file)
+		if (gen !== generation) return
+		const now = Date.now()
+		let pruned = false
+		if (Array.isArray(saved)) {
+			for (const request of saved) {
+				if (
+					!request ||
+					typeof request.id !== "string" ||
+					typeof request.askedAt !== "number"
+				) {
+					pruned = true
+					continue
+				}
+				if (request.askedAt + OPEN_MS < now) {
+					pruned = true
+					continue
+				}
+				if (!requests.has(request.id)) {
+					requests.set(request.id, request)
+					const key = askerKey(request)
+					if ((lastAsked.get(key) ?? 0) < request.askedAt)
+						lastAsked.set(key, request.askedAt)
+				}
+			}
+		}
+		loaded = true
+		if (pruned) await persist()
+	})().finally(() => {
+		loading = null
+	})
+	return loading
 }
 
 /** `connections key request`: a button in the thread that only they can use. */
@@ -178,6 +254,7 @@ export async function requestKey(
 	asker: Asker,
 	input: { name?: unknown; note?: unknown },
 ): Promise<string> {
+	await loadKeys()
 	prune()
 	const name = typeof input.name === "string" ? input.name : ""
 	const note = typeof input.note === "string" ? input.note.trim() : ""
@@ -241,6 +318,7 @@ export async function requestKey(
 			: (await client.chat.postMessage(message)).ts) ?? ""
 	requests.set(request.id, request)
 	lastAsked.set(askerKey(asker), request.askedAt)
+	await persist()
 	return `Asked them for ${name} with a private form; that's your message, nothing else goes in the thread. End your turn now; you'll hear back once they've added it.`
 }
 
@@ -252,9 +330,12 @@ export function registerKeys(
 	deps: { config: BotConfig; isAllowed: (user: string) => boolean },
 	onAdded: Added,
 ) {
+	void loadKeys()
 	app.action("laddu_key_add", async ({ ack, body, action, client }) => {
 		await ack()
 		if (body.type !== "block_actions" || !("value" in action)) return
+		await loadKeys()
+		if (prune()) await persist()
 		const request = requests.get(action.value ?? "")
 		const tell = (text: string) =>
 			body.channel &&
@@ -272,13 +353,17 @@ export function registerKeys(
 				`Only <@${request.userId}> can add this one.`,
 			))
 		request.responseUrl = body.response_url
+		const saved = persist()
 		await client.views.open({
 			trigger_id: body.trigger_id,
 			view: keyView("laddu_key_save", request.id, request),
 		})
+		await saved
 	})
 
 	app.view("laddu_key_save", async ({ ack, body, view, client }) => {
+		await loadKeys()
+		if (prune()) await persist()
 		const request = requests.get(view.private_metadata)
 		if (!request || request.userId !== body.user.id)
 			return ack({
@@ -293,6 +378,7 @@ export function registerKeys(
 			})
 		await ack()
 		requests.delete(request.id)
+		await persist()
 		try {
 			await saveKey(
 				deps.config,
@@ -304,6 +390,7 @@ export function registerKeys(
 		} catch (error) {
 			console.warn("[keys] couldn't save", error)
 			requests.set(request.id, request)
+			await persist()
 			await client.chat
 				.postEphemeral({
 					channel: request.channel,
@@ -343,4 +430,23 @@ export function registerKeys(
 			`You asked them for the key ${form.name} (${request.note}); they've added it. Use it as "$(cat ~/.laddu/keys/${form.name})".`,
 		)
 	})
+}
+
+/** For tests: drop the in-memory cache without touching disk, simulating a restart. */
+export function resetKeysCache() {
+	generation++
+	requests.clear()
+	lastAsked.clear()
+	loaded = false
+	loading = null
+}
+
+/** For tests. */
+export function clearKeys(): Promise<void> {
+	generation++
+	requests.clear()
+	lastAsked.clear()
+	loaded = true
+	loading = null
+	return clearFile()
 }
