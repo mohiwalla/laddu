@@ -65,8 +65,8 @@ const signingIn = new Map<
 >()
 
 /** Where ChatGPT's "device code sign-in for Codex" switch is; it's off until they turn it on. */
-const SECURITY_URL =
-	"https://chatgpt.com/settings/security#:~:text=Enable%20device%20code%20sign%2Din%20for%20Codex%2C%20Excel%2C%20PowerPoint%2C%20and%20Word"
+export const SECURITY_URL =
+	"https://chatgpt.com/settings/security#security-device-code-sign-in"
 
 /** How long Codex's device codes work. */
 const CODE_MINUTES = 15
