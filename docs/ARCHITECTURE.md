@@ -89,6 +89,8 @@ apps/
       agent/actions.ts which bot API requests need that OK, and which changed something outside
       slack/keys.ts     keys people give laddu through a private Slack form (Home tab, or laddu's
                        `connections key request`), saved in their own container, never in chat
+      slack/continuations.ts pending sign-in continuations (15 min TTL, cancelled on Stop) so
+                       mid-request sign-ins automatically pick up the original request once connected
       slack/user-tokens.ts each person's Slack sign-in (user token), so DMs can go out as them
       slack/reply.ts   streamed reply: steps as Slack task cards, then the answer
       slack/agent-sessions.ts native working status and cancellation for active/queued thread requests
@@ -560,11 +562,15 @@ Everyone signs in with their own ChatGPT account, the way the Codex CLI does (`c
 key** (on the Home tab, and in the sign-in message) runs Codex on their own OpenAI key instead:
 Codex's own API-key login (`account/login/start` with `apiKey`), kept in the same `auth.json`.
 
-- **Sign-in** (`agent/account.ts`): _Sign in_ under Settings on the Home tab, or the first Codex
-  turn of someone who isn't signed in, starts a `codex app-server` in their container and calls
-  `account/login/start` with `chatgptDeviceCode`. laddu DMs them the link and code, keeps that
-  app-server waiting for `account/login/completed` (15 minutes), then confirms in the DM and
-  redraws their Home tab. A newer sign-in replaces a waiting one; _Sign out_ calls `account/logout`.
+- **Sign-in** (`agent/account.ts`, `slack/continuations.ts`): _Sign in_ under Settings on the Home
+  tab, or the first Codex turn of someone who isn't signed in, starts a `codex app-server` in their
+  container and calls `account/login/start` with `chatgptDeviceCode`. laddu sends them the link and
+  code, keeps that app-server waiting for `account/login/completed` (15 minutes), then confirms and
+  redraws their Home tab. When any sign-in (ChatGPT, Claude, Antigravity, Microsoft, or Slack) was
+  started mid-request, `slack/continuations.ts` binds the pending continuation to the person,
+  thread and provider (15-minute TTL, single-use, cancelled by Stop) and automatically picks up the
+  request once sign-in completes. A newer sign-in replaces a waiting one; _Sign out_ calls
+  `account/logout`.
 - **The login** is Codex's own `auth.json` in their `CODEX_HOME` (`~/.codex`, on their volume),
   forced to a file (`cli_auth_credentials_store = "file"`). Codex refreshes it itself; the bot never
   reads it.

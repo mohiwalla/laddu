@@ -70,6 +70,12 @@ import {
 import { computerInUse } from "../agent/desktop"
 import { registerHome } from "./home"
 import { askedForKey, registerKeys } from "./keys"
+import {
+	cancelSignInContinuations,
+	hasPendingSignIn,
+	registerSignInResume,
+	rememberTriggerSignIn,
+} from "./continuations"
 import type { Step } from "../agent/steps"
 import {
 	markDone,
@@ -251,8 +257,9 @@ async function handle(
 	config: BotConfig,
 	botUserId: string,
 	trigger: Trigger,
+	options?: { skipDedupe?: boolean },
 ) {
-	if (!firstDelivery(trigger)) return
+	if (!options?.skipDedupe && !firstDelivery(trigger)) return
 	joinThread(trigger)
 	const threadTs = trigger.threadTs ?? trigger.ts
 	// Untagged in a thread with others: laddu may decide it isn't for it, so it shows nothing
@@ -268,10 +275,11 @@ async function handle(
 			threadTs,
 			trigger.userId,
 		)
-		// Also what's waiting on them here: requests for their OK, and questions.
+		// Also what's waiting on them here: requests for their OK, questions, and pending sign-ins.
 		const withdrawn = [
 			withdrawApprovals(client, key),
 			withdrawQuestions(client, key),
+			cancelSignInContinuations(key),
 		].some(Boolean)
 		if (stopped || withdrawn)
 			await react(client, trigger.channel, trigger.ts, "white_check_mark")
@@ -546,6 +554,7 @@ async function handle(
 					waitingOnUser:
 						hasOpenQuestion(key, turnStarted) ||
 						hasOpenApproval(key, turnStarted) ||
+						hasPendingSignIn(key, turnStarted) ||
 						askedForKey(
 							{ ...user, channel: trigger.channel, threadTs },
 							turnStarted,
@@ -771,10 +780,16 @@ async function handle(
 				failure.kind === "agy_auth"
 			) {
 				const where = { channel: trigger.channel, threadTs }
-				const sent = await (
+				const provider =
 					failure.kind === "auth"
-						? signIn(config, client, user, where)
+						? "codex"
 						: failure.kind === "claude_auth"
+							? "claude"
+							: "agy"
+				const sent = await (
+					provider === "codex"
+						? signIn(config, client, user, where)
+						: provider === "claude"
 							? signInClaude(client, user, where)
 							: signInAgy(client, user, where)
 				).then(
@@ -788,6 +803,7 @@ async function handle(
 					},
 				)
 				if (sent) {
+					rememberTriggerSignIn(provider, key, trigger)
 					await reply?.discard().catch(() => {})
 					return
 				}
@@ -813,6 +829,7 @@ async function handle(
 			if (agent.signal.aborted) {
 				withdrawQuestions(client, key)
 				withdrawApprovals(client, key)
+				cancelSignInContinuations(key)
 			}
 			await agent.finish()
 			await markDone(inflightKey).catch(() => {})
@@ -990,6 +1007,36 @@ export function registerHandlers(
 		})
 	})
 
+	// Sign-ins laddu asked for mid-request: carry on once they finish connecting.
+	registerSignInResume(entry => {
+		const userId =
+			entry.kind === "trigger" ? entry.trigger.userId : entry.asker.userId
+		if (!isAllowed(userId)) return false
+		if (entry.kind === "trigger") {
+			void handle(app.client, config, botUserId, entry.trigger, {
+				skipDedupe: true,
+			})
+			return true
+		}
+		void handle(
+			app.client,
+			config,
+			botUserId,
+			{
+				teamId: entry.asker.teamId,
+				userId: entry.asker.userId,
+				channel: entry.asker.channel,
+				ts: entry.asker.threadTs,
+				threadTs: entry.asker.threadTs,
+				isDm: entry.asker.channel.startsWith("D"),
+				via: "answer",
+				request: entry.prompt,
+			},
+			{ skipDedupe: true },
+		)
+		return true
+	})
+
 	// Slack's Stop button: anyone in the thread sees it, so it only stops the clicker's own work.
 	// Slack ends the progress message on any click (a reply carries on in a new one on its next
 	// update) and shows "Stopping…" until the status changes: it goes back to working for anyone
@@ -1001,11 +1048,14 @@ export function registerHandlers(
 			event.thread_ts,
 			event.user,
 		)
+		const cancelled = cancelSignInContinuations(
+			sessionKey(event.channel, event.thread_ts, event.user),
+		)
 		console.log(
 			`[agent session] Stop from ${event.user} in ${event.channel}:${event.thread_ts}: stopped ${stopped}`,
 		)
 		await agentSessions.resume(event.channel, event.thread_ts)
-		if (stopped) return
+		if (stopped || cancelled) return
 		const askers = agentSessions.askers(event.channel, event.thread_ts)
 		if (!askers.length) return
 		await client.chat

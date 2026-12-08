@@ -16,6 +16,7 @@ import { paths } from "../config"
 import { readJson, writeJsonPrivate } from "../files"
 import { userEmail } from "../slack/context"
 import { sendNotice, systemName, type Where } from "../slack/system"
+import { resumeAfterSignIn } from "../slack/continuations"
 
 type WebClient = App["client"]
 export type Settings = NonNullable<BotConfig["microsoft"]>
@@ -270,15 +271,15 @@ export async function connect(
 		expires_in,
 		current,
 	)
-		.then(account =>
-			account
-				? sent.replace({
-						icon: ":white_check_mark:",
-						title: "Microsoft connected",
-						text: account,
-					})
-				: undefined,
-		)
+		.then(account => {
+			if (!account) return
+			const resumed = resumeAfterSignIn(person, "microsoft")
+			return sent.replace({
+				icon: ":white_check_mark:",
+				title: "Microsoft connected",
+				text: `${account}\n${resumed ? "Picking up your request now." : "Send your message again."}`,
+			})
+		})
 		.catch(error => {
 			if (!current()) return
 			console.warn("[microsoft] sign-in failed:", error)
@@ -295,7 +296,7 @@ export async function connect(
 		.finally(() => {
 			if (current()) signingIn.delete(id)
 		})
-	return `Sent them a private Microsoft sign-in code${where ? " in this conversation" : ` in their DM with ${systemName()}`}; they'll see when it's connected. Ask them to send their message again after that.`
+	return `Sent them a private Microsoft sign-in code${where ? " in this conversation" : ` in their DM with ${systemName()}`}; they'll see when it's connected.${where ? ` End your turn now; ${systemName()} will automatically pick up their request once they finish connecting — no need to ask them to send their message again.` : ""}`
 }
 
 async function poll(
@@ -374,7 +375,10 @@ async function finishSignIn(
 	const { ready, missing } = await reach(settings, person)
 	if (ready.includes("devops") && !("organizations" in found))
 		await findOrganizations(settings, person).catch(error =>
-			console.warn("[microsoft] couldn't list DevOps organizations:", error),
+			console.warn(
+				"[microsoft] couldn't list DevOps organizations:",
+				error,
+			),
 		)
 	const lines = [
 		`Signed in as ${account.name || account.email}. ${ready.map(resource => NAMES[resource]).join(" and ")} ${ready.length > 1 ? "are" : "is"} ready.`,
@@ -387,7 +391,7 @@ async function finishSignIn(
 		)
 	for (const { resource, reason } of missing)
 		lines.push(`${NAMES[resource]} isn't connected: ${reason}`)
-	return `${lines.join("\n")}\nSend your message again.`
+	return lines.join("\n")
 }
 
 const withOrganizations = (
@@ -423,7 +427,10 @@ export async function reach(settings: Settings, person: Person) {
 			else if (await accessToken(settings, person, resource))
 				ready.push(resource)
 			else
-				missing.push({ resource, reason: "Microsoft ended the sign-in." })
+				missing.push({
+					resource,
+					reason: "Microsoft ended the sign-in.",
+				})
 		} catch (error) {
 			console.warn(`[microsoft] ${resource} isn't available:`, error)
 			missing.push({

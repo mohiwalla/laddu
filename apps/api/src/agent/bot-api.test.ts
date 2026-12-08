@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test"
 import type { App } from "@slack/bolt"
 import type { BotConfig } from "../config"
+import type { PendingContinuation } from "../slack/continuations"
 
 // Keep sign-ins created by these tests away from any deployment's tokens.
 const dataDir = (await Bun.$`mktemp -d`.text()).trim()
@@ -22,6 +23,8 @@ const { setPreferences } = await import("../preferences")
 const { clearTurnAttribution, setTurnAttribution } =
 	await import("../attribution")
 const { setSystemName } = await import("../slack/system")
+const { clearSignInContinuations, registerSignInResume } =
+	await import("../slack/continuations")
 if (previousDataDir === undefined) delete Bun.env.DATA_DIR
 else Bun.env.DATA_DIR = previousDataDir
 
@@ -210,6 +213,10 @@ test("after sign-in, the DM uses the sender's token and their conversation", asy
 		}),
 	)
 	try {
+		const resumed: PendingContinuation[] = []
+		registerSignInResume(entry => {
+			resumed.push(entry)
+		})
 		const response = await oauthCallback(
 			new Request(
 				`${settings.redirectUrl}?state=${state}&code=test-code`,
@@ -218,7 +225,21 @@ test("after sign-in, the DM uses the sender's token and their conversation", asy
 			client,
 		)
 		expect(response.status).toBe(200)
+		expect(await response.text()).toContain("picking up your request now")
+		expect(resumed).toHaveLength(1)
+		expect(resumed[0]).toMatchObject({
+			kind: "answer",
+			provider: "slack",
+			asker: {
+				teamId: caller.teamId,
+				userId: caller.userId,
+				channel: caller.channel,
+				threadTs: caller.threadTs,
+			},
+		})
 	} finally {
+		registerSignInResume(null)
+		clearSignInContinuations()
 		exchange.mockRestore()
 	}
 	posts.length = 0

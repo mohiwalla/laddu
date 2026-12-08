@@ -7,6 +7,7 @@
 import type { App } from "@slack/bolt"
 import type { BotConfig } from "../config"
 import { sendNotice, systemName, type Where } from "../slack/system"
+import { resumeAfterSignIn } from "../slack/continuations"
 import { askCodex, forgetCodexModels, openCodex } from "./codex"
 import { stopRun } from "./containers"
 import type { AppServer } from "./app-server"
@@ -154,10 +155,11 @@ export async function signIn(
 				const account = await codexAccount(config, user).catch(
 					() => null,
 				)
+				const resumed = resumeAfterSignIn(user, "codex")
 				await sendNotice(client, user, where, {
 					icon: ":white_check_mark:",
 					title: "ChatGPT connected",
-					text: `${account?.email ? `Signed in as ${account.email}. ` : ""}Send your message again.`,
+					text: `${account?.email ? `Signed in as ${account.email}. ` : ""}${resumed ? "Picking up your request now." : "Send your message again."}`,
 				})
 			} else
 				await sendNotice(client, user, where, {

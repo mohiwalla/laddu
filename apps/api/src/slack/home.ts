@@ -49,9 +49,11 @@ import {
 	setPreferences,
 } from "../preferences"
 import { listJobs, nextRun, removeJob, type Job } from "../scheduler"
+import { sessionKey } from "../sessions"
 import type { AgentSessions } from "./agent-sessions"
 import type { SlackAutomations } from "./automations"
 import { userFirstName } from "./context"
+import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
 import { noticeClicked, systemName } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
@@ -1764,7 +1766,8 @@ export function registerHome(app: App, given: Deps) {
 		await ack()
 		await saved(client, person, async () => {
 			await useCodexKey(config, person, form.value)
-			return `:white_check_mark:  ChatGPT connected with your OpenAI API key. Send your message again.`
+			const resumed = resumeAfterSignIn(person, "codex")
+			return `:white_check_mark:  ChatGPT connected with your OpenAI API key. ${resumed ? "Picking up your request now." : "Send your message again."}`
 		})
 	})
 	app.view("home_claude_code", async ({ ack, body, view, client }) => {
@@ -1794,9 +1797,10 @@ export function registerHome(app: App, given: Deps) {
 			? await claudeAccount(config, person).catch(() => null)
 			: null
 		if (account) {
+			const resumed = resumeAfterSignIn(person, "claude")
 			await update(
 				claudeDoneView(
-					`:white_check_mark:  *Claude connected*${account.email ? ` as ${escape(account.email)}` : ""}. ${systemName()} runs on it from your next message.`,
+					`:white_check_mark:  *Claude connected*${account.email ? ` as ${escape(account.email)}` : ""}. ${resumed ? `${systemName()} is picking up your request now.` : `${systemName()} runs on it from your next message.`}`,
 				),
 			)
 			await refreshHome(client, person).catch(() => {})
@@ -1828,7 +1832,8 @@ export function registerHome(app: App, given: Deps) {
 		await saved(client, person, async () => {
 			await saveKey(config, person, form.name, form.note, form.value)
 			await connectedClaude(person)
-			return `:white_check_mark:  Claude connected with your API key. Send your message again.`
+			const resumed = resumeAfterSignIn(person, "claude")
+			return `:white_check_mark:  Claude connected with your API key. ${resumed ? "Picking up your request now." : "Send your message again."}`
 		})
 	})
 	control(
@@ -1890,9 +1895,10 @@ export function registerHome(app: App, given: Deps) {
 			? await agyAccount(config, person).catch(() => null)
 			: null
 		if (account) {
+			const resumed = resumeAfterSignIn(person, "agy")
 			await update(
 				agyDoneView(
-					`:white_check_mark:  *Antigravity connected*${account.email ? ` as ${escape(account.email)}` : ""}. ${systemName()} runs on it from your next message.`,
+					`:white_check_mark:  *Antigravity connected*${account.email ? ` as ${escape(account.email)}` : ""}. ${resumed ? `${systemName()} is picking up your request now.` : `${systemName()} runs on it from your next message.`}`,
 				),
 			)
 			await refreshHome(client, person).catch(() => {})
@@ -1924,7 +1930,8 @@ export function registerHome(app: App, given: Deps) {
 		await saved(client, person, async () => {
 			await saveKey(config, person, form.name, form.note, form.value)
 			await connectedAgy(person)
-			return `:white_check_mark:  Antigravity connected with your Gemini API key. Send your message again.`
+			const resumed = resumeAfterSignIn(person, "agy")
+			return `:white_check_mark:  Antigravity connected with your Gemini API key. ${resumed ? "Picking up your request now." : "Send your message again."}`
 		})
 	})
 	control("home_disconnect", async ({ person, client, value }) => {
@@ -1935,6 +1942,7 @@ export function registerHome(app: App, given: Deps) {
 	control("home_stop", async ({ person, value }) => {
 		const [channel, threadTs] = value.split("|") as [string, string]
 		agentSessions.stop(channel, threadTs, person.userId)
+		cancelSignInContinuations(sessionKey(channel, threadTs, person.userId))
 	})
 	control("home_job_remove", async ({ person, value }) => {
 		await removeJob(person.teamId, person.userId, value)
