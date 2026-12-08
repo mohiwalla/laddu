@@ -13,7 +13,7 @@ describe("codexConfig", () => {
 				mcp_servers?: Record<string, { command?: string }>
 			}
 
-			expect(parsed.forced_login_method).toBe("chatgpt")
+			expect(parsed.forced_login_method).toBeUndefined()
 			expect(parsed.web_search).toBe("live")
 			expect(parsed.model_reasoning_summary).toBe("concise")
 			expect(parsed.agents?.max_concurrent_threads_per_session).toBe(1000)

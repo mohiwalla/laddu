@@ -564,8 +564,8 @@ Codex's own API-key login (`account/login/start` with `apiKey`), kept in the sam
   app-server waiting for `account/login/completed` (15 minutes), then confirms in the DM and
   redraws their Home tab. A newer sign-in replaces a waiting one; _Sign out_ calls `account/logout`.
 - **The login** is Codex's own `auth.json` in their `CODEX_HOME` (`~/.codex`, on their volume),
-  forced to a file (`cli_auth_credentials_store = "file"`) and to ChatGPT accounts
-  (`forced_login_method = "chatgpt"`). Codex refreshes it itself; the bot never reads it.
+  forced to a file (`cli_auth_credentials_store = "file"`). Codex refreshes it itself; the bot never
+  reads it.
 - **Turns** use Codex's default provider: no custom provider, model catalog or proxy. A turn first
   calls `account/read`; signed out, it fails with "not signed in" and laddu DMs a sign-in code.
 - **Models** come from `model/list` in each person's container (their plan's live list once signed
