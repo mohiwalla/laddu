@@ -613,28 +613,77 @@ async function openStream(
 			)
 		}
 		await closePlan(toChunks(done), `${title} · continued below`)
-		const allCarried = [...steps.values()].filter(
-			step => step.status === "in_progress" || !sent.has(step.id),
-		)
-		const carried = allCarried.slice(-MAX_STREAM_TASKS)
-		const carriedMap = new Map(carried.map(step => [step.id, step]))
 		const oldSent = sent
-		ts = await begin(carried)
+		const allCarried = [...steps.values()].filter(
+			step => step.status === "in_progress" || !oldSent.has(step.id),
+		)
+		const carriedIds = new Set(allCarried.map(step => step.id))
+		earlier += [...oldSent].filter(id => !carriedIds.has(id)).length
+
+		let queue = allCarried
+		const sentExact = new Map<string, Step>()
+		const closedPages = new Set<string>()
+		while (queue.length > MAX_STREAM_TASKS) {
+			const page = queue.slice(0, MAX_STREAM_TASKS)
+			const rest = queue.slice(MAX_STREAM_TASKS)
+			const pageTs = await begin(page)
+			ts = pageTs
+			opened = Date.now()
+			await onRolled({ ts: pageTs, streaming: true })
+			const pageDone = new Map<string, Step>()
+			for (const step of page) {
+				sentExact.set(step.id, step)
+				pageDone.set(
+					step.id,
+					step.status === "in_progress"
+						? { ...step, status: "complete" as const }
+						: step,
+				)
+			}
+			// Details were just sent in `begin(page)`, so omit them when closing this overflow page.
+			detailed = new Set(
+				page.filter(step => step.details).map(step => step.id),
+			)
+			await closePlan(toChunks(pageDone), `${title} · continued below`)
+			const pageRunning = page.filter(
+				step => step.status === "in_progress",
+			)
+			if (pageRunning.length >= MAX_STREAM_TASKS) {
+				// Pathological case: 50+ steps all simultaneously in_progress; keep the newest window.
+				const kept = [...pageRunning, ...rest].slice(-MAX_STREAM_TASKS)
+				const keptIds = new Set(kept.map(step => step.id))
+				for (const step of page)
+					if (!keptIds.has(step.id)) closedPages.add(step.id)
+				earlier += pageRunning.length + rest.length - kept.length
+				queue = kept
+				break
+			}
+			for (const step of page)
+				if (step.status !== "in_progress") closedPages.add(step.id)
+			earlier += page.length - pageRunning.length
+			queue = [...pageRunning, ...rest]
+		}
+
+		const left = steps
+		ts = await begin(queue)
 		opened = Date.now()
-		sent = new Set(carried.map(step => step.id))
-		// Steps that came in meanwhile went to the old map (and `pending`, sent next).
+		sent = new Set(queue.map(step => step.id))
+		for (const step of queue) sentExact.set(step.id, step)
+		// Restore each carried step's latest state from `left` (updates may have arrived and even
+		// flushed while `begin` awaited), and preserve any newer steps added meanwhile.
 		const nextSteps = new Map<string, Step>()
-		for (const step of carried) nextSteps.set(step.id, step)
+		for (const step of queue)
+			nextSteps.set(step.id, left.get(step.id) ?? step)
+		for (const [id, step] of left)
+			if (!oldSent.has(id) && !closedPages.has(id) && !nextSteps.has(id))
+				nextSteps.set(id, step)
 		for (const [id, step] of pending) {
-			if (carriedMap.get(id) === step) pending.delete(id)
+			if (sentExact.get(id) === step) pending.delete(id)
 			else nextSteps.set(id, step)
 		}
 		steps = nextSteps
-		earlier +=
-			[...oldSent].filter(id => !carriedMap.has(id)).length +
-			(allCarried.length - carried.length)
 		detailed = new Set(
-			carried.filter(step => step.details).map(step => step.id),
+			queue.filter(step => step.details).map(step => step.id),
 		)
 		await onRolled({ ts, streaming: true })
 	}

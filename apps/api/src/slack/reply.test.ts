@@ -974,3 +974,101 @@ test("a mid-turn flush past 50 unique tasks rolls over before sending task 51", 
 		}),
 	)
 })
+
+test("unflushed bursts past 50 tasks distribute across streams during flush and settle without exceeding 50 per stream", async () => {
+	const { client, startStream, appendStream, stopStream } = streamingClient()
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.002" })
+		.mockResolvedValueOnce({ ok: true, ts: "2.003" })
+	const reply = await openReply(client, target)
+	// s1 opens stream 1; s2..s53 (52 unflushed tasks) all arrive before settle.
+	reply.step({ id: "s1", title: "Step 1", status: "complete" })
+	for (let i = 2; i <= 53; i++)
+		reply.step({ id: `s${i}`, title: `Step ${i}`, status: "complete" })
+	await reply.finish("All 53 done.")
+
+	expect(startStream).toHaveBeenCalledTimes(3)
+	for (const ts of ["2.001", "2.002", "2.003"]) {
+		const ids = new Set(
+			[
+				...startStream.mock.calls
+					.filter((_, index) => `2.00${index + 1}` === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+				...appendStream.mock.calls
+					.filter(([args]) => args.ts === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+				...stopStream.mock.calls
+					.filter(([args]) => args.ts === ts)
+					.flatMap(([args]) => args.chunks ?? []),
+			].flatMap(chunk =>
+				chunk.type === "task_update" ? [chunk.id] : [],
+			),
+		)
+		expect(ids.size).toBeLessThanOrEqual(50)
+	}
+	const delivered = new Set(
+		[
+			...startStream.mock.calls,
+			...appendStream.mock.calls,
+			...stopStream.mock.calls,
+		].flatMap(([args]) =>
+			(args.chunks ?? []).flatMap(chunk =>
+				chunk.type === "task_update" ? [chunk.id] : [],
+			),
+		),
+	)
+	expect(delivered.size).toBe(53)
+	expect(stopStream.mock.calls.at(-1)![0].chunks).toContainEqual(
+		expect.objectContaining({
+			type: "plan_update",
+			title: expect.stringMatching(/^Done · 53 steps/),
+		}),
+	)
+})
+
+test("a carried step that completes while rollover startStream is awaiting is not marked error on fail", async () => {
+	const { client, startStream, stopStream } = streamingClient()
+	let releaseSecond!: (value: { ok: boolean; ts: string }) => void
+	startStream
+		.mockResolvedValueOnce({ ok: true, ts: "2.001" })
+		.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					releaseSecond = resolve
+				}),
+		)
+	const now = Date.now()
+	const clock = spyOn(Date, "now").mockReturnValue(now)
+	try {
+		const reply = await openReply(client, target)
+		reply.step({ id: "a", title: "Building", status: "in_progress" })
+		await Bun.sleep(900)
+		// Trigger rollover via 9-minute lifetime.
+		clock.mockReturnValue(now + 9 * 60_000 + 1_000)
+		reply.step({ id: "b", title: "Testing", status: "in_progress" })
+		await Bun.sleep(900)
+		// While the second startStream is still pending, step `a` finishes and its flush timer fires.
+		reply.step({ id: "a", title: "Building", status: "complete" })
+		await Bun.sleep(900)
+		releaseSecond({ ok: true, ts: "2.002" })
+		await reply.fail("Usage limit reached.")
+	} finally {
+		clock.mockRestore()
+	}
+	const lastStop = stopStream.mock.calls.at(-1)![0].chunks ?? []
+	expect(lastStop).not.toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "a",
+			status: "error",
+		}),
+	)
+	expect(lastStop).toContainEqual(
+		expect.objectContaining({
+			type: "task_update",
+			id: "b",
+			status: "error",
+		}),
+	)
+})
