@@ -106,7 +106,8 @@ export type Trigger = {
 	via?: "reaction" | "command" | "shortcut" | "answer"
 	/**
 	 * A reply in a thread laddu is part of, without tagging it. "alone": they're the only person
-	 * there, so it's for laddu. "group": others are there too, so laddu decides whether it's for it.
+	 * there and no one else is mentioned, so it's for laddu. "group": others are in the thread or
+	 * mentioned, so laddu decides whether it's for it.
 	 */
 	untagged?: "alone" | "group"
 	/**
@@ -913,7 +914,7 @@ export async function buildTurnInput(options: {
 					: trigger.via === "answer"
 						? `${requester} answered the question you asked them in this thread. ${request} Carry on with what you were doing.`
 						: trigger.untagged === "group"
-							? `The last message, from ${requester}, didn't tag you, and others are in this thread. Decide whether it's meant for you: said to you, a follow-up to what you said or did here, or something only you would do. If it is, respond to it. If they're talking to someone else or among themselves, reply with exactly ${SKIP} and nothing else, without running any commands.`
+							? `The last message, from ${requester}, didn't tag you, and others are involved here. Decide whether it's meant for you: said to you, a follow-up to what you said or did here, or asking you to act on or notify someone else (e.g. "inform @Name", "DM @Name", "check what @Name said"). If it is, respond to it. Only if they're talking directly to someone else or among themselves (e.g. "@Name what do you think?"), reply with exactly ${SKIP} and nothing else, without running any commands.`
 							: `Respond to the last message, from ${requester}.`
 	const text = [
 		header,

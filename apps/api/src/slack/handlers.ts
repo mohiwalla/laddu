@@ -165,13 +165,17 @@ const steering = new Map<
  * so untagged replies are checked without reading the thread every time.
  */
 const threads = new Map<string, { laddu: boolean; people: Set<string> }>()
+/** Threads laddu was explicitly invoked in, so early untagged replies don't cache laddu: false. */
+const joinedThreads = new Set<string>()
 const MAX_THREADS = 5000
 
 /** laddu was asked something in this thread: it's part of it from now on. */
 function joinThread(trigger: Trigger) {
-	const known = threads.get(
-		`${trigger.channel}:${trigger.threadTs ?? trigger.ts}`,
-	)
+	const key = `${trigger.channel}:${trigger.threadTs ?? trigger.ts}`
+	joinedThreads.add(key)
+	if (joinedThreads.size > MAX_THREADS)
+		joinedThreads.delete(joinedThreads.values().next().value!)
+	const known = threads.get(key)
 	if (!known) return
 	known.laddu = true
 	known.people.add(trigger.userId)
@@ -182,6 +186,7 @@ async function threadFor(client: WebClient, channel: string, threadTs: string) {
 	let known = threads.get(key)
 	if (!known) {
 		known = await threadMembers(client, channel, threadTs)
+		if (joinedThreads.has(key)) known.laddu = true
 		threads.set(key, known)
 		if (threads.size > MAX_THREADS)
 			threads.delete(threads.keys().next().value!)
@@ -1020,49 +1025,56 @@ export function registerHandlers(
 	// Every message in a DM with the bot (no mention needed), mentions in group DMs, where Slack
 	// sends no app_mention, and untagged replies in threads laddu is part of.
 	app.message(async ({ message, client, context }) => {
-		// Plain messages and ones with attachments ("file_share"); edits, joins etc. carry other subtypes.
-		if (message.subtype !== undefined && message.subtype !== "file_share")
+		// Plain messages, attachments ("file_share") and replies also sent to the channel
+		// ("thread_broadcast"); edits, joins etc. carry other subtypes.
+		if (
+			message.subtype !== undefined &&
+			message.subtype !== "file_share" &&
+			message.subtype !== "thread_broadcast"
+		)
 			return
 		if (!isAllowed(message.user)) return
 		const text = message.text ?? ""
+		const threadTs =
+			message.thread_ts ??
+			(message.subtype === "thread_broadcast"
+				? message.root?.thread_ts
+				: undefined)
 		const tagged = text.includes(`<@${botUserId}>`)
 		const groupMention = message.channel_type === "mpim" && tagged
 		if (message.channel_type !== "im" && !groupMention) {
 			// Tagged ones come as app_mention; top-level messages aren't laddu's business.
-			if (
-				tagged ||
-				!message.thread_ts ||
-				message.thread_ts === message.ts
-			)
-				return
-			// Said to someone else.
-			if (/<@[UW][A-Z0-9]+(?:\|[^>]*)?>/.test(text)) return
+			if (tagged || !threadTs || threadTs === message.ts) return
 			const thread = await threadFor(
 				client,
 				message.channel,
-				message.thread_ts,
+				threadTs,
 			).catch(error => {
 				console.warn("[untagged] couldn't read the thread", error)
 				return null
 			})
 			if (!thread?.laddu) return
 			thread.people.add(message.user)
+			// Once laddu is in the thread, never drop untagged replies up front: let the model
+			// decide when other people are in the thread or mentioned in the message.
+			const mentionsOther = /<@[UW][A-Z0-9]+(?:\|[^>]*)?>/.test(text)
 			void handle(client, config, botUserId, {
 				channel: message.channel,
 				ts: message.ts,
-				threadTs: message.thread_ts,
+				threadTs,
 				isDm: false,
 				teamId: context.teamId!,
 				userId: message.user,
 				text,
-				untagged: thread.people.size > 1 ? "group" : "alone",
+				untagged:
+					thread.people.size > 1 || mentionsOther ? "group" : "alone",
 			})
 			return
 		}
 		void handle(client, config, botUserId, {
 			channel: message.channel,
 			ts: message.ts,
-			threadTs: message.thread_ts,
+			threadTs,
 			isDm: message.channel_type === "im",
 			teamId: context.teamId!,
 			userId: message.user,

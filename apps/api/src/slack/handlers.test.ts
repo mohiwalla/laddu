@@ -330,8 +330,13 @@ test.each(["stop", "Stop", "STOP please", "please STOP"])(
 async function replyInThread(
 	text: string,
 	thread: { user?: string; bot_id?: string; text?: string }[],
-	author = userId,
+	options: {
+		author?: string
+		subtype?: "file_share" | "thread_broadcast"
+		omitThreadTs?: boolean
+	} = {},
 ) {
+	const author = options.author ?? userId
 	const threadTs = `1792200000.${String(++sequence).padStart(6, "0")}`
 	const ts = `1792200001.${String(sequence).padStart(6, "0")}`
 	let onMessage!: (args: unknown) => Promise<void>
@@ -364,7 +369,11 @@ async function replyInThread(
 			user: author,
 			text,
 			ts,
-			thread_ts: threadTs,
+			...(options.subtype ? { subtype: options.subtype } : {}),
+			...(options.omitThreadTs ? {} : { thread_ts: threadTs }),
+			...(options.subtype === "thread_broadcast"
+				? { root: { thread_ts: threadTs } }
+				: {}),
 		},
 		client: { conversations: { replies } },
 		context: { teamId: "T_TEAM" },
@@ -402,16 +411,95 @@ test("untagged replies are ignored in threads laddu isn't part of", async () => 
 	expect(started).not.toHaveBeenCalled()
 })
 
-test("untagged replies tagging someone else are left alone without reading the thread", async () => {
-	const { replies } = await replyInThread(
-		"<@U0COLLEAGUE> what do you think?",
+test.each(["inform <@U0COLLEAGUE>", "<@U0COLLEAGUE> what do you think?"])(
+	"untagged reply %j mentioning someone else in laddu's thread goes to the model to decide",
+	async text => {
+		const { ts } = await replyInThread(text, [
+			{ user: userId, text: `<@${botUserId}> pull the numbers` },
+			{ user: botUserId, text: "Here they are" },
+		])
+		expect(started).toHaveBeenCalledWith(
+			`${channel}:${ts}`,
+			expect.objectContaining({ untagged: "group", text }),
+		)
+	},
+)
+
+test("untagged replies mentioning someone else are ignored in threads laddu isn't part of", async () => {
+	await replyInThread("<@U0COLLEAGUE> what do you think?", [
+		{ user: "U0COLLEAGUE", text: "lunch?" },
+	])
+	expect(started).not.toHaveBeenCalled()
+})
+
+test("untagged thread_broadcast replies in laddu's thread still reach laddu", async () => {
+	const { ts } = await replyInThread(
+		"inform <@U0COLLEAGUE>",
 		[
 			{ user: userId, text: `<@${botUserId}> pull the numbers` },
 			{ user: botUserId, text: "Here they are" },
 		],
+		{ subtype: "thread_broadcast", omitThreadTs: true },
 	)
-	expect(replies).not.toHaveBeenCalled()
-	expect(started).not.toHaveBeenCalled()
+	expect(started).toHaveBeenCalledWith(
+		`${channel}:${ts}`,
+		expect.objectContaining({ untagged: "group" }),
+	)
+})
+
+test("untagged reply arriving before laddu posts in a reaction-joined thread is not dropped", async () => {
+	const threadTs = `1792200000.${String(++sequence).padStart(6, "0")}`
+	const replyTs = `1792200001.${String(sequence).padStart(6, "0")}`
+	let onReaction!: (args: unknown) => Promise<void>
+	let onMessage!: (args: unknown) => Promise<void>
+	const app = {
+		event: (name: string, handler: typeof onReaction) => {
+			if (name === "reaction_added") onReaction = handler
+		},
+		message: (handler: typeof onMessage) => {
+			onMessage = handler
+		},
+		action: () => {},
+		command: () => {},
+		shortcut: () => {},
+		view: () => {},
+	} as unknown as App
+	registerHandlers(
+		app,
+		{ allowedUsers: "*", triggerEmoji: "robot_face" } as BotConfig,
+		botUserId,
+	)
+	context.recognizeOwnMessages("B_LADDU", botUserId)
+	// Before laddu finishes posting, Slack only has the original human parent message.
+	const replies = mock(async () => ({
+		messages: [{ ts: threadTs, user: userId, text: "enrich these leads" }],
+	}))
+	const client = { conversations: { replies } }
+	await onReaction({
+		event: {
+			reaction: "robot_face",
+			user: userId,
+			item: { type: "message", channel, ts: threadTs },
+		},
+		client,
+		context: { teamId: "T_TEAM" },
+	})
+	await onMessage({
+		message: {
+			channel,
+			channel_type: "channel",
+			user: userId,
+			text: "also include phone numbers",
+			ts: replyTs,
+			thread_ts: threadTs,
+		},
+		client,
+		context: { teamId: "T_TEAM" },
+	})
+	expect(started).toHaveBeenCalledWith(
+		`${channel}:${replyTs}`,
+		expect.objectContaining({ untagged: "alone", threadTs }),
+	)
 })
 
 test("auto-continues when an agent ends early with incomplete work or unfinished to-dos", async () => {
