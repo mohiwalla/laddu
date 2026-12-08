@@ -69,6 +69,10 @@ const fail = (
 
 const firstLine = (text: string) => text.trim().split("\n")[0]!.slice(0, 300)
 
+/** Matches Codex / ChatGPT OAuth refresh-token failures that require signing in again. */
+export const CODEX_AUTH_ERROR_PATTERN =
+	/refresh token.*(?:revoked|expired|reused|invalid)|token could not be refreshed|refresh_token_(?:revoked|reused|expired|invalidated)|invalid_grant|please log out and sign in again/i
+
 export function classify(error: unknown): Failure {
 	if (error instanceof NotSignedInError && error.agent === "claude")
 		return fail(
@@ -126,6 +130,11 @@ export function classify(error: unknown): Failure {
 	}
 
 	const text = error instanceof Error ? error.message : String(error)
+	if (CODEX_AUTH_ERROR_PATTERN.test(text))
+		return fail(
+			"auth",
+			`Your ChatGPT sign-in expired or was revoked. Connect it under Settings on ${systemName()}'s Home tab, then send your message again.`,
+		)
 	// OpenCode's free models; only those who picked OpenCode are held up, so no pause for everyone.
 	if (/free usage limit/i.test(text))
 		return fail(
