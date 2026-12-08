@@ -7,6 +7,7 @@ const dataDir = (await Bun.$`mktemp -d`.text()).trim()
 const previousDataDir = Bun.env.DATA_DIR
 Bun.env.DATA_DIR = dataDir
 const { callerCredential, startBotApi } = await import("./bot-api")
+const { sendDesktopLink } = await import("./desktop")
 const { oauthCallback } = await import("../slack/user-tokens")
 const microsoft = await import("../integrations/microsoft")
 const { forgetWords, hearWords } = await import("../slack/approvals")
@@ -31,6 +32,7 @@ const settings = {
 	redirectUrl: "https://laddu.example.com/slack/oauth",
 }
 const posts: Record<string, unknown>[] = []
+const ephemerals: Record<string, unknown>[] = []
 const opens: Record<string, unknown>[] = []
 const slackCalls: { method: string; args: Record<string, unknown> }[] = []
 const client = {
@@ -57,6 +59,10 @@ const client = {
 			posts.push(args)
 			return { ok: true }
 		},
+		postEphemeral: async (args: Record<string, unknown>) => {
+			ephemerals.push(args)
+			return { ok: true }
+		},
 	},
 	conversations: {
 		info: async () => ({
@@ -81,6 +87,11 @@ const api = startBotApi("127.0.0.1", {
 	client,
 	slack: slackFeatures,
 	config: {
+		desktop: true,
+		desktopViewer: {
+			publicUrl: "https://desktop.example.com",
+			tailnetUsers: new Map<string, string>(),
+		},
 		slackSignIn: settings,
 		microsoft: {
 			clientId: "test-ms-client",
@@ -97,6 +108,7 @@ const credential = callerCredential(caller)
 
 beforeEach(() => {
 	posts.length = 0
+	ephemerals.length = 0
 	opens.length = 0
 	slackCalls.length = 0
 })
@@ -1149,4 +1161,176 @@ test("slack ask CLI reads stdin (-), styles --danger buttons, and supports --rad
 	)
 	expect(await radio.exited).toBe(0)
 	expect(JSON.stringify(posts.at(-1)?.blocks)).toContain('"radio_buttons"')
+})
+
+test("desktop link sends a durable DM from channels, posts in-thread in DMs, and falls back to ephemeral", async () => {
+	const desktopConfig = {
+		desktop: true,
+		desktopViewer: {
+			publicUrl: "https://desktop.example.com",
+			tailnetUsers: new Map<string, string>(),
+		},
+	} as unknown as BotConfig
+	setSystemName("dot")
+	try {
+		// 1. From a channel: sendDesktopLink opens a DM and posts durably (no ephemeral).
+		const channelWhere = await sendDesktopLink(
+			client,
+			desktopConfig,
+			{
+				teamId: caller.teamId,
+				userId: caller.userId,
+				channel: "C00000001",
+				threadTs: caller.threadTs,
+			},
+			"Sign in to Jira.",
+		)
+		expect(channelWhere).toBe("dm")
+		expect(opens).toEqual([{ users: caller.userId }])
+		expect(ephemerals).toHaveLength(0)
+		expect(posts).toHaveLength(1)
+		expect(posts[0]?.channel).toBe("D00000002")
+		expect(posts[0]?.thread_ts).toBeUndefined()
+		expect(String(posts[0]?.text)).toContain("Sign in to Jira.")
+		expect(String(posts[0]?.text)).toContain(
+			"https://desktop.example.com/open/",
+		)
+
+		// 2. From a DM: sendDesktopLink posts durably in that DM thread without opening a DM.
+		posts.length = 0
+		opens.length = 0
+		const dmWhere = await sendDesktopLink(
+			client,
+			desktopConfig,
+			{
+				teamId: caller.teamId,
+				userId: caller.userId,
+				channel: "D00000001",
+				threadTs: caller.threadTs,
+			},
+			"Sign in to Jira.",
+		)
+		expect(dmWhere).toBe("thread")
+		expect(opens).toHaveLength(0)
+		expect(ephemerals).toHaveLength(0)
+		expect(posts).toHaveLength(1)
+		expect(posts[0]?.channel).toBe("D00000001")
+		expect(posts[0]?.thread_ts).toBe(caller.threadTs)
+
+		// 3. From a channel when conversations.open fails: falls back to chat.postEphemeral.
+		posts.length = 0
+		opens.length = 0
+		const failedOpen = spyOn(
+			client.conversations,
+			"open",
+		).mockRejectedValueOnce(new Error("cannot_dm_bot"))
+		try {
+			const fallbackWhere = await sendDesktopLink(
+				client,
+				desktopConfig,
+				{
+					teamId: caller.teamId,
+					userId: caller.userId,
+					channel: "C00000001",
+					threadTs: caller.threadTs,
+				},
+				"Sign in to Jira.",
+			)
+			expect(fallbackWhere).toBe("ephemeral")
+			expect(posts).toHaveLength(0)
+			expect(ephemerals).toHaveLength(1)
+			expect(ephemerals[0]).toMatchObject({
+				channel: "C00000001",
+				user: caller.userId,
+				thread_ts: caller.threadTs,
+			})
+		} finally {
+			failedOpen.mockRestore()
+		}
+
+		// 4. From a channel when conversations.open returns no channel id: falls back to ephemeral.
+		posts.length = 0
+		ephemerals.length = 0
+		const emptyOpen = spyOn(
+			client.conversations,
+			"open",
+		).mockResolvedValueOnce({
+			ok: true,
+			channel: {},
+		} as Awaited<ReturnType<typeof client.conversations.open>>)
+		try {
+			const emptyFallback = await sendDesktopLink(client, desktopConfig, {
+				teamId: caller.teamId,
+				userId: caller.userId,
+				channel: "G00000001",
+				threadTs: caller.threadTs,
+			})
+			expect(emptyFallback).toBe("ephemeral")
+			expect(posts).toHaveLength(0)
+			expect(ephemerals).toHaveLength(1)
+			expect(ephemerals[0]).toMatchObject({
+				channel: "G00000001",
+				user: caller.userId,
+				thread_ts: caller.threadTs,
+			})
+		} finally {
+			emptyOpen.mockRestore()
+		}
+
+		// 5. POST /desktop/link tells the agent exactly where the link was sent.
+		const postLink = async (channel: string) => {
+			const response = await fetch(`${api.url}/desktop/link`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-laddu-caller": callerCredential({ ...caller, channel }),
+				},
+				body: JSON.stringify({ reason: "Sign in" }),
+			})
+			return {
+				status: response.status,
+				body: (await response.json()) as { text: string },
+			}
+		}
+
+		posts.length = 0
+		ephemerals.length = 0
+		opens.length = 0
+		const fromChannel = await postLink("C00000001")
+		expect(fromChannel.status).toBe(200)
+		expect(fromChannel.body.text).toContain("in their DM with dot")
+		expect(opens).toEqual([{ users: caller.userId }])
+		expect(posts).toHaveLength(1)
+		expect(ephemerals).toHaveLength(0)
+
+		posts.length = 0
+		opens.length = 0
+		const fromDm = await postLink("D00000001")
+		expect(fromDm.status).toBe(200)
+		expect(fromDm.body.text).toContain("right here in this DM")
+		expect(opens).toHaveLength(0)
+		expect(posts).toHaveLength(1)
+		expect(posts[0]?.channel).toBe("D00000001")
+		expect(posts[0]?.thread_ts).toBe(caller.threadTs)
+
+		posts.length = 0
+		ephemerals.length = 0
+		const failedApiOpen = spyOn(
+			client.conversations,
+			"open",
+		).mockRejectedValueOnce(new Error("dm_unavailable"))
+		try {
+			const fromFallback = await postLink("C00000001")
+			expect(fromFallback.status).toBe(200)
+			expect(fromFallback.body.text).toContain(
+				"only they can see in this thread",
+			)
+			expect(posts).toHaveLength(0)
+			expect(ephemerals).toHaveLength(1)
+		} finally {
+			failedApiOpen.mockRestore()
+		}
+	} finally {
+		setSystemName("laddu")
+	}
 })
