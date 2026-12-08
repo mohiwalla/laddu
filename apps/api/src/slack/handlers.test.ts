@@ -2827,3 +2827,76 @@ test("scheduled automations suppress public channel spam and send at most one ow
 		runSpy.mockRestore()
 	}
 })
+
+test("scheduledRunner retries transient DNS/network errors with backoff before failing", async () => {
+	const person = {
+		teamId: "T_DNS",
+		userId: `U_DNS_${crypto.randomUUID().slice(0, 8)}`,
+	}
+	const postMessage = mock(async (_args: unknown) => ({ ok: true }))
+	const client = {
+		chat: { postMessage },
+		conversations: {
+			open: async ({ users }: { users: string }) => ({
+				channel: { id: `D_${users}` },
+			}),
+		},
+		users: {
+			info: async () => ({ user: { real_name: "Test User" } }),
+		},
+	} as unknown as App["client"]
+	const configSpy = spyOn(preferences, "configFor").mockImplementation(
+		async base => ({ ...base, agent: "claude" }),
+	)
+	let calls = 0
+	const runSpy = spyOn(agents, "runTurn").mockImplementation(async () => {
+		calls++
+		if (calls <= 2)
+			throw new Error(
+				"API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)",
+			)
+		return {
+			threadId: "thread-dns-ok",
+			text: "Scrape finished cleanly.",
+			files: [],
+			skipped: [],
+		}
+	})
+	const learnSpy = spyOn(learning, "afterTurn").mockResolvedValue()
+	const delays: number[] = []
+	const job = {
+		id: "dns-job-1",
+		...person,
+		name: "Overnight scrape",
+		task: "Run scrape",
+		at: new Date().toISOString(),
+		timezone: "UTC",
+		post: "dm" as const,
+		channel: `D_${person.userId}`,
+		threadTs: "",
+		createdAt: "2026-12-08T00:00:00Z",
+		failures: 99,
+	}
+	try {
+		const runner = scheduledRunner(
+			client,
+			{ agent: "claude" } as BotConfig,
+			{
+				sleep: async ms => {
+					delays.push(ms)
+				},
+			},
+		)
+		expect(await runner.run(job)).toBe("done")
+		expect(runSpy).toHaveBeenCalledTimes(3)
+		expect(delays).toEqual([15_000, 30_000])
+		expect(postMessage).toHaveBeenCalledTimes(1)
+		expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+			text: expect.stringContaining("Scrape finished cleanly."),
+		})
+	} finally {
+		learnSpy.mockRestore()
+		configSpy.mockRestore()
+		runSpy.mockRestore()
+	}
+})
