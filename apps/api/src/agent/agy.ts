@@ -696,11 +696,12 @@ export async function runAgyTurn(options: TurnOptions): Promise<TurnResult> {
 			forgetAgy(user)
 			throw new NotSignedInError("agy")
 		}
-		if (/resource_exhausted|quota exceeded|usage limit/i.test(message))
-			throw new AgyLimitError(message)
+		const limit = agyLimitErrorFrom(error)
+		if (limit) throw limit
 		throw error
 	})
 	const { files, skipped } = await collectOutbox(await listOutbox())
+	assertNotAgyQuotaReply(result.text, files.length)
 	return {
 		threadId: result.sessionId,
 		text:
@@ -710,4 +711,34 @@ export async function runAgyTurn(options: TurnOptions): Promise<TurnResult> {
 		skipped,
 		attribution: buildAttribution(result),
 	}
+}
+
+/** Converts an ACP error from Antigravity into an `AgyLimitError` when it indicates quota/usage exhaustion. */
+export function agyLimitErrorFrom(error: unknown): AgyLimitError | null {
+	const message = error instanceof Error ? error.message : String(error)
+	return /resource_exhausted|quota exceeded|quota reached|usage limit/i.test(
+		message,
+	)
+		? new AgyLimitError(message)
+		: null
+}
+
+/**
+ * Antigravity sometimes returns quota warnings (`⚠ Individual quota reached…`) as normal reply
+ * text instead of an ACP error. Catch them before laddu posts them publicly as an answer.
+ */
+export function assertNotAgyQuotaReply(text: string, fileCount = 0): void {
+	if (fileCount > 0) return
+	const trimmed = text.trim()
+	if (!trimmed) return
+	const hasWarning = /^(?:⚠\uFE0F?|:warning:)/i.test(trimmed)
+	const matchesQuota =
+		/individual quota reached|quota reached.*resets|quota exceeded/i.test(
+			trimmed,
+		)
+	if (
+		(hasWarning && /quota|usage limit/i.test(trimmed)) ||
+		(matchesQuota && trimmed.length <= 500)
+	)
+		throw new AgyLimitError(trimmed)
 }

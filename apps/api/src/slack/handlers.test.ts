@@ -10,7 +10,9 @@ import * as replies from "./reply"
 import * as questions from "./questions"
 import * as learning from "../agent/learning"
 import {
+	AgyLimitError,
 	classify,
+	clearUsagePause,
 	NotSignedInError,
 	pauseForUsageLimit,
 	usagePause,
@@ -18,6 +20,7 @@ import {
 import * as account from "../agent/account"
 import * as agy from "../agent/agy"
 import * as claude from "../agent/claude"
+import * as preferences from "../preferences"
 import { setPreferences } from "../preferences"
 import {
 	clearSignInContinuations,
@@ -2725,5 +2728,102 @@ test("mid-turn tool sign-in resumes as an answer turn for Microsoft and Slack in
 		)
 	} finally {
 		clearSignInContinuations()
+	}
+})
+
+test("scheduled automations suppress public channel spam and send at most one owner DM while paused on usage or auth limits", async () => {
+	const person = {
+		teamId: "T_QUOTA",
+		userId: `U_QUOTA_${crypto.randomUUID().slice(0, 8)}`,
+	}
+	const postMessage = mock(async (_args: unknown) => ({ ok: true }))
+	const open = mock(async ({ users }: { users: string }) => ({
+		channel: { id: `D_${users}` },
+	}))
+	const client = {
+		chat: { postMessage },
+		conversations: { open },
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	let currentAgent: BotConfig["agent"] = "agy"
+	const configSpy = spyOn(preferences, "configFor").mockImplementation(
+		async config => ({ ...config, agent: currentAgent }),
+	)
+	const runSpy = spyOn(agents, "runTurn").mockRejectedValue(
+		new AgyLimitError(
+			"⚠ Individual quota reached for Gemini 4 Neon (High). Resets in 45m.",
+		),
+	)
+	const job = {
+		id: "auto-1",
+		...person,
+		name: "Lead research",
+		task: "Research prospect",
+		at: new Date().toISOString(),
+		timezone: "UTC",
+		post: "thread" as const,
+		channel: "C_PUBLIC",
+		threadTs: "10.001",
+		createdAt: "2026-12-08T00:00:00Z",
+		failures: 99,
+	}
+	try {
+		const runner = scheduledRunner(client, { agent: "codex" } as BotConfig)
+
+		// Three triggers while quota-limited: runTurn runs once, 0 public posts, 1 private DM.
+		expect(await runner.run(job)).toBe("paused")
+		expect(
+			await runner.run({ ...job, id: "auto-2", threadTs: "10.002" }),
+		).toBe("paused")
+		expect(
+			await runner.run({ ...job, id: "auto-3", threadTs: "10.003" }),
+		).toBe("paused")
+		expect(runSpy).toHaveBeenCalledTimes(1)
+		expect(usagePause(person, "agy")).toContain("Individual quota reached")
+		expect(usagePause(person, "codex")).toBeNull()
+		expect(postMessage).toHaveBeenCalledTimes(1)
+		expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+			channel: `D_${person.userId}`,
+			markdown_text: expect.stringContaining("Individual quota reached"),
+		})
+		expect(
+			postMessage.mock.calls.some(
+				call =>
+					(call[0] as { channel?: string }).channel === "C_PUBLIC",
+			),
+		).toBe(false)
+
+		// Auth failures also suppress public channel posts and deduplicate the owner DM.
+		clearUsagePause(person, "agy")
+		postMessage.mockClear()
+		runSpy.mockClear()
+		runSpy.mockRejectedValue(new NotSignedInError("agy"))
+		expect(await runner.run(job)).toBe("paused")
+		expect(await runner.run({ ...job, id: "auto-4" })).toBe("paused")
+		expect(runSpy).toHaveBeenCalledTimes(1)
+		expect(postMessage).toHaveBeenCalledTimes(1)
+		expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+			channel: `D_${person.userId}`,
+			markdown_text: expect.stringContaining(
+				"Antigravity isn't connected",
+			),
+		})
+
+		// OpenCode free_limit pauses only opencode and deduplicates DM scheduled jobs too.
+		postMessage.mockClear()
+		runSpy.mockClear()
+		currentAgent = "opencode"
+		runSpy.mockRejectedValue(new Error("Hit free usage limit"))
+		const dmJob = { ...job, id: "dm-1", post: "dm" as const }
+		expect(await runner.run(dmJob)).toBe("paused")
+		expect(await runner.run({ ...dmJob, id: "dm-2" })).toBe("paused")
+		expect(runSpy).toHaveBeenCalledTimes(1)
+		expect(usagePause(person, "opencode")).toContain("OpenCode")
+		expect(postMessage).toHaveBeenCalledTimes(1)
+	} finally {
+		clearUsagePause(person, "agy")
+		clearUsagePause(person, "opencode")
+		configSpy.mockRestore()
+		runSpy.mockRestore()
 	}
 })

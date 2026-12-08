@@ -270,36 +270,93 @@ export function retryStepTitle(
 }
 
 /**
- * After a usage-limit failure, skip background and scheduled Codex work for that person for a
- * while instead of spamming a limited account. Interactive turns always try Codex directly (it
- * fails fast on a real limit) and clear this pause as soon as a turn succeeds.
+ * After a usage-limit or sign-in failure, skip background and scheduled work for that person and
+ * engine for a while instead of spamming a limited account or public channels. Interactive turns
+ * always try the engine directly (it fails fast on a real limit) and clear this pause on success.
  */
 const PAUSE_MS = 10 * 60 * 1000
-const paused = new Map<string, { until: number; message: string }>()
-const personKey = (person: { teamId: string; userId: string }) =>
-	`${person.teamId}-${person.userId}`
+const MAX_PAUSE_MS = 60 * 60 * 1000
+type UsagePauseEntry = { until: number; message: string; notified: boolean }
+const paused = new Map<string, UsagePauseEntry>()
+const personKey = (
+	person: { teamId: string; userId: string },
+	agent = "codex",
+) => `${person.teamId}-${person.userId}-${agent}`
+
+/** Parses a relative reset hint (e.g. "resets in 45m", "try again in 10 minutes"), capped at 60m. */
+export function parseUsagePauseMs(message: string): number | null {
+	const match = message.match(
+		/(?:resets?|try again|retry|available|wait)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)(?![a-z])\s*)?(?:(\d+)\s*(?:minutes?|mins?|m)(?![a-z])\s*)?(?:(\d+)\s*(?:seconds?|secs?|s)(?![a-z]))?/i,
+	)
+	if (!match) return null
+	const hours = Number(match[1] ?? 0)
+	const minutes = Number(match[2] ?? 0)
+	const seconds = Number(match[3] ?? 0)
+	const totalMs = ((hours * 60 + minutes) * 60 + seconds) * 1000
+	if (totalMs <= 0) return null
+	return Math.min(totalMs, MAX_PAUSE_MS)
+}
+
+function activeUsagePause(
+	person: { teamId: string; userId: string },
+	agent = "codex",
+): UsagePauseEntry | undefined {
+	const key = personKey(person, agent)
+	const pause = paused.get(key)
+	if (!pause) return undefined
+	if (Date.now() > pause.until) {
+		paused.delete(key)
+		return undefined
+	}
+	return pause
+}
 
 export function pauseForUsageLimit(
 	person: { teamId: string; userId: string },
 	failure: Failure,
+	agent = "codex",
 ) {
-	paused.set(personKey(person), {
-		until: Date.now() + (failure.retryAfterMs || PAUSE_MS),
+	const key = personKey(person, agent)
+	const existing = activeUsagePause(person, agent)
+	const delayMs =
+		failure.retryAfterMs || parseUsagePauseMs(failure.message) || PAUSE_MS
+	paused.set(key, {
+		until: Date.now() + delayMs,
 		message: failure.message,
+		notified: existing?.notified ?? false,
 	})
 }
 
-/** Clears an active usage-limit pause once a Codex turn succeeds again. */
-export function clearUsagePause(person: { teamId: string; userId: string }) {
-	paused.delete(personKey(person))
+/** Clears an active usage-limit pause once a turn on that engine succeeds again. */
+export function clearUsagePause(
+	person: { teamId: string; userId: string },
+	agent = "codex",
+) {
+	paused.delete(personKey(person, agent))
 }
 
-/** Their usage-limit message while paused, else null. */
-export function usagePause(person: {
-	teamId: string
-	userId: string
-}): string | null {
-	const pause = paused.get(personKey(person))
-	if (pause && Date.now() > pause.until) paused.delete(personKey(person))
-	return paused.get(personKey(person))?.message ?? null
+/** Their usage-limit message while paused on this engine, else null. */
+export function usagePause(
+	person: { teamId: string; userId: string },
+	agent = "codex",
+): string | null {
+	return activeUsagePause(person, agent)?.message ?? null
+}
+
+/** True when this person/engine has an active pause that hasn't notified the owner yet. */
+export function shouldNotifyUsagePause(
+	person: { teamId: string; userId: string },
+	agent = "codex",
+): boolean {
+	const pause = activeUsagePause(person, agent)
+	return Boolean(pause && !pause.notified)
+}
+
+/** Records that the owner has already been notified for the current pause window. */
+export function markUsagePauseNotified(
+	person: { teamId: string; userId: string },
+	agent = "codex",
+) {
+	const pause = activeUsagePause(person, agent)
+	if (pause) pause.notified = true
 }

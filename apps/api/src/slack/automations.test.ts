@@ -338,3 +338,47 @@ test("thread replies without topLevelOnly keep threadTs and target the parent th
 		task: expect.stringContaining('"threadTs":"300.001"'),
 	})
 })
+
+test("paused task automations record failure without spamming owner DMs on every event", async () => {
+	await rules.manage(owner, {
+		...welcome,
+		name: "Lead triage",
+		event: "message",
+		action: "task",
+		text: "Research the lead.",
+	})
+	task.mockResolvedValue("paused")
+	for (let i = 1; i <= 3; i++) {
+		await rules.receive(owner.teamId, `paused-${i}`, {
+			type: "message",
+			channel: "C123",
+			user: "U_NEW",
+			ts: `400.00${i}`,
+			text: `lead ${i}`,
+		})
+		await rules.tick()
+	}
+	expect(task).toHaveBeenCalledTimes(3)
+	expect(postMessage).not.toHaveBeenCalled()
+	expect(await rules.manage(owner, { operation: "history" })).toMatchObject([
+		{ state: "failed", error: expect.stringMatching(/paused/i) },
+		{ state: "failed", error: expect.stringMatching(/paused/i) },
+		{ state: "failed", error: expect.stringMatching(/paused/i) },
+	])
+
+	// Real non-paused task failures still DM the owner.
+	task.mockResolvedValueOnce("failed")
+	await rules.receive(owner.teamId, "real-fail", {
+		type: "message",
+		channel: "C123",
+		user: "U_NEW",
+		ts: "400.099",
+		text: "lead 99",
+	})
+	await rules.tick()
+	expect(postMessage).toHaveBeenCalledTimes(1)
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining('Automation "Lead triage" failed'),
+	})
+})
