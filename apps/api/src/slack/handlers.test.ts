@@ -2489,6 +2489,13 @@ test.each([
 		extraSpies.push(
 			run,
 			signInSpy,
+			spyOn(preferences, "preferences").mockResolvedValue({
+				agent: agentKind,
+			}),
+			spyOn(preferences, "configFor").mockResolvedValue({
+				allowedUsers: "*",
+				agent: agentKind,
+			} as BotConfig),
 			spyOn(sessions, "getSession").mockResolvedValue(undefined),
 			spyOn(sessions, "saveSession").mockResolvedValue(undefined),
 			spyOn(inflight, "markReply").mockResolvedValue(undefined),
@@ -2898,5 +2905,278 @@ test("scheduledRunner retries transient DNS/network errors with backoff before f
 		learnSpy.mockRestore()
 		configSpy.mockRestore()
 		runSpy.mockRestore()
+	}
+})
+
+test("first-time unauthenticated user gets a ChatGPT/Claude/Antigravity picker and auto-resumes on the chosen engine", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	clearSignInContinuations()
+	const newUserId = `U_NEW_${crypto.randomUUID().slice(0, 8)}`
+	const newPerson = { teamId: "T_TEAM", userId: newUserId }
+	const extraSpies: { mockRestore(): void }[] = []
+	let turnCount = 0
+	let firstDone!: () => void
+	let secondDone!: () => void
+	const finishedFirst = new Promise<void>(resolve => {
+		firstDone = resolve
+	})
+	const finishedSecond = new Promise<void>(resolve => {
+		secondDone = resolve
+	})
+	const reply = {
+		ts: "3.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const seenAgents: string[] = []
+	const run = spyOn(agents, "runTurn").mockImplementation(async options => {
+		turnCount++
+		seenAgents.push(options.config.agent)
+		if (turnCount === 1) throw new NotSignedInError("codex")
+		return {
+			threadId: "claude-picked-thread",
+			text: "Answered on Claude after connecting",
+			files: [],
+			skipped: [],
+		}
+	})
+	const listSpy = spyOn(agents.AGENTS.claude, "listModels").mockResolvedValue(
+		[],
+	)
+	const signInSpy = spyOn(account, "signIn").mockResolvedValue(undefined)
+	let doneCalls = 0
+	extraSpies.push(
+		run,
+		listSpy,
+		signInSpy,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markReply").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			doneCalls++
+			if (doneCalls === 1) firstDone()
+			if (doneCalls === 2) secondDone()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "Help me draft an email",
+			transcript: "Help me draft an email",
+			attachments: [],
+			linked: [],
+			place: "DM",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(learning, "afterTurn").mockResolvedValue(),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		const postMessage = mock(async (_args: unknown) => ({
+			ok: true,
+			ts: "9.001",
+			channel: "D_NEW_USER",
+		}))
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({ ok: true })) },
+			chat: {
+				postMessage,
+				postEphemeral: mock(async () => ({ ok: true })),
+			},
+			views: { publish: mock(async () => ({ ok: true })) },
+		}
+		const app = {
+			client,
+			event: () => {},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		const ts = `1792950000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_NEW_USER",
+				channel_type: "im",
+				user: newUserId,
+				text: "Help me draft an email",
+				ts,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await finishedFirst
+
+		// First-time user gets the 3-provider connect picker instead of a ChatGPT-only device code.
+		expect(signInSpy).not.toHaveBeenCalled()
+		expect(postMessage).toHaveBeenCalledTimes(1)
+		const noticeJson = JSON.stringify(postMessage.mock.calls[0]?.[0])
+		expect(noticeJson).toContain("Connect an AI account")
+		expect(noticeJson).toContain("home_chatgpt")
+		expect(noticeJson).toContain("home_claude_connect")
+		expect(noticeJson).toContain("home_agy_connect")
+
+		// Connecting Claude saves their agent preference and automatically runs the original request.
+		expect(resumeAfterSignIn(newPerson, "claude")).toBe(true)
+		await finishedSecond
+		expect((await preferences.preferences(newPerson)).agent).toBe("claude")
+		expect(seenAgents).toEqual(["codex", "claude"])
+		expect(reply.finish).toHaveBeenCalledWith(
+			"Answered on Claude after connecting",
+			expect.any(String),
+		)
+	} finally {
+		clearSignInContinuations()
+		await setPreferences(newPerson, { agent: undefined })
+		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("OpenCode free_limit shows the multi-provider connect picker and resumes after connecting", async () => {
+	serialized.mockImplementation(async (_key, task) => task())
+	clearSignInContinuations()
+	const ocUserId = `U_OC_${crypto.randomUUID().slice(0, 8)}`
+	const ocPerson = { teamId: "T_TEAM", userId: ocUserId }
+	await setPreferences(ocPerson, { agent: "opencode" })
+	const extraSpies: { mockRestore(): void }[] = []
+	let turnCount = 0
+	let firstDone!: () => void
+	let secondDone!: () => void
+	const finishedFirst = new Promise<void>(resolve => {
+		firstDone = resolve
+	})
+	const finishedSecond = new Promise<void>(resolve => {
+		secondDone = resolve
+	})
+	const reply = {
+		ts: "3.001",
+		streaming: true,
+		step: mock(() => {}),
+		todos: mock(() => {}),
+		finish: mock(async () => {}),
+		fail: mock(async () => {}),
+		cancel: mock(async () => {}),
+		discard: mock(async () => {}),
+	}
+	const seenAgents: string[] = []
+	const run = spyOn(agents, "runTurn").mockImplementation(async options => {
+		turnCount++
+		seenAgents.push(options.config.agent)
+		if (turnCount === 1) throw new Error("Hit OpenCode free usage limit")
+		return {
+			threadId: "agy-picked-thread",
+			text: "Answered on Antigravity",
+			files: [],
+			skipped: [],
+		}
+	})
+	const ocListSpy = spyOn(
+		agents.AGENTS.opencode,
+		"listModels",
+	).mockResolvedValue([])
+	const agyListSpy = spyOn(agents.AGENTS.agy, "listModels").mockResolvedValue(
+		[],
+	)
+	let doneCalls = 0
+	extraSpies.push(
+		run,
+		ocListSpy,
+		agyListSpy,
+		spyOn(sessions, "getSession").mockResolvedValue(undefined),
+		spyOn(sessions, "saveSession").mockResolvedValue(undefined),
+		spyOn(inflight, "markReply").mockResolvedValue(undefined),
+		spyOn(inflight, "markDone").mockImplementation(async () => {
+			doneCalls++
+			if (doneCalls === 1) firstDone()
+			if (doneCalls === 2) secondDone()
+		}),
+		spyOn(replies, "openReply").mockResolvedValue(reply),
+		spyOn(context, "buildTurnInput").mockResolvedValue({
+			text: "Research leads",
+			transcript: "Research leads",
+			attachments: [],
+			linked: [],
+			place: "DM",
+		}),
+		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+		spyOn(learning, "afterTurn").mockResolvedValue(),
+	)
+	try {
+		let onMessage!: (args: unknown) => Promise<void>
+		const postMessage = mock(async (_args: unknown) => ({
+			ok: true,
+			ts: "9.002",
+			channel: "D_OC_USER",
+		}))
+		const client = {
+			apiCall: mock(async () => ({ ok: true })),
+			reactions: { add: mock(async () => ({ ok: true })) },
+			chat: {
+				postMessage,
+				postEphemeral: mock(async () => ({ ok: true })),
+			},
+			views: { publish: mock(async () => ({ ok: true })) },
+		}
+		const app = {
+			client,
+			event: () => {},
+			message: (handler: typeof onMessage) => {
+				onMessage = handler
+			},
+			action: () => {},
+			command: () => {},
+			shortcut: () => {},
+			view: () => {},
+		} as unknown as App
+		registerHandlers(
+			app,
+			{ allowedUsers: "*", agent: "codex" } as BotConfig,
+			botUserId,
+		)
+		const ts = `1792960000.${String(++sequence).padStart(6, "0")}`
+		await onMessage({
+			message: {
+				channel: "D_OC_USER",
+				channel_type: "im",
+				user: ocUserId,
+				text: "Research leads",
+				ts,
+			},
+			client,
+			context: { teamId: "T_TEAM" },
+		})
+		await finishedFirst
+
+		expect(reply.fail).not.toHaveBeenCalled()
+		expect(postMessage).toHaveBeenCalledTimes(1)
+		const noticeJson = JSON.stringify(postMessage.mock.calls[0]?.[0])
+		expect(noticeJson).toContain("OpenCode's free limit is reached")
+		expect(noticeJson).toContain("home_chatgpt")
+		expect(noticeJson).toContain("home_claude_connect")
+		expect(noticeJson).toContain("home_agy_connect")
+
+		expect(resumeAfterSignIn(ocPerson, "agy")).toBe(true)
+		await finishedSecond
+		expect((await preferences.preferences(ocPerson)).agent).toBe("agy")
+		expect(seenAgents).toEqual(["opencode", "agy"])
+	} finally {
+		clearSignInContinuations()
+		clearUsagePause(ocPerson, "opencode")
+		await setPreferences(ocPerson, { agent: undefined })
+		for (const spy of extraSpies) spy.mockRestore()
 	}
 })

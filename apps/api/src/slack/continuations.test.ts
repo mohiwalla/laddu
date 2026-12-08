@@ -6,6 +6,7 @@ import {
 	clearSignInContinuations,
 	hasPendingSignIn,
 	registerSignInResume,
+	rememberAnyAgentSignIn,
 	rememberToolSignIn,
 	rememberTriggerSignIn,
 	resumeAfterSignIn,
@@ -255,4 +256,31 @@ test("returns false if no resume handler is registered or handler declines", () 
 	registerSignInResume(() => false)
 	rememberTriggerSignIn("codex", key, trigger)
 	expect(resumeAfterSignIn(alice, "codex")).toBe(false)
+})
+
+test("rememberAnyAgentSignIn queues all three agents and clears siblings when one connects", () => {
+	const trigger = makeTrigger({ text: "first message" })
+	const key = sessionKey(trigger.channel, trigger.threadTs!, trigger.userId)
+
+	rememberAnyAgentSignIn(key, trigger)
+	expect(hasPendingSignIn(key)).toBe(true)
+
+	expect(resumeAfterSignIn(alice, "claude")).toBe(true)
+	expect(resumed).toHaveLength(1)
+	expect(resumed[0]).toMatchObject({
+		kind: "trigger",
+		provider: "claude",
+		switchAgent: true,
+		sessionKey: key,
+		trigger,
+	})
+	// Sibling providers for the same session were cleared when Claude connected.
+	expect(hasPendingSignIn(key)).toBe(false)
+	expect(resumeAfterSignIn(alice, "codex")).toBe(false)
+	expect(resumeAfterSignIn(alice, "agy")).toBe(false)
+
+	// STOP cancels all three.
+	rememberAnyAgentSignIn(key, trigger)
+	expect(cancelSignInContinuations(key)).toBe(true)
+	expect(hasPendingSignIn(key)).toBe(false)
 })

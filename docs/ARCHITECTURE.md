@@ -602,7 +602,11 @@ plan shared through a proxy) rejected sub-agent items with `subscription_sharing
 ## The other brains: OpenCode over ACP, and Claude Code
 
 Each person picks their agent on laddu's Home tab (`preferences.ts`; `LADDU_AGENT` is the default), and
-everything for them runs on it, background memory reviews included. Another agent is
+everything for them runs on it, background memory reviews included. First-time users without a saved
+agent pick who aren't signed in yet — and anyone who hits OpenCode's shared free-tier limit — get a
+private connect card offering **Connect ChatGPT**, **Connect Claude**, and **Connect Antigravity**
+right where they asked; connecting any of them saves their agent preference and picks up the request
+automatically. Another agent is
 [OpenCode](https://opencode.ai) on its free models: no sign-in, no plan. Free models may keep what
 they're sent; laddu is experimental, so that's accepted.
 

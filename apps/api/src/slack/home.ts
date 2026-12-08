@@ -54,7 +54,7 @@ import type { AgentSessions } from "./agent-sessions"
 import type { SlackAutomations } from "./automations"
 import { userFirstName } from "./context"
 import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
-import { noticeClicked, systemName } from "./system"
+import { noticeClicked, systemName, type Where } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
 
@@ -1566,6 +1566,7 @@ export function registerHome(app: App, given: Deps) {
 			person: Person
 			client: WebClient
 			value: string
+			where: Where
 			body: { trigger_id: string; view?: { id: string; type: string } }
 		}) => Promise<string | void>,
 	) =>
@@ -1583,15 +1584,30 @@ export function registerHome(app: App, given: Deps) {
 					: "value" in action
 						? action.value
 						: undefined) ?? ""
+			const actionBody = body as {
+				trigger_id: string
+				view?: { id: string; type: string }
+				channel?: { id: string }
+				container?: { thread_ts?: string; message_ts?: string }
+				message?: { thread_ts?: string; ts?: string }
+			}
+			const where: Where =
+				actionBody.view?.type === "home" || !actionBody.channel?.id
+					? null
+					: {
+							channel: actionBody.channel.id,
+							threadTs:
+								actionBody.container?.thread_ts ??
+								actionBody.message?.thread_ts ??
+								actionBody.message?.ts,
+						}
 			try {
 				const notice = await run({
 					person,
 					client,
 					value,
-					body: body as {
-						trigger_id: string
-						view?: { id: string; type: string }
-					},
+					where,
+					body: actionBody,
 				})
 				if (notice) notices.set(personKey(person), notice)
 			} catch (error) {
@@ -1708,19 +1724,20 @@ export function registerHome(app: App, given: Deps) {
 	})
 	control(
 		/^home_chatgpt(_key)?$/,
-		async ({ person, client, value, body }) => {
+		async ({ person, client, value, where, body }) => {
 			if (value === "signout") return signOut(config, person)
 			if (value === "key")
 				return void (await client.views.open({
 					trigger_id: body.trigger_id,
 					view: keyView("home_chatgpt_key", "", OPENAI_KEY_FORM),
 				}))
-			await signIn(config, client, person, null, () =>
+			await signIn(config, client, person, where, () =>
 				refreshHome(client, person).catch(error =>
 					console.warn("[home] couldn't publish", error),
 				),
 			)
-			return `:envelope_with_arrow:  Sign-in code sent to your DM with ${systemName()}. This page updates once you're connected.`
+			if (!where)
+				return `:envelope_with_arrow:  Sign-in code sent to your DM with ${systemName()}. This page updates once you're connected.`
 		},
 	)
 	// One action id per button: Slack wants them unique within a view or message.
