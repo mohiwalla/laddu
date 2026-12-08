@@ -308,4 +308,8 @@ test("built-in approval buttons style Allow as primary and Don't allow as danger
 			style: "danger",
 		}),
 	])
+	expect(posted[0]).toMatchObject({
+		unfurl_links: false,
+		unfurl_media: false,
+	})
 })

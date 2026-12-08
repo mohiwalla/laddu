@@ -33,13 +33,264 @@ export type Risky = {
 const text = (value: unknown) => (typeof value === "string" ? value : "")
 const escape = (value: string) =>
 	value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+const escapeSlackText = (value: string) =>
+	value
+		.replace(/&(?!(?:amp|lt|gt);)/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+const escapeSlackUrl = (value: string) =>
+	value.replace(/&(?!(?:amp|lt|gt);)/g, "&amp;")
 const clip = (value: string, max = 600) =>
 	value.length > max ? `${value.slice(0, max)}…` : value
 const quote = (value: string) =>
-	clip(escape(value))
+	escape(clip(value))
 		.split("\n")
 		.map(line => `> ${line}`)
 		.join("\n")
+
+type QuotePiece =
+	| { kind: "text"; text: string }
+	| { kind: "raw"; mrkdwn: string; visible: number; fallback?: string }
+
+const SLACK_TOKEN =
+	/<(?:@([UW][A-Z0-9]{5,})(?:\|[^<>\n]*)?|#([CG][A-Z0-9]{6,})(?:\|[^<>\n]*)?|!(channel|here|everyone)(?:\|[^<>\n]*)?|!subteam\^[A-Z0-9]+(?:\|([^<>\n]*))?|!date\^\d+\^[^|<>\n]+(?:\^https?:\/\/[^\s|<>\n]+)?\|([^<>\n]+)|((?:https?:\/\/|mailto:)[^\s|<>\n]+)(?:\|([^<>\n]*))?)>/g
+
+const MARKDOWN_OR_SLACK =
+	/<(?:@([UW][A-Z0-9]{5,})(?:\|[^<>\n]*)?|#([CG][A-Z0-9]{6,})(?:\|[^<>\n]*)?|!(channel|here|everyone)(?:\|[^<>\n]*)?|!subteam\^[A-Z0-9]+(?:\|([^<>\n]*))?|!date\^\d+\^[^|<>\n]+(?:\^https?:\/\/[^\s|<>\n]+)?\|([^<>\n]+)|((?:https?:\/\/|mailto:)[^\s|<>\n]+)(?:\|([^<>\n]*))?)>|\[([^\]\n]+)\]\((?:<((?:https?:\/\/|mailto:)[^><\s\n]+)>|((?:https?:\/\/|mailto:)(?:[^\s()<>\n]+|\([^\s()<>\n]*\))+))\)/g
+
+const CODE_SEGMENT = /(```[\s\S]*?```|`[^`\n]+`)/g
+
+function parseSlackMatch(
+	full: string,
+	userId?: string,
+	channelId?: string,
+	broadcast?: string,
+	subteamLabel?: string,
+	dateFallback?: string,
+	url?: string,
+	label?: string,
+): QuotePiece {
+	if (userId) return { kind: "raw", mrkdwn: `<@${userId}>`, visible: 12 }
+	if (channelId)
+		return { kind: "raw", mrkdwn: `<#${channelId}>`, visible: 12 }
+	if (broadcast) return { kind: "text", text: `@${broadcast}` }
+	if (full.startsWith("<!subteam^"))
+		return {
+			kind: "text",
+			text: subteamLabel
+				? subteamLabel.startsWith("@")
+					? subteamLabel
+					: `@${subteamLabel}`
+				: "@usergroup",
+		}
+	if (dateFallback !== undefined)
+		return {
+			kind: "raw",
+			mrkdwn: escapeSlackUrl(full),
+			visible: dateFallback.length,
+			fallback: dateFallback,
+		}
+	const safeUrl = escapeSlackUrl(url!)
+	if (label)
+		return {
+			kind: "raw",
+			mrkdwn: `<${safeUrl}|${escapeSlackText(label)}>`,
+			visible: label.length,
+			fallback: label,
+		}
+	return {
+		kind: "raw",
+		mrkdwn: `<${safeUrl}>`,
+		visible: url!.length,
+		fallback: url!,
+	}
+}
+
+function tokenizeSlackSegment(segment: string): QuotePiece[] {
+	const pieces: QuotePiece[] = []
+	let last = 0
+	for (const match of segment.matchAll(SLACK_TOKEN)) {
+		const index = match.index ?? 0
+		if (index > last)
+			pieces.push({ kind: "text", text: segment.slice(last, index) })
+		pieces.push(
+			parseSlackMatch(
+				match[0],
+				match[1],
+				match[2],
+				match[3],
+				match[4],
+				match[5],
+				match[6],
+				match[7],
+			),
+		)
+		last = index + match[0].length
+	}
+	if (last < segment.length)
+		pieces.push({ kind: "text", text: segment.slice(last) })
+	return pieces
+}
+
+function tokenizeMarkdownSegment(
+	segment: string,
+	atLineStart: boolean,
+): QuotePiece[] {
+	let sentinel = "\uE000"
+	while (segment.includes(sentinel)) sentinel += "\uE000"
+	const saved: QuotePiece[] = []
+	const stash = (piece: QuotePiece) => {
+		const id = saved.length
+		saved.push(piece)
+		return `${sentinel}${id}${sentinel}`
+	}
+	// Protect Slack tokens and Markdown links in one pass before applying inline Markdown formatting.
+	let protectedText = ""
+	let last = 0
+	for (const match of segment.matchAll(MARKDOWN_OR_SLACK)) {
+		const index = match.index ?? 0
+		if (index > last) protectedText += segment.slice(last, index)
+		const mdLabel = match[8]
+		if (mdLabel !== undefined) {
+			const rawUrl = (match[9] ?? match[10])!.replace(/\|/g, "%7C")
+			protectedText += stash({
+				kind: "raw",
+				mrkdwn: `<${escapeSlackUrl(rawUrl)}|${escapeSlackText(mdLabel)}>`,
+				visible: mdLabel.length,
+				fallback: mdLabel,
+			})
+		} else {
+			protectedText += stash(
+				parseSlackMatch(
+					match[0],
+					match[1],
+					match[2],
+					match[3],
+					match[4],
+					match[5],
+					match[6],
+					match[7],
+				),
+			)
+		}
+		last = index + match[0].length
+	}
+	if (last < segment.length) protectedText += segment.slice(last)
+
+	protectedText = protectedText
+		.replace(
+			atLineStart
+				? /^#{1,6}[ \t]+(.+?)[ \t]*#*$/gm
+				: /(?<=\n)#{1,6}[ \t]+(.+?)[ \t]*#*$/gm,
+			"*$1*",
+		)
+		.replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, "*$1*")
+		.replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "~$1~")
+
+	const pieces: QuotePiece[] = []
+	const tokenPattern = new RegExp(`${sentinel}(\\d+)${sentinel}`, "g")
+	let pos = 0
+	for (const match of protectedText.matchAll(tokenPattern)) {
+		const index = match.index ?? 0
+		if (index > pos)
+			pieces.push({ kind: "text", text: protectedText.slice(pos, index) })
+		pieces.push(saved[Number(match[1])]!)
+		pos = index + match[0].length
+	}
+	if (pos < protectedText.length)
+		pieces.push({ kind: "text", text: protectedText.slice(pos) })
+	return pieces
+}
+
+/**
+ * Quotes a Slack message for an approval card so mentions, channel links and links render like
+ * the real message, while broadcast mentions (`<!channel>`, `<!here>`, `<!everyone>`, subteams)
+ * stay defused and clipping never splits a tag or entity.
+ */
+function quoteSlack(
+	value: string,
+	markdown = false,
+	maxVisible = 600,
+	maxRaw = 2_400,
+): string {
+	const pieces: QuotePiece[] = []
+	if (markdown) {
+		let last = 0
+		let atLineStart = true
+		for (const match of value.matchAll(CODE_SEGMENT)) {
+			const index = match.index ?? 0
+			if (index > last) {
+				const before = value.slice(last, index)
+				pieces.push(...tokenizeMarkdownSegment(before, atLineStart))
+				atLineStart = before.endsWith("\n")
+			}
+			pieces.push({ kind: "text", text: match[0] })
+			atLineStart = match[0].endsWith("\n")
+			last = index + match[0].length
+		}
+		if (last < value.length)
+			pieces.push(
+				...tokenizeMarkdownSegment(value.slice(last), atLineStart),
+			)
+	} else {
+		pieces.push(...tokenizeSlackSegment(value))
+	}
+
+	let out = ""
+	let visible = 0
+	// Account for the initial "> " prefix and "+2" for each newline's "> " prefix.
+	let raw = 2
+	let truncated = false
+
+	const appendText = (chunk: string): boolean => {
+		for (const unit of chunk.matchAll(/&(?:amp|lt|gt);|[\s\S]/gu)) {
+			const ch = unit[0]
+			const encoded =
+				ch === "&"
+					? "&amp;"
+					: ch === "<"
+						? "&lt;"
+						: ch === ">"
+							? "&gt;"
+							: ch
+			const extraRaw = encoded.length + (ch === "\n" ? 2 : 0)
+			if (visible + 1 > maxVisible || raw + extraRaw > maxRaw - 1) {
+				truncated = true
+				return false
+			}
+			out += encoded
+			visible += 1
+			raw += extraRaw
+		}
+		return true
+	}
+
+	for (const piece of pieces) {
+		if (piece.kind === "text") {
+			if (!appendText(piece.text)) break
+			continue
+		}
+		if (
+			visible + piece.visible <= maxVisible &&
+			raw + piece.mrkdwn.length <= maxRaw - 1
+		) {
+			out += piece.mrkdwn
+			visible += piece.visible
+			raw += piece.mrkdwn.length
+		} else if (piece.fallback) {
+			if (!appendText(piece.fallback)) break
+		} else {
+			truncated = true
+			break
+		}
+	}
+
+	if (truncated) out += "…"
+	return out
+		.split("\n")
+		.map(line => `> ${line}`)
+		.join("\n")
+}
 /** A Slack user ID shown as a mention ("@Ana"), anything else as typed. */
 const person = (to: string) => {
 	const id = /^<?@?([UW][A-Z0-9]{5,})(\|[^>]*)?>?$/.exec(to.trim())?.[1]
@@ -61,8 +312,13 @@ function plainSlack(
 	args: Record<string, unknown>,
 ): string | null {
 	const where = channel(args.channel ?? args.channel_id)
-	const said = text(args.text) || text(args.markdown_text)
-	const words = said ? `:\n${quote(said)}` : ""
+	const mrkdwn = text(args.text)
+	const markdown = text(args.markdown_text)
+	const words = markdown
+		? `:\n${quoteSlack(markdown, true)}`
+		: mrkdwn
+			? `:\n${quoteSlack(mrkdwn, false)}`
+			: ""
 	switch (method) {
 		case "chat.postMessage":
 			return `Post in ${where} *as you*${words}`
@@ -87,9 +343,9 @@ function plainSlack(
 		case "conversations.rename":
 			return `Rename ${where} to #${escape(text(args.name))}`
 		case "conversations.setTopic":
-			return `Change the topic of ${where} to:\n${quote(text(args.topic))}`
+			return `Change the topic of ${where} to:\n${quoteSlack(text(args.topic), false)}`
 		case "conversations.setPurpose":
-			return `Change the description of ${where} to:\n${quote(text(args.purpose))}`
+			return `Change the description of ${where} to:\n${quoteSlack(text(args.purpose), false)}`
 		case "pins.add":
 			return `Pin a message in ${where}`
 		case "pins.remove":
@@ -188,7 +444,7 @@ export function needsOk(request: ApiRequest): Risky | null {
 		const to = text(body?.to)
 		return {
 			label: `send a Slack DM as them to ${to}`,
-			detail: `Send a Slack DM *as you* to ${person(to)}:\n${quote(text(body?.text))}`,
+			detail: `Send a Slack DM *as you* to ${person(to)}:\n${quoteSlack(text(body?.text), true)}`,
 		}
 	}
 	if (resource === "slack" && action === "api" && request.asPerson) {
