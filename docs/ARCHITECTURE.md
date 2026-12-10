@@ -576,14 +576,21 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
     an admin for Everyone, still in the channel, the person still uses laddu); if not, nothing is
     shared and laddu is told why. If it would now reach different people than the card said, the
     card closes and a fresh one is posted with the same files.
-  - **One open card per share.** Each card is bound to the version shared when it was posted:
-    approving one closes the other open cards for the same share, and so does a revoke, so an
-    older card can't undo either. A Something else… that loses the race to Approve or Deny says so
+  - **One open card per share.** Each card is bound to the share's generation when it was posted
+    (`generations` in the store: bumped on every publish and revoke, never reset or removed), and
+    Approve publishes only if it's unchanged, checked with nothing awaited before the publish.
+    Approving one closes the other open cards for the same share, and so does a revoke, so an
+    older card, or a click already under way when another card was approved and revoked, can't
+    undo either. A Something else… that loses the race to Approve or Deny says so
     in the box and shows the text back instead of dropping it.
   - **Live eligibility.** View and every recipient choice (offer buttons, Pin / Unsubscribe, the
     Home tab overflow) read channel membership from Slack at the click. Before every turn
-    (`runTurn` in `agent/agents.ts`) and at startup, each person's folder is rebuilt from the store
-    and membership (cached for a minute), so a missed `member_left_channel` doesn't leave files.
+    (`runTurn` in `agent/agents.ts`) each person's folder is rebuilt from the store and membership
+    read from Slack then (not the minute-long cache) for every channel they have something from,
+    so a missed `member_left_channel` doesn't leave files for even one turn. It fails closed: a
+    channel Slack can't answer for is left out of that turn (logged), and if the folder can't be
+    rewritten its channel shares are removed; the turn itself still runs. At startup and on
+    other changes the cached list is used, failing closed the same way.
   - **Revoke reaches every copy.** The store records which items each person's folder holds
     (`mounts`); a revoke removes the item from exactly those folders without asking Slack who
     might have it. One that can't be updated yet is reported as still pending and retried every
