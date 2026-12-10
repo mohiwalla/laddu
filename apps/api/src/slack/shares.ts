@@ -18,13 +18,20 @@ import { postAs } from "../appearance"
 import type { BotConfig } from "../config"
 import { runTool } from "../agent/tools"
 import {
+	clearPersonDir,
 	dropStaged,
 	filesProblem,
 	hashFiles,
+	layoutSig,
 	materialise,
+	onTurn,
+	personDir,
+	personDirs,
 	promote,
 	pruneContent,
+	pruneStaged,
 	readShared,
+	restage,
 	stage,
 	validSkillName,
 	type ExportedFile,
@@ -32,6 +39,7 @@ import {
 import {
 	activeFor,
 	choose,
+	cleanupPending,
 	eligible,
 	holders,
 	personKey,
@@ -42,6 +50,7 @@ import {
 	resolveNames,
 	revoke,
 	sameScope,
+	sameShare,
 	saveShares,
 	scopeLabel,
 	shares,
@@ -68,7 +77,10 @@ type Answered = (asker: Asker & { ts: string }, message: string) => void
 export class ShareError extends Error {}
 
 const MAX_NOTE = 300
-const MEMBERS_TTL_MS = 5 * 60_000
+/** Short, so someone who left a channel (and whose leave event was missed) loses its shares soon. */
+const MEMBERS_TTL_MS = 60_000
+/** How often a revoke that couldn't reach someone's folder is retried. */
+const CLEANUP_EVERY_MS = 60_000
 
 let config: BotConfig | null = null
 let answered: Answered = () => {}
@@ -110,7 +122,27 @@ export const isAdmin = (cfg: BotConfig, userId: string) =>
 
 const members = new Map<string, { ids: Set<string>; at: number }>()
 
-/** A channel's members, cached for a few minutes; the last known list if Slack can't say. */
+/** A channel's members, read from Slack now (and cached); throws if Slack can't say. */
+async function liveMembers(
+	client: WebClient,
+	channel: string,
+): Promise<Set<string>> {
+	const ids = new Set<string>()
+	let cursor: string | undefined
+	do {
+		const page = await client.conversations.members({
+			channel,
+			cursor,
+			limit: 200,
+		})
+		for (const id of page.members ?? []) ids.add(id)
+		cursor = page.response_metadata?.next_cursor || undefined
+	} while (cursor)
+	members.set(channel, { ids, at: Date.now() })
+	return ids
+}
+
+/** A channel's members, cached for a minute; the last known list if Slack can't say. */
 export async function channelMembers(
 	client: WebClient,
 	channel: string,
@@ -118,19 +150,7 @@ export async function channelMembers(
 	const known = members.get(channel)
 	if (known && Date.now() - known.at < MEMBERS_TTL_MS) return known.ids
 	try {
-		const ids = new Set<string>()
-		let cursor: string | undefined
-		do {
-			const page = await client.conversations.members({
-				channel,
-				cursor,
-				limit: 200,
-			})
-			for (const id of page.members ?? []) ids.add(id)
-			cursor = page.response_metadata?.next_cursor || undefined
-		} while (cursor)
-		members.set(channel, { ids, at: Date.now() })
-		return ids
+		return await liveMembers(client, channel)
 	} catch (error) {
 		console.warn(`[shares] couldn't read members of ${channel}`, error)
 		return known?.ids ?? new Set()
@@ -161,6 +181,34 @@ async function membership(
 		}),
 	)
 	return channel => inside.has(channel)
+}
+
+/**
+ * Whether this item is theirs to see and choose right now, read live from Slack for a channel
+ * (a click shouldn't rely on a cached member list or a leave event that might have been missed).
+ * The publisher always may. Fails closed when Slack can't say.
+ */
+async function mayUse(
+	client: WebClient,
+	item: SharedItem,
+	person: Person,
+): Promise<boolean> {
+	if (item.teamId === person.teamId && item.publisher === person.userId)
+		return true
+	if (!isAllowed(config, person.userId)) return false
+	if (item.scope.type !== "channel")
+		return eligible(item, person, () => false)
+	const { channelId } = item.scope
+	const inside = await liveMembers(client, channelId)
+		.then(ids => ids.has(person.userId))
+		.catch(error => {
+			console.warn(
+				`[shares] couldn't read members of ${channelId}`,
+				error,
+			)
+			return false
+		})
+	return eligible(item, person, () => inside)
 }
 
 /** Who a share reaches now: people who use laddu, minus its publisher. */
@@ -351,6 +399,56 @@ async function closeCard(
 	).catch(error => console.warn("[shares] couldn't update the card", error))
 }
 
+/** Posts a sender card and keeps it open. */
+async function postCard(
+	client: WebClient,
+	pending: PendingShare,
+	current?: SharedItem,
+) {
+	const { scope, name } = pending
+	const message = {
+		channel: pending.channel,
+		...(pending.threadTs ? { thread_ts: pending.threadTs } : {}),
+		text: `Share ${name} with ${scope.type === "channel" ? `#${scope.name}` : scope.type === "everyone" ? "everyone" : "them"}?`,
+		blocks: senderBlocks(pending, current),
+		unfurl_links: false,
+		...(await postAs(pending)),
+	}
+	pending.ts =
+		(pending.ephemeral
+			? (
+					await client.chat.postEphemeral({
+						...message,
+						user: pending.userId,
+					})
+				).message_ts
+			: (await client.chat.postMessage(message)).ts) ?? ""
+	if (!pending.threadTs) pending.threadTs = pending.ts
+	const store = await shares()
+	store.pending.push(pending)
+	await saveShares()
+}
+
+/** Closes the other open cards for the same share (one was just approved, or it was revoked). */
+async function closeOtherCards(
+	client: WebClient,
+	share: Parameters<typeof sameShare>[0],
+	except: string | undefined,
+	outcome: string,
+) {
+	const store = await shares()
+	const stale = store.pending.filter(
+		entry => entry.id !== except && sameShare(share, entry),
+	)
+	if (!stale.length) return
+	store.pending = store.pending.filter(entry => !stale.includes(entry))
+	await saveShares()
+	for (const entry of stale) {
+		await dropStaged(entry.id)
+		await closeCard(client, entry, outcome)
+	}
+}
+
 /** The skill's files, read from their laddu. */
 async function exportSkill(
 	cfg: BotConfig,
@@ -423,6 +521,7 @@ export async function prepareShare(
 		note,
 		files: files.map(file => file.path).sort(),
 		hash,
+		base: current?.version ?? 0,
 		recipients: await recipientsFor(
 			client,
 			cfg,
@@ -434,26 +533,7 @@ export async function prepareShare(
 		...(fromHome ? { fromHome } : {}),
 	}
 	await stage(pending.id, files)
-	const message = {
-		channel: asker.channel,
-		...(asker.threadTs ? { thread_ts: asker.threadTs } : {}),
-		text: `Share ${name} with ${scope.type === "channel" ? `#${scope.name}` : scope.type === "everyone" ? "everyone" : "them"}?`,
-		blocks: senderBlocks(pending, current),
-		unfurl_links: false,
-		...(await postAs(asker)),
-	}
-	pending.ts =
-		(pending.ephemeral
-			? (
-					await client.chat.postEphemeral({
-						...message,
-						user: asker.userId,
-					})
-				).message_ts
-			: (await client.chat.postMessage(message)).ts) ?? ""
-	if (!pending.threadTs) pending.threadTs = pending.ts
-	store.pending.push(pending)
-	await saveShares()
+	await postCard(client, pending, current)
 	console.log(
 		`[shares] ${personKey(asker)}: asked to share skill ${name} with ${pending.qualifier}`,
 	)
@@ -576,18 +656,86 @@ async function deliver(
 	return reaction
 }
 
-/** Lays out what they've accepted in their laddu's shared folder. */
-export async function syncPerson(
-	client: WebClient,
-	person: Person,
-): Promise<void> {
+const syncs = new Map<string, Promise<unknown>>()
+
+/**
+ * Lays out what they've accepted (and may have, by live membership) in their laddu's shared
+ * folder, one sync per person at a time, and records what's there so a revoke reaches exactly
+ * them. Unchanged since the last time: nothing to write.
+ */
+export function syncPerson(client: WebClient, person: Person): Promise<void> {
+	const key = personKey(person)
+	const run = (syncs.get(key) ?? Promise.resolve())
+		.catch(() => {})
+		.then(async () => {
+			const store = await shares()
+			const isMember = await membership(client, store, person)
+			const active = activeFor(store, person, isMember)
+			const sig = layoutSig(active)
+			if (
+				store.mounts[key]?.sig === sig &&
+				(await Bun.file(
+					`${personDir(person.teamId, person.userId)}/index.json`,
+				).exists())
+			)
+				return
+			await materialise(person.teamId, person.userId, active)
+			store.mounts[key] = {
+				teamId: person.teamId,
+				userId: person.userId,
+				items: active.map(entry => entry.item.id),
+				sig,
+			}
+			await saveShares()
+		})
+	syncs.set(key, run)
+	return run
+}
+
+/** Retries revokes that couldn't reach someone's folder yet. Returns who's still pending. */
+export async function retryCleanup(client: WebClient): Promise<Person[]> {
 	const store = await shares()
-	const isMember = await membership(client, store, person)
-	await materialise(
-		person.teamId,
-		person.userId,
-		activeFor(store, person, isMember),
-	)
+	for (const mount of cleanupPending(store))
+		await syncPerson(client, mount).catch(error =>
+			console.warn(
+				`[shares] still can't clean up ${personKey(mount)}`,
+				error,
+			),
+		)
+	return cleanupPending(store).map(({ teamId, userId }) => ({
+		teamId,
+		userId,
+	}))
+}
+
+/**
+ * At startup: brings every known person's folder in line with the store and live membership,
+ * empties folders of anyone the store no longer knows (e.g. records dropped as invalid), and
+ * removes content and staged files nothing refers to.
+ */
+export async function reconcileAll(client: WebClient): Promise<void> {
+	const store = await shares()
+	const known = new Map<string, Person>()
+	for (const key of Object.keys(store.people)) {
+		const [teamId, userId] = key.split("-") as [string, string]
+		if (teamId && userId) known.set(key, { teamId, userId })
+	}
+	for (const [key, mount] of Object.entries(store.mounts))
+		known.set(key, { teamId: mount.teamId, userId: mount.userId })
+	const dirs = new Set<string>()
+	for (const person of known.values()) {
+		dirs.add(personDir(person.teamId, person.userId).split("/").at(-1)!)
+		await syncPerson(client, person).catch(error =>
+			console.warn(`[shares] couldn't sync ${personKey(person)}`, error),
+		)
+	}
+	for (const name of await personDirs())
+		if (!dirs.has(name))
+			await clearPersonDir(name).catch(error =>
+				console.warn(`[shares] couldn't clear ${name}`, error),
+			)
+	await pruneContent(versionsInUse(store))
+	await pruneStaged(new Set(store.pending.map(entry => entry.id)))
 }
 
 async function syncAll(client: WebClient, people: Person[]) {
@@ -597,13 +745,80 @@ async function syncAll(client: WebClient, people: Person[]) {
 		)
 }
 
-/** Publishes an approved share and tells its recipients. Returns the line for the card. */
+/** Who a share reaches changed since its card was posted: it needs a fresh card. */
+export class AudienceChanged extends Error {
+	constructor(readonly recipients: string[]) {
+		super("audience changed")
+	}
+}
+
+const sameSet = (a: string[], b: string[]) =>
+	a.length === b.length && [...a].sort().join() === [...b].sort().join()
+
+/** The version shared this way now (0: none), for binding an approval to what its card showed. */
+const currentVersion = (store: Store, pending: PendingShare) =>
+	store.items.find(item => sameShare(item, pending))?.version ?? 0
+
+const replaced = (pending: PendingShare) =>
+	`${pending.name} was shared again or unshared since this card was posted, so it no longer applies. Share it again to see what it would do now.`
+
+/**
+ * Whether they may still share this, as of now (not as of the card): still an admin for
+ * Everyone, still in the channel, the person still uses laddu; and nothing newer was approved or
+ * revoked since. Throws a ShareError saying why not.
+ */
+async function recheck(
+	client: WebClient,
+	cfg: BotConfig,
+	pending: PendingShare,
+) {
+	const { scope } = pending
+	if (scope.type === "everyone" && !isAdmin(cfg, pending.userId))
+		throw new ShareError(
+			"Only admins can share with everyone, and they aren't one any more.",
+		)
+	if (scope.type === "channel") {
+		const ids = await liveMembers(client, scope.channelId).catch(() => {
+			throw new ShareError(
+				`Couldn't check who's in #${scope.name} right now; share it again in a moment.`,
+			)
+		})
+		if (!ids.has(pending.userId))
+			throw new ShareError(
+				`They're no longer in #${scope.name}, so they can't share into it.`,
+			)
+	}
+	if (scope.type === "person" && !isAllowed(cfg, scope.userId))
+		throw new ShareError(
+			`<@${scope.userId}> doesn't use ${systemName()} any more.`,
+		)
+	if (currentVersion(await shares(), pending) !== pending.base)
+		throw new ShareError(replaced(pending))
+}
+
+/**
+ * Publishes an approved share and tells its recipients. Returns the line for the card. Throws a
+ * ShareError when they can't share it any more, or AudienceChanged when it would now reach
+ * different people than the card said.
+ */
 export async function approve(
 	client: WebClient,
 	cfg: BotConfig,
 	pending: PendingShare,
 ): Promise<{ item: SharedItem; outcome: string }> {
+	await recheck(client, cfg, pending)
+	const now = await recipientsFor(
+		client,
+		cfg,
+		pending.teamId,
+		pending.userId,
+		pending.scope,
+	)
+	if (!sameSet(now, pending.recipients)) throw new AudienceChanged(now)
 	const store = await shares()
+	// Checked again with nothing awaited before publishing, so two cards can't both apply.
+	if (currentVersion(store, pending) !== pending.base)
+		throw new ShareError(replaced(pending))
 	const { item, isNew, changed } = publish(store, {
 		teamId: pending.teamId,
 		kind: pending.kind,
@@ -621,13 +836,14 @@ export async function approve(
 		return { item, outcome: `Already up to date (v${item.version}).` }
 	}
 	await promote(pending.id, item.id, item.version)
-	const reached = await recipientsFor(
+	await saveShares()
+	await closeOtherCards(
 		client,
-		cfg,
-		pending.teamId,
-		pending.userId,
-		pending.scope,
+		pending,
+		pending.id,
+		`:information_source:  A newer share of ${escape(pending.name)} was approved, so this card no longer applies.`,
 	)
+	const reached = now
 	const counts = { offered: 0, added: 0, updated: 0, none: 0 }
 	for (const userId of reached) {
 		const person = { teamId: pending.teamId, userId }
@@ -665,28 +881,35 @@ export async function approve(
 	}
 }
 
-/** Stops sharing an item: every copy goes at once. */
+/**
+ * Stops sharing an item: removed from exactly the folders the store recorded it in (and anyone
+ * subscribed or offered it). Returns who it couldn't be removed from yet; that's retried.
+ */
 export async function unpublish(
 	client: WebClient,
 	item: SharedItem,
-): Promise<void> {
+): Promise<Person[]> {
 	const store = await shares()
-	const affected = holders(store, item.id)
-	// Admin shares to Everyone are on without anyone choosing, so everyone may have a copy.
-	if (item.scope.type === "everyone" && config)
-		for (const userId of await recipientsFor(
-			client,
-			config,
-			item.teamId,
-			item.publisher,
-			item.scope,
-		).catch(() => []))
-			affected.push({ teamId: item.teamId, userId })
+	const affected = new Map(
+		holders(store, item.id).map(person => [personKey(person), person]),
+	)
+	for (const [key, mount] of Object.entries(store.mounts))
+		if (mount.items.includes(item.id))
+			affected.set(key, { teamId: mount.teamId, userId: mount.userId })
 	const offers = store.offers.filter(offer => offer.itemId === item.id)
 	revoke(store, item.id)
 	await saveShares()
-	await syncAll(client, affected)
+	await closeOtherCards(
+		client,
+		item,
+		undefined,
+		`:information_source:  ${escape(item.name)} was unshared, so this card no longer applies.`,
+	)
+	await syncAll(client, [...affected.values()])
 	await pruneContent(versionsInUse(store))
+	const left = Object.values(store.mounts)
+		.filter(mount => mount.items.includes(item.id))
+		.map(({ teamId, userId }) => ({ teamId, userId }))
 	for (const offer of offers)
 		await client.chat
 			.update({
@@ -701,9 +924,19 @@ export async function unpublish(
 			})
 			.catch(() => {})
 	console.log(
-		`[shares] ${item.teamId}-${item.publisher}: stopped sharing ${item.kind} ${qualifiedName(item)}`,
+		`[shares] ${item.teamId}-${item.publisher}: stopped sharing ${item.kind} ${qualifiedName(item)}${left.length ? `; still removing it from ${left.length}` : ""}`,
 	)
+	return left
 }
+
+/** "Still removing it from …" when a revoke hasn't reached everyone yet. */
+const stillRemoving = (left: Person[]) =>
+	`Still removing it from ${left
+		.slice(0, 10)
+		.map(person => `<@${person.userId}>`)
+		.join(
+			", ",
+		)}${left.length > 10 ? ` and ${left.length - 10} more` : ""}: their ${systemName()} files couldn't be updated yet. This is retried every minute and before their next turn.`
 
 // ---- for laddu's `share` command ------------------------------------------------------------
 
@@ -799,7 +1032,12 @@ export async function handleShareApi(
 					409,
 					`They've shared ${text("name")} more than once: ${found.map(item => scopeLabel(item.scope)).join(", ")}. Say which with --to.`,
 				)
-			await unpublish(deps.client, found[0]!)
+			const left = await unpublish(deps.client, found[0]!)
+			if (left.length)
+				return reply(
+					202,
+					`Stopped sharing ${text("name")}. ${stillRemoving(left)}`,
+				)
 			return reply(
 				200,
 				`Stopped sharing ${text("name")}; it's gone from everyone's ${systemName()}.`,
@@ -1070,11 +1308,31 @@ const readView = (title: string, text: string): types.ModalView => ({
 
 export function registerShares(
 	app: App,
-	deps: { config: BotConfig; isAllowed: (userId: string) => boolean },
+	deps: {
+		config: BotConfig
+		isAllowed: (userId: string) => boolean
+		/** Reconcile everyone's shared files at startup and retry pending cleanups (off in tests). */
+		reconcile?: boolean
+	},
 	onAnswer: Answered,
 ) {
 	config = deps.config
 	answered = onAnswer
+	const slack = (app as { client?: WebClient }).client
+	// Before each turn their shared folder follows live membership and the store.
+	onTurn(slack ? user => syncPerson(slack, user) : null)
+	if (slack && deps.reconcile !== false) {
+		void reconcileAll(slack).catch(error =>
+			console.warn("[shares] couldn't reconcile at startup", error),
+		)
+		setInterval(
+			() =>
+				void retryCleanup(slack).catch(error =>
+					console.warn("[shares] cleanup retry failed", error),
+				),
+			CLEANUP_EVERY_MS,
+		).unref()
+	}
 
 	/** The pending share behind a click, taken (so a double click can't run it twice). */
 	const take = async (
@@ -1140,6 +1398,44 @@ export function registerShares(
 					`They approved ${what(pending)}. ${outcome.replace(/^:\w+:\s+/, "")}`,
 				)
 		} catch (error) {
+			if (error instanceof AudienceChanged) {
+				// Same files, the people it reaches now: they approve that instead.
+				const fresh: PendingShare = {
+					...pending,
+					id: crypto.randomUUID(),
+					ts: "",
+					responseUrl: undefined,
+					recipients: error.recipients,
+					askedAt: Date.now(),
+				}
+				await closeCard(
+					client,
+					pending,
+					":arrows_counterclockwise:  Who this reaches changed since this card was posted; check the new card.",
+				)
+				await restage(pending.id, fresh.id)
+				const store = await shares()
+				await postCard(
+					client,
+					fresh,
+					store.items.find(item => sameShare(item, fresh)),
+				)
+				return
+			}
+			if (error instanceof ShareError) {
+				await dropStaged(pending.id)
+				await closeCard(
+					client,
+					pending,
+					`:no_entry_sign:  Not shared: ${error.message}`,
+				)
+				if (!pending.fromHome)
+					back(
+						pending,
+						`They approved ${what(pending)}, but it wasn't shared: ${error.message}`,
+					)
+				return
+			}
 			console.warn("[shares] couldn't share", error)
 			await closeCard(
 				client,
@@ -1223,14 +1519,31 @@ export function registerShares(
 				response_action: "errors",
 				errors: { text: "Say what you'd like instead." },
 			})
-		await ack()
-		const pending = await take(
-			client,
-			view.private_metadata,
-			body.user.id,
-			undefined,
+		// Taken with nothing awaited in between, so it can't race an Approve or Deny.
+		const store = await shares()
+		const pending = store.pending.find(
+			entry =>
+				entry.id === view.private_metadata &&
+				entry.userId === body.user.id,
 		)
-		if (!pending) return
+		if (!pending)
+			return ack({
+				response_action: "update",
+				view: {
+					type: "modal",
+					title: plain("Something else"),
+					close: plain("Close"),
+					blocks: [
+						section(
+							`:warning:  That card was already answered or replaced by a newer one, so your correction wasn't sent. Here it is, to send ${systemName()} yourself:`,
+						),
+						section(`\`\`\`${escape(clip(text, 2800))}\`\`\``),
+					],
+				},
+			})
+		store.pending = store.pending.filter(entry => entry !== pending)
+		await ack()
+		await saveShares()
 		await dropStaged(pending.id)
 		await closeCard(
 			client,
@@ -1269,6 +1582,16 @@ export function registerShares(
 			if (!offer || !item)
 				return void (await update("This isn't shared any more."))
 			if (offer.userId !== body.user.id) return
+			if (!(await mayUse(client, item, person))) {
+				store.offers = store.offers.filter(
+					entry => entry.id !== offer.id,
+				)
+				await saveShares()
+				await syncPerson(client, person)
+				return void (await update(
+					`*${escape(qualifiedName(item))}* isn't shared with you any more.`,
+				))
+			}
 			choose(store, person, item, choice, offer.version)
 			store.offers = store.offers.filter(entry => entry.id !== offer.id)
 			await saveShares()
@@ -1298,8 +1621,11 @@ export function registerShares(
 				userId: body.user.id,
 			}
 			if (!item) return
-			choose(store, person, item, choice)
-			await saveShares()
+			const allowed = await mayUse(client, item, person)
+			if (allowed) {
+				choose(store, person, item, choice)
+				await saveShares()
+			}
 			await syncPerson(client, person)
 			await client.chat
 				.update({
@@ -1310,9 +1636,11 @@ export function registerShares(
 					text: "Done",
 					blocks: [
 						section(
-							choice === "pinned"
-								? `:pushpin:  Pinned *${escape(qualifiedName(item))}* at v${item.version}.`
-								: `Unsubscribed from *${escape(qualifiedName(item))}*.`,
+							!allowed
+								? `*${escape(qualifiedName(item))}* isn't shared with you any more.`
+								: choice === "pinned"
+									? `:pushpin:  Pinned *${escape(qualifiedName(item))}* at v${item.version}.`
+									: `Unsubscribed from *${escape(qualifiedName(item))}*.`,
 						),
 					],
 				})
@@ -1339,6 +1667,11 @@ export function registerShares(
 		const store = await shares()
 		const item = store.items.find(entry => entry.id === id)
 		if (!item) return void refreshHome(client, person).catch(() => {})
+		// A Home tab rendered earlier can outlive their place in the channel: check it now.
+		if (op !== "revoke" && !(await mayUse(client, item, person))) {
+			await syncPerson(client, person).catch(() => {})
+			return void (await refreshHome(client, person).catch(() => {}))
+		}
 		if (op === "view") {
 			const sub = subscriptionFor(store.people[personKey(person)], item)
 			const version =
@@ -1358,9 +1691,13 @@ export function registerShares(
 		}
 		if (op === "revoke") {
 			if (item.publisher !== person.userId) return
-			await unpublish(client, item)
+			const left = await unpublish(client, item)
+			if (left.length)
+				await dm(client, person, {
+					text: `Stopped sharing ${item.name}. ${stillRemoving(left)}`,
+				}).catch(() => {})
 		} else if (op === "auto" || op === "pinned" || op === "off") {
-			if (!eligible(item, person, () => true)) return
+			if (item.publisher === person.userId) return
 			if (item.scope.type === "everyone" && op !== "off")
 				personState(store, person).everyoneOff = false
 			choose(store, person, item, op)

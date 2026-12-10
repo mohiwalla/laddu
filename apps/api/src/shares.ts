@@ -68,7 +68,12 @@ export type PendingShare = {
 	note: string
 	files: string[]
 	hash: string
-	/** How many people it would reach, and a few of them, when the card was posted. */
+	/**
+	 * The version already shared this way when the card was posted (0: none). Approve only applies
+	 * on top of that version, so an older card can't undo a newer share or a revoke.
+	 */
+	base: number
+	/** Who it reaches (people who use laddu, minus the publisher) when the card was posted. */
 	recipients: string[]
 	askedAt: number
 	/** Started from the Home tab: the outcome isn't sent back to laddu as a turn. */
@@ -87,11 +92,23 @@ export type Offer = {
 	offeredAt: number
 }
 
+/** What's laid out in someone's shared folder right now, so a revoke removes it from exactly them. */
+export type Mount = {
+	teamId: string
+	userId: string
+	/** Items in their folder. */
+	items: string[]
+	/** Fingerprint of what was written, to skip rewriting it unchanged before each turn. */
+	sig: string
+}
+
 export type Store = {
 	items: SharedItem[]
 	people: Record<string, PersonShares>
 	pending: PendingShare[]
 	offers: Offer[]
+	/** By personKey(). */
+	mounts: Record<string, Mount>
 }
 
 type Person = { teamId: string; userId: string }
@@ -134,6 +151,7 @@ export const emptyStore = (): Store => ({
 	people: {},
 	pending: [],
 	offers: [],
+	mounts: {},
 })
 
 export const personState = (store: Store, person: Person): PersonShares =>
@@ -341,6 +359,28 @@ export function revoke(store: Store, itemId: string): SharedItem | undefined {
 	return item
 }
 
+/** Pending cards for the same thing shared the same way (to close when one of them is decided). */
+export const sameShare = (
+	a: Pick<PendingShare, "teamId" | "kind" | "name" | "scope"> & {
+		userId?: string
+		publisher?: string
+	},
+	b: Pick<PendingShare, "teamId" | "kind" | "name" | "scope" | "userId">,
+) =>
+	a.teamId === b.teamId &&
+	a.kind === b.kind &&
+	a.name === b.name &&
+	(a.publisher ?? a.userId) === b.userId &&
+	sameScope(a.scope, b.scope)
+
+/** People whose folder still has an item that's no longer shared: their cleanup is pending. */
+export function cleanupPending(store: Store): Mount[] {
+	const ids = new Set(store.items.map(item => item.id))
+	return Object.values(store.mounts).filter(mount =>
+		mount.items.some(id => !ids.has(id)),
+	)
+}
+
 /** Everyone with a subscription or an open offer for this item (for re-syncing after a change). */
 export function holders(store: Store, itemId: string): Person[] {
 	const found = new Map<string, Person>()
@@ -378,6 +418,137 @@ export function prune(store: Store, now = Date.now()): boolean {
 	return store.pending.length + store.offers.length !== before
 }
 
+// ---- reading it back ------------------------------------------------------------------------
+
+const isString = (value: unknown): value is string => typeof value === "string"
+const isNumber = (value: unknown): value is number =>
+	typeof value === "number" && Number.isFinite(value)
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	!!value && typeof value === "object" && !Array.isArray(value)
+const strings = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every(isString)
+const isKind = (value: unknown): value is ShareKind =>
+	value === "skill" || value === "key"
+
+function isScope(value: unknown): value is Scope {
+	if (!isRecord(value)) return false
+	if (value.type === "everyone") return true
+	if (value.type === "person") return isString(value.userId)
+	return (
+		value.type === "channel" &&
+		isString(value.channelId) &&
+		isString(value.name)
+	)
+}
+
+const isItem = (value: unknown): value is SharedItem =>
+	isRecord(value) &&
+	[value.id, value.teamId, value.name, value.qualifier, value.publisher]
+		.concat([value.hash, value.note])
+		.every(isString) &&
+	isKind(value.kind) &&
+	isScope(value.scope) &&
+	[value.version, value.publishedAt, value.updatedAt].every(isNumber) &&
+	strings(value.files)
+
+const isSub = (value: unknown): value is Subscription =>
+	isRecord(value) &&
+	(value.mode === "auto" ||
+		value.mode === "pinned" ||
+		value.mode === "off") &&
+	isNumber(value.version)
+
+const isPerson = (value: unknown): value is PersonShares =>
+	isRecord(value) &&
+	isRecord(value.consent) &&
+	Object.values(value.consent).every(mode => mode === "auto") &&
+	isRecord(value.subs) &&
+	Object.values(value.subs).every(isSub) &&
+	(value.everyoneOff === undefined || typeof value.everyoneOff === "boolean")
+
+const isPending = (value: unknown): value is PendingShare =>
+	isRecord(value) &&
+	[value.id, value.teamId, value.userId, value.channel, value.threadTs]
+		.concat([value.ts, value.name, value.qualifier, value.note, value.hash])
+		.every(isString) &&
+	typeof value.ephemeral === "boolean" &&
+	isKind(value.kind) &&
+	isScope(value.scope) &&
+	strings(value.files) &&
+	strings(value.recipients) &&
+	isNumber(value.base) &&
+	isNumber(value.askedAt)
+
+const isOffer = (value: unknown): value is Offer =>
+	isRecord(value) &&
+	[value.id, value.itemId, value.teamId, value.userId, value.channel]
+		.concat([value.ts])
+		.every(isString) &&
+	isNumber(value.version) &&
+	isNumber(value.offeredAt)
+
+const isMount = (value: unknown): value is Mount =>
+	isRecord(value) &&
+	isString(value.teamId) &&
+	isString(value.userId) &&
+	strings(value.items) &&
+	isString(value.sig)
+
+/**
+ * The store from what was saved, keeping only well-formed records. A bad record (edited by hand,
+ * or from an older shape) is dropped with a log line rather than stopping the bot; startup
+ * reconciliation then removes any files it had given someone.
+ */
+export function validStore(saved: unknown): Store {
+	const store = emptyStore()
+	if (!isRecord(saved)) return store
+	const dropped: string[] = []
+	const keep = <T>(
+		what: string,
+		list: unknown,
+		valid: (value: unknown) => value is T,
+	): T[] => {
+		if (list === undefined) return []
+		if (!Array.isArray(list)) {
+			dropped.push(what)
+			return []
+		}
+		return list.filter((entry, index): entry is T => {
+			if (valid(entry)) return true
+			dropped.push(`${what}[${index}]`)
+			return false
+		})
+	}
+	const keepAll = <T>(
+		what: string,
+		map: unknown,
+		valid: (value: unknown) => value is T,
+	): Record<string, T> => {
+		if (map === undefined) return {}
+		if (!isRecord(map)) {
+			dropped.push(what)
+			return {}
+		}
+		return Object.fromEntries(
+			Object.entries(map).filter(([key, entry]) => {
+				if (valid(entry)) return true
+				dropped.push(`${what}.${key}`)
+				return false
+			}),
+		) as Record<string, T>
+	}
+	store.items = keep("items", saved.items, isItem)
+	store.pending = keep("pending", saved.pending, isPending)
+	store.offers = keep("offers", saved.offers, isOffer)
+	store.people = keepAll("people", saved.people, isPerson)
+	store.mounts = keepAll("mounts", saved.mounts, isMount)
+	if (dropped.length)
+		console.warn(
+			`[shares] dropped invalid records from shares.json: ${dropped.join(", ")}`,
+		)
+	return store
+}
+
 // ---- the file -------------------------------------------------------------------------------
 
 const file = () => `${paths.dataDir}/shares.json`
@@ -390,18 +561,7 @@ export async function shares(): Promise<Store> {
 	if (cache) return cache
 	loading ??= (async () => {
 		await writeChain
-		const saved = await readJson<Partial<Store>>(file())
-		const store = emptyStore()
-		if (saved && typeof saved === "object") {
-			if (Array.isArray(saved.items))
-				store.items = saved.items.filter(
-					item => item && typeof item.id === "string",
-				)
-			if (saved.people && typeof saved.people === "object")
-				store.people = saved.people
-			if (Array.isArray(saved.pending)) store.pending = saved.pending
-			if (Array.isArray(saved.offers)) store.offers = saved.offers
-		}
+		const store = validStore(await readJson<unknown>(file()))
 		prune(store)
 		cache = store
 		return store

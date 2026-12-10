@@ -1,12 +1,22 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
+import {
+	afterEach,
+	beforeEach,
+	expect,
+	setSystemTime,
+	spyOn,
+	test,
+} from "bun:test"
 import type { App } from "@slack/bolt"
 import type { BotConfig } from "../config"
 import { paths } from "../config"
 import * as tools from "../agent/tools"
-import { personDir } from "../agent/shared"
+import * as sharedFiles from "../agent/shared"
+import { beforeTurn, personDir } from "../agent/shared"
 import { resetShares, shares } from "../shares"
 import {
 	handleShareApi,
+	reconcileAll,
+	retryCleanup,
 	registerShares,
 	resetMembers,
 	resolveScope,
@@ -38,7 +48,10 @@ const exported = () =>
 		],
 	})
 
-function fakeClient(channelMembers: Record<string, string[]>) {
+function fakeClient(
+	channelMembers: Record<string, string[]>,
+	slack = { usersFail: false },
+) {
 	const posted: Record<string, any>[] = []
 	const ephemeral: Record<string, any>[] = []
 	const updated: Record<string, any>[] = []
@@ -86,17 +99,20 @@ function fakeClient(channelMembers: Record<string, string[]>) {
 			}),
 		},
 		users: {
-			list: async () => ({
-				members: [KAMAL, ASHIMA, OUTSIDER, ADMIN].map(id => ({
-					id,
-					name: id.slice(1).toLowerCase(),
-					real_name: id.slice(1),
-					team_id: team,
-					profile: {
-						email: `${id.slice(1).toLowerCase()}@example.com`,
-					},
-				})),
-			}),
+			list: async () => {
+				if (slack.usersFail) throw new Error("ratelimited")
+				return {
+					members: [KAMAL, ASHIMA, OUTSIDER, ADMIN].map(id => ({
+						id,
+						name: id.slice(1).toLowerCase(),
+						real_name: id.slice(1),
+						team_id: team,
+						profile: {
+							email: `${id.slice(1).toLowerCase()}@example.com`,
+						},
+					})),
+				}
+			},
 			info: async ({ user }: { user: string }) => ({
 				user: {
 					id: user,
@@ -109,13 +125,14 @@ function fakeClient(channelMembers: Record<string, string[]>) {
 	return { client, posted, ephemeral, updated, views }
 }
 
-function register() {
+function register(client?: App["client"]) {
 	const actions: Record<string, (args: unknown) => Promise<void>> = {}
 	const views: Record<string, (args: unknown) => Promise<void>> = {}
 	const events: Record<string, (args: unknown) => Promise<void>> = {}
 	const answers: { asker: unknown; message: string }[] = []
 	registerShares(
 		{
+			client,
 			action: (id: string, handler: (args: unknown) => Promise<void>) => {
 				actions[id] = handler
 			},
@@ -130,6 +147,7 @@ function register() {
 			config,
 			isAllowed: user =>
 				config.allowedUsers !== "*" && config.allowedUsers.has(user),
+			reconcile: false,
 		},
 		(asker, message) => answers.push({ asker, message }),
 	)
@@ -600,4 +618,346 @@ test("the Home tab shows where a shared skill came from and flags one their own 
 	)
 	expect(mine).toContain("Shared by you")
 	expect(mine).toContain("revoke|")
+})
+
+// ---- review fixes ---------------------------------------------------------------------------
+
+/** Shares lead-research from Kamal into #sales and has Ashima accept auto-sync. */
+async function sharedIntoSales(
+	client: App["client"],
+	actions: Record<string, (args: unknown) => Promise<void>>,
+) {
+	await api(client, caller(KAMAL), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	await actions.laddu_share_approve!(
+		click(client, KAMAL, (await shares()).pending[0]!.id),
+	)
+	await actions.laddu_share_auto!(
+		click(client, ASHIMA, (await shares()).offers[0]!.id),
+	)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(true)
+}
+
+test("approving after the publisher left the channel shares nothing", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client } = fakeClient(members)
+	const { actions, answers } = register(client)
+	await api(client, caller(KAMAL, "D1"), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	// Kamal leaves #sales after the card is posted (the cached member list still has him).
+	members.CSALES = [ASHIMA]
+	await actions.laddu_share_approve!(
+		click(client, KAMAL, (await shares()).pending[0]!.id),
+	)
+	expect((await shares()).items).toHaveLength(0)
+	expect(answers.at(-1)!.message).toContain("no longer in #sales")
+	// No fresh card either: they can't share into #sales any more.
+	expect((await shares()).pending).toHaveLength(0)
+})
+
+test("a demoted admin's pending Everyone card no longer shares", async () => {
+	const { client } = fakeClient({})
+	const { actions, answers } = register(client)
+	await api(client, caller(ADMIN, "D1"), "skill", {
+		name: "lead-research",
+		to: "everyone",
+	})
+	config.adminUserIds.delete(ADMIN)
+	try {
+		await actions.laddu_share_approve!(
+			click(client, ADMIN, (await shares()).pending[0]!.id),
+		)
+	} finally {
+		config.adminUserIds.add(ADMIN)
+	}
+	expect((await shares()).items).toHaveLength(0)
+	expect(answers.at(-1)!.message).toContain("Only admins")
+})
+
+test("when who a share reaches changed, Approve posts a fresh card instead", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client, ephemeral } = fakeClient(members)
+	const { actions } = register(client)
+	await api(client, caller(KAMAL), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	const first = (await shares()).pending[0]!.id
+	members.CSALES = [KAMAL, ASHIMA, ADMIN]
+	await actions.laddu_share_approve!(click(client, KAMAL, first))
+	expect((await shares()).items).toHaveLength(0)
+	const fresh = (await shares()).pending
+	expect(fresh).toHaveLength(1)
+	expect(fresh[0]!.id).not.toBe(first)
+	expect(JSON.stringify(ephemeral.at(-1)!.blocks)).toContain(`<@${ADMIN}>`)
+	await actions.laddu_share_approve!(click(client, KAMAL, fresh[0]!.id))
+	expect((await shares()).items).toHaveLength(1)
+})
+
+test("someone who left the channel can't View or re-add it, and a missed leave is caught before their next turn", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client, views } = fakeClient(members)
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	const id = (await shares()).items[0]!.id
+	// She leaves, and the leave event never arrives.
+	members.CSALES = [KAMAL]
+	await actions.laddu_share_manage!({
+		...click(client, ASHIMA, ""),
+		action: { selected_option: { value: `view|${id}` } },
+	})
+	expect(views).toHaveLength(0)
+	await actions.laddu_share_manage!({
+		...click(client, ASHIMA, ""),
+		action: { selected_option: { value: `pinned|${id}` } },
+	})
+	expect((await shares()).people[`${team}-${ASHIMA}`]!.subs[id]!.mode).toBe(
+		"auto",
+	)
+	// The member list is cached for a short while; once it's re-read her next turn drops the files.
+	resetMembers()
+	await beforeTurn({ teamId: team, userId: ASHIMA })
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+})
+
+test("startup reconciles everyone's shared files against live membership", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client } = fakeClient(members)
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	members.CSALES = [KAMAL]
+	resetMembers()
+	await reconcileAll(client)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+})
+
+test("revoking an Everyone share removes every copy even when the Slack directory can't be read", async () => {
+	const slack = { usersFail: false }
+	const { client } = fakeClient({}, slack)
+	const { actions } = register(client)
+	await api(client, caller(ADMIN, "D1"), "skill", {
+		name: "lead-research",
+		to: "everyone",
+	})
+	await actions.laddu_share_approve!(
+		click(client, ADMIN, (await shares()).pending[0]!.id),
+	)
+	for (const user of [KAMAL, ASHIMA])
+		expect(
+			await sharedFile(
+				user,
+				"skills/team/lead-research/SKILL.md",
+			).exists(),
+		).toBe(true)
+	slack.usersFail = true
+	// Past the directory cache, so a lookup would really go to Slack.
+	setSystemTime(new Date(Date.now() + 60 * 60_000))
+	try {
+		const revoked = await api(client, caller(ADMIN, "D1"), "revoke", {
+			name: "lead-research",
+		})
+		expect(revoked.status).toBe(200)
+	} finally {
+		setSystemTime()
+	}
+	for (const user of [KAMAL, ASHIMA])
+		expect(
+			await sharedFile(
+				user,
+				"skills/team/lead-research/SKILL.md",
+			).exists(),
+		).toBe(false)
+})
+
+test("a revoke that couldn't remove every copy says so, and the cleanup is retried", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	const real = sharedFiles.materialise
+	const failing = spyOn(sharedFiles, "materialise").mockImplementation(
+		(teamId, userId, active) =>
+			userId === ASHIMA
+				? Promise.reject(new Error("disk full"))
+				: real(teamId, userId, active),
+	)
+	let revoked: { status: number; text: string }
+	try {
+		revoked = await api(client, caller(KAMAL), "revoke", {
+			name: "lead-research",
+		})
+	} finally {
+		failing.mockRestore()
+	}
+	expect(revoked.status).toBe(202)
+	expect(revoked.text).toContain("Still removing")
+	expect(revoked.text).toContain(`<@${ASHIMA}>`)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(true)
+	// Kept across a restart, then retried.
+	await resetShares()
+	expect(await retryCleanup(client)).toEqual([])
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+	expect(
+		Object.values((await shares()).mounts).flatMap(m => m.items),
+	).toEqual([])
+})
+
+test("a damaged shares.json loads without its bad records, and startup clears their files", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	const saved = await Bun.file(`${paths.dataDir}/shares.json`).json()
+	saved.items = [{ ...saved.items[0], scope: null }, 7]
+	saved.pending = [null, { id: 3 }]
+	saved.offers = [null]
+	saved.people = { [`${team}-${ASHIMA}`]: { subs: null }, x: 5 }
+	saved.mounts = { y: { items: [null] } }
+	await Bun.write(`${paths.dataDir}/shares.json`, JSON.stringify(saved))
+	await resetShares()
+	const store = await shares()
+	expect(store.items).toEqual([])
+	expect(store.pending).toEqual([])
+	expect(store.offers).toEqual([])
+	expect(store.people).toEqual({})
+	expect(store.mounts).toEqual({})
+	await reconcileAll(client)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+	expect((await sharedFile(ASHIMA, "index.json").json()).items).toEqual([])
+
+	// Not JSON at all: starts empty.
+	await Bun.write(`${paths.dataDir}/shares.json`, "{not json")
+	await resetShares()
+	expect((await shares()).items).toEqual([])
+})
+
+test("an older card can't undo a revoke: approving one share closes the other open cards for it", async () => {
+	const { client, updated } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await api(client, caller(KAMAL, "D1"), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	const older = (await shares()).pending[0]!.id
+	skill = skill.replace("Step one.", "Step two.")
+	await api(client, caller(KAMAL, "D1"), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	const newer = (await shares()).pending.find(entry => entry.id !== older)!.id
+	await actions.laddu_share_approve!(click(client, KAMAL, newer))
+	expect((await shares()).pending.map(entry => entry.id)).not.toContain(older)
+	expect(JSON.stringify(updated)).toContain("newer share")
+	await api(client, caller(KAMAL, "D1"), "revoke", { name: "lead-research" })
+	await actions.laddu_share_approve!(click(client, KAMAL, older))
+	expect((await shares()).items).toHaveLength(0)
+})
+
+test("revoking closes open cards for the same share", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	skill = skill.replace("Step one.", "Step two.")
+	await api(client, caller(KAMAL, "D1"), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	const update = (await shares()).pending[0]!.id
+	await api(client, caller(KAMAL, "D1"), "revoke", { name: "lead-research" })
+	expect((await shares()).pending).toHaveLength(0)
+	await actions.laddu_share_approve!(click(client, KAMAL, update))
+	expect((await shares()).items).toHaveLength(0)
+})
+
+test("a Something else… correction that loses the race says so instead of vanishing", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions, views: modals, answers } = register(client)
+	await api(client, caller(KAMAL, "D1"), "skill", {
+		name: "lead-research",
+		to: "#sales",
+	})
+	const id = (await shares()).pending[0]!.id
+	await actions.laddu_share_other!(click(client, KAMAL, id))
+	await actions.laddu_share_approve!(click(client, KAMAL, id))
+	const acked: unknown[] = []
+	await modals.laddu_share_other!({
+		ack: async (response?: unknown) => void acked.push(response),
+		client,
+		body: { user: { id: KAMAL } },
+		view: {
+			private_metadata: id,
+			state: {
+				values: {
+					text: { value: { value: "Only share it with Ashima" } },
+				},
+			},
+		},
+	})
+	expect(answers.at(-1)!.message).not.toContain("Only share it with Ashima")
+	const response = JSON.stringify(acked[0])
+	expect(response).toContain('"response_action":"update"')
+	expect(response).toContain("already")
+	expect(response).toContain("Only share it with Ashima")
+})
+
+test("skills export refuses a skill whose folder is a link (e.g. to a skill shared with them)", async () => {
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	await Bun.write(`${root}/shared/skills/sales/lead/SKILL.md`, "theirs", {
+		createPath: true,
+	})
+	await Bun.write(`${root}/elsewhere/SKILL.md`, "x", { createPath: true })
+	await Bun.$`mkdir -p ${root}/skills/inner`.quiet()
+	await Bun.write(`${root}/skills/mine/SKILL.md`, "mine", {
+		createPath: true,
+	})
+	await Bun.$`ln -s ${root}/shared/skills/sales/lead ${root}/skills/lead`.quiet()
+	await Bun.$`ln -s ../elsewhere ${root}/skills/rel`.quiet()
+	const run = (name: string) =>
+		Bun.$`python3 ${import.meta.dir}/../../runtime/skills export ${name}`
+			.env({
+				...Bun.env,
+				LADDU_SKILLS_DIR: `${root}/skills`,
+				LADDU_SHARED_DIR: `${root}/shared`,
+			})
+			.quiet()
+			.nothrow()
+	expect((await run("mine")).exitCode).toBe(0)
+	for (const name of ["lead", "rel"]) {
+		const result = await run(name)
+		expect(result.exitCode).not.toBe(0)
+		expect(result.stderr.toString()).toContain("link")
+	}
+	await Bun.$`rm -rf ${root}`.quiet()
 })

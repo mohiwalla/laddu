@@ -565,7 +565,28 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   the current channel's, then 1:1, other channels, Everyone. A shadowed one stays reachable by
   its path and is flagged on the Home tab, which also shows each shared skill's source, scope,
   version and sync mode (View, Pin, Auto-sync, Unsubscribe) and what the person shared (Stop
-  sharing).
+  sharing). Rules that keep this honest:
+  - **Approve rechecks.** Approve checks again, live, that the publisher may still share it (still
+    an admin for Everyone, still in the channel, the person still uses laddu); if not, nothing is
+    shared and laddu is told why. If it would now reach different people than the card said, the
+    card closes and a fresh one is posted with the same files.
+  - **One open card per share.** Each card is bound to the version shared when it was posted:
+    approving one closes the other open cards for the same share, and so does a revoke, so an
+    older card can't undo either. A Something else… that loses the race to Approve or Deny says so
+    in the box and shows the text back instead of dropping it.
+  - **Live eligibility.** View and every recipient choice (offer buttons, Pin / Unsubscribe, the
+    Home tab overflow) read channel membership from Slack at the click. Before every turn
+    (`runTurn` in `agent/agents.ts`) and at startup, each person's folder is rebuilt from the store
+    and membership (cached for a minute), so a missed `member_left_channel` doesn't leave files.
+  - **Revoke reaches every copy.** The store records which items each person's folder holds
+    (`mounts`); a revoke removes the item from exactly those folders without asking Slack who
+    might have it. One that can't be updated yet is reported as still pending and retried every
+    minute, at startup and before that person's next turn.
+  - **Bad records.** `shares.json` is validated on load: a malformed record is dropped with a log
+    line (a file that isn't JSON is moved aside), and startup empties folders the store no longer
+    knows about.
+  - **Only their own skills.** `skills export` refuses a skill whose folder is a link or resolves
+    outside `$CODEX_HOME/skills` (such as one shared with them), so it can't be republished as theirs.
 - **Duplicate events.** Slack can redeliver an event (e.g. after a socket reconnect); each message
   is answered once (in-memory, 10 minutes).
 - **Failures.** `agent/errors.ts` sorts them: usage limit (message with the reset time; Codex

@@ -99,8 +99,23 @@ export async function stage(id: string, files: ExportedFile[]) {
 	await writeFiles(stagedDir(id), files)
 }
 
+/** The same staged files, under a new card. */
+export async function restage(from: string, to: string) {
+	await Bun.$`mv ${stagedDir(from)} ${stagedDir(to)}`.quiet()
+}
+
 export async function dropStaged(id: string) {
 	await Bun.$`rm -rf ${stagedDir(id)}`.quiet().nothrow()
+}
+
+/** Removes staged files no open card refers to. */
+export async function pruneStaged(open: Set<string>) {
+	for (const id of (
+		await Bun.$`ls -1 ${`${root()}/staged`}`.quiet().nothrow().text()
+	)
+		.split("\n")
+		.filter(Boolean))
+		if (!open.has(id)) await dropStaged(id)
 }
 
 /** The approved files become this version of the item. */
@@ -176,6 +191,52 @@ export function indexEntry({ item, version, mode }: Active): IndexEntry {
 		note: item.note,
 		path: `${SHARED_MOUNT}/${item.kind}s/${item.qualifier}/${item.name}`,
 	}
+}
+
+/** Every person folder on disk, by its folder name (`<team>-<user>`, lowercased). */
+export async function personDirs(): Promise<string[]> {
+	return (await Bun.$`ls -1 ${`${root()}/people`}`.quiet().nothrow().text())
+		.split("\n")
+		.filter(name => name && !name.startsWith("."))
+}
+
+/** Empties a person folder nobody is known for any more (its container may still mount it). */
+export async function clearPersonDir(name: string) {
+	const dir = `${root()}/people/${name}`
+	const index = `${dir}/.index-${crypto.randomUUID()}.json`
+	await Bun.write(index, JSON.stringify({ items: [] }, null, 2))
+	await Bun.$`chmod 644 ${index}`.quiet()
+	await Bun.$`mv -f ${index} ${`${dir}/index.json`}`.quiet()
+	for (const kind of ["skills", "keys"])
+		await Bun.$`rm -rf ${`${dir}/${kind}`}`.quiet().nothrow()
+}
+
+/** Fingerprint of what a folder would hold, so an unchanged one isn't rewritten each turn. */
+export const layoutSig = (active: Active[]) =>
+	new Bun.CryptoHasher("sha256")
+		.update(JSON.stringify(active.map(indexEntry)))
+		.digest("hex")
+		.slice(0, 16)
+
+type TurnHook = (user: { teamId: string; userId: string }) => Promise<void>
+let turnHook: TurnHook | null = null
+
+/** Set by slack/shares.ts: brings someone's shared folder up to date before their turn. */
+export const onTurn = (hook: TurnHook | null) => {
+	turnHook = hook
+}
+
+/** Runs before every turn (agents.ts); a failure is logged and the turn goes on. */
+export async function beforeTurn(user: {
+	teamId: string
+	userId: string
+}): Promise<void> {
+	await turnHook?.(user).catch(error =>
+		console.warn(
+			`[shares] couldn't refresh ${user.teamId}-${user.userId}'s shared folder`,
+			error,
+		),
+	)
 }
 
 const chains = new Map<string, Promise<unknown>>()

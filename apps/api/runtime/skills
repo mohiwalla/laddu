@@ -51,6 +51,25 @@ def path(name):
     return DIR / name
 
 
+def own_folder(name):
+    """
+    The skill's own folder, for sharing it as theirs: never a link (e.g. to a skill someone shared
+    with them, in /opt/laddu/shared, or a built-in one), and never anywhere outside their skills.
+    """
+    folder = path(name)
+    if folder.is_symlink():
+        fail(f"{name} is a link to a skill from somewhere else, not one of theirs; only their own skills can be shared")
+    if not (folder / "SKILL.md").is_file():
+        fail(f"no skill {name}")
+    root, resolved = DIR.resolve(), folder.resolve()
+    shared = Path(os.environ.get("LADDU_SHARED_DIR") or "/opt/laddu/shared").resolve()
+    if resolved.parent != root or resolved == shared or shared in resolved.parents:
+        fail(f"{name} resolves outside their skills (through a link); only their own skills can be shared")
+    if (resolved / "SKILL.md").is_symlink():
+        fail(f"{name}'s SKILL.md is a link; only their own skills can be shared")
+    return resolved
+
+
 def main(args):
     if args[:1] == ["json"]:
         skills = []
@@ -82,11 +101,9 @@ def main(args):
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, folder / "SKILL.md")
     elif args[:1] == ["export"] and len(args) == 2:
-        folder = path(args[1])
-        if not (folder / "SKILL.md").is_file():
-            fail(f"no skill {args[1]}")
+        folder = own_folder(args[1])
         files, total = [], 0
-        for current, dirs, names in os.walk(folder.resolve()):
+        for current, dirs, names in os.walk(folder):
             # Version control, caches and links (which could point anywhere) stay behind.
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
                              and not os.path.islink(os.path.join(current, d)))
@@ -99,7 +116,7 @@ def main(args):
                 if len(files) >= MAX_FILES or total > MAX_BYTES:
                     fail("this skill is too big to share (at most 200 files, 2 MB)")
                 files.append({
-                    "path": str(file.relative_to(folder.resolve())),
+                    "path": str(file.relative_to(folder)),
                     "data": base64.b64encode(data).decode(),
                     "executable": os.access(file, os.X_OK),
                 })
