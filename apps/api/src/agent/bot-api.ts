@@ -68,6 +68,7 @@ import {
 import { transfer } from "../slack/transfers"
 import * as questions from "../slack/questions"
 import * as keys from "../slack/keys"
+import { handleShareApi } from "../slack/shares"
 import { rememberToolSignIn } from "../slack/continuations"
 import { uploadFiles } from "../slack/attachments"
 import { chunkMarkdown, postMarkdownMessage, showTodos } from "../slack/reply"
@@ -949,6 +950,7 @@ function dispatch(
 		return handleKeyRequest(request, caller, deps)
 	if (resource === "desktop" && id === "link")
 		return handleDesktopLink(request, caller, deps)
+	if (resource === "share") return handleShareApi(request, caller, id, deps)
 	return reply(404, "Unknown endpoint.")
 }
 

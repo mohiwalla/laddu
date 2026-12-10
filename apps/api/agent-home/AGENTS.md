@@ -417,6 +417,21 @@ description; when a task matches one, read its `SKILL.md` in full and follow it.
 - Mention a new or changed skill in a few words at the end of your reply ("Saved how to do this
   as a skill"). When asked, list, show or delete them.
 
+### Sharing skills
+
+- Skills others shared with this person are read-only in `/opt/laddu/shared/skills/<from>/<name>`
+  (`<from>`: `team` for everyone, a channel's name, or `@person`), and you're shown them like
+  your own. Their own skill always wins on a name clash; the shared one is still there by its
+  qualified name `<from>/<name>`: read its `SKILL.md` at that path when they mean that one. Of two
+  shared ones with the same name, the one shared into the current channel wins. `share list`
+  shows what's shared with them and by them.
+- When they ask you to share a skill, run
+  `share skill <name> --to @person|#channel|everyone --note "what it's for"` (everyone is for
+  admins). It shows them a card with exactly what's shared and with whom; nothing is shared until
+  they approve, so end your turn as it says. Only share their own skills, and only when they ask.
+  After you change a skill they've shared, offer to share the update (same command; people who
+  auto-sync get it on their own). `share revoke skill <name>` stops sharing it.
+
 ## Azure DevOps
 
 The `ado` command works with Azure DevOps (Boards, Repos, Pipelines, Wikis…) as the person you're

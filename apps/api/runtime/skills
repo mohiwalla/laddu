@@ -7,7 +7,9 @@ own controls, not for you to use. Write skills directly as files, as your instru
   skills show <name>          its SKILL.md
   skills save <name>          SKILL.md from stdin (creates the skill, or replaces its SKILL.md)
   skills remove <name>        deletes the skill's folder (or the link to it)
+  skills export <name>        its files as JSON (path, base64 data), for sharing it
 """
+import base64
 import json
 import os
 import re
@@ -20,6 +22,8 @@ DIR = Path(
     or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "skills"
 )
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MAX_FILES = 200
+MAX_BYTES = 2 * 1024 * 1024
 
 
 def fail(message):
@@ -77,6 +81,29 @@ def main(args):
         tmp = folder / "SKILL.md.tmp"
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, folder / "SKILL.md")
+    elif args[:1] == ["export"] and len(args) == 2:
+        folder = path(args[1])
+        if not (folder / "SKILL.md").is_file():
+            fail(f"no skill {args[1]}")
+        files, total = [], 0
+        for current, dirs, names in os.walk(folder.resolve()):
+            # Version control, caches and links (which could point anywhere) stay behind.
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
+                             and not os.path.islink(os.path.join(current, d)))
+            for name in sorted(names):
+                file = Path(current) / name
+                if name.startswith(".") or file.is_symlink() or not file.is_file():
+                    continue
+                data = file.read_bytes()
+                total += len(data)
+                if len(files) >= MAX_FILES or total > MAX_BYTES:
+                    fail("this skill is too big to share (at most 200 files, 2 MB)")
+                files.append({
+                    "path": str(file.relative_to(folder.resolve())),
+                    "data": base64.b64encode(data).decode(),
+                    "executable": os.access(file, os.X_OK),
+                })
+        print(json.dumps({"files": files}))
     elif args[:1] == ["remove"] and len(args) == 2:
         folder = path(args[1])
         if folder.is_symlink():

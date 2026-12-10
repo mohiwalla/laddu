@@ -4,7 +4,8 @@
 # zone: headless turns, `auth` and model lists (claude.ts). Like scripts/codex-docker.sh: the persona
 # (AGENTS.md plus AGENTS.local.md) becomes Claude Code's user CLAUDE.md, laddu's commands go on
 # PATH, and built-in, team and personal skills ($CODEX_HOME/skills, which win on a name clash) are
-# linked one by one into ~/.claude/skills. Their keys (~/.laddu/keys) are in the environment (an
+# linked one by one into ~/.claude/skills, then skills others shared with them (/opt/laddu/shared)
+# under names still free. Their keys (~/.laddu/keys) are in the environment (an
 # ANTHROPIC_API_KEY among them, if they'd rather pay per use than sign in), and their own MCP servers
 # are in ~/.laddu/claude-mcp.json (from `connections`, keys as ${NAME}). Links Claude Code opens open
 # full screen in Chromium on their laddu computer ($LADDU_BROWSER instead, if set: claude.ts signs in
@@ -29,6 +30,7 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
+  { /opt/laddu/runtime/bin/share link-skills "$config/skills" --flat || true; } &&
   { [ -f "$HOME/.laddu/claude-mcp.json" ] || connections sync; } &&
   printf "#!/bin/sh\nsetsid desktop exec chromium --app=\"\$1\" >/dev/null 2>&1 &\n(sleep 3; desktop exec wmctrl -r Claude -b add,fullscreen) >/dev/null 2>&1 &\n" > "$HOME/.laddu/browser" &&
   chmod +x "$HOME/.laddu/browser" &&

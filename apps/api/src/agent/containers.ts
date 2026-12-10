@@ -8,6 +8,7 @@ import { instance, paths } from "../config"
 import { writePrivate } from "../files"
 import { codexConfig } from "./codex-config"
 import { botApiUrl } from "./bot-api"
+import { ensurePersonDir, personDir, SHARED_MOUNT } from "./shared"
 
 const appRoot = Bun.fileURLToPath(new URL("../../", import.meta.url))
 const dirname = (path: string) => path.slice(0, path.lastIndexOf("/"))
@@ -246,6 +247,9 @@ export function containerOptions({
 			: []),
 		"--volume",
 		`${runtimeDir}:/opt/laddu/runtime:ro`,
+		// What others shared with them (agent/shared.ts), read-only.
+		"--volume",
+		`${personDir(teamId, userId)}:${SHARED_MOUNT}:ro`,
 		image,
 	]
 }
@@ -301,11 +305,15 @@ export function ensureContainer(
 			.trim()
 			.split(" ")
 		if (inspect.exitCode === 0 && currentSpec === spec) {
-			if (running !== "true") await Bun.$`docker start ${name}`.quiet()
+			if (running !== "true") {
+				await ensurePersonDir(teamId, userId)
+				await Bun.$`docker start ${name}`.quiet()
+			}
 		} else {
 			// Missing, or created from an older image/options: (re)create it. The volume keeps the user's files.
 			if (inspect.exitCode === 0)
 				await Bun.$`docker rm --force ${name}`.quiet()
+			await ensurePersonDir(teamId, userId)
 			await Bun.$`docker run --detach --name ${name} --label ${`laddu.spec=${spec}`} ${options}`.quiet()
 			console.log(`[containers] started ${name} for ${userId}`)
 		}

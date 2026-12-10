@@ -29,7 +29,10 @@ type Person = {
 let directory: { people: Person[]; at: number; teamId: string } | null = null
 
 /** Everyone active in the workspace (no bots, no deactivated accounts), cached for 10 minutes. */
-async function people(client: WebClient, teamId: string): Promise<Person[]> {
+export async function people(
+	client: WebClient,
+	teamId: string,
+): Promise<Person[]> {
 	if (
 		directory?.teamId === teamId &&
 		Date.now() - directory.at < DIRECTORY_TTL_MS

@@ -57,6 +57,7 @@ import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
 import { noticeClicked, systemName, type Where } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
+import { isAdmin, shareView, sharedSkillsSection } from "./shares"
 
 type WebClient = App["client"]
 type Block = types.KnownBlock
@@ -1086,6 +1087,10 @@ async function skillsSection(
 											},
 										]),
 								{
+									text: plain("Share…"),
+									value: `share|${skill.name}`,
+								},
+								{
 									text: plain("Remove"),
 									value: `remove|${skill.name}`,
 								},
@@ -1142,7 +1147,20 @@ function buildTab(
 			["Scheduled", () => scheduledSection(person)],
 			["Automations", () => automationsSection(automations, person)],
 		],
-		skills: [["Skills", () => skillsSection(config, person)]],
+		skills: [
+			["Skills", () => skillsSection(config, person)],
+			[
+				"Shared skills",
+				async () =>
+					sharedSkillsSection(
+						client,
+						person,
+						(await readSkills(config, person)).map(
+							skill => skill.name,
+						),
+					),
+			],
+		],
 		memory: [["Memory", () => memorySection(config, person)]],
 		settings: [
 			["Agent", () => agentSection(config, person)],
@@ -2103,6 +2121,13 @@ export function registerHome(app: App, given: Deps) {
 	})
 	control("home_skill", async ({ person, client, value, body }) => {
 		const [operation, name] = value.split("|") as [string, string]
+		if (operation === "share") {
+			await client.views.open({
+				trigger_id: body.trigger_id,
+				view: shareView(name, isAdmin(config, person.userId)),
+			})
+			return
+		}
 		if (operation === "remove") {
 			await runTool(config, person, ["skills", "remove", name])
 			return `:wastebasket:  Removed the *${escape(name)}* skill.`

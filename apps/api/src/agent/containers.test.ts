@@ -58,3 +58,17 @@ describe("containerOptions", () => {
 		}
 	})
 })
+
+test("mounts what others shared with them read-only", () => {
+	const opts = containerOptions({
+		config: baseConfig(),
+		teamId: "T1",
+		userId: "U2",
+		image: "laddu-runtime:test",
+	})
+	expect(opts).toContainEqual(
+		expect.stringMatching(
+			/\/shares\/people\/t1-u2:\/opt\/laddu\/shared:ro$/,
+		),
+	)
+})

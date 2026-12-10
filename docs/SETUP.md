@@ -362,6 +362,7 @@ offline).
 | `CODEX_MODEL`            | Codex's default         | Default model slug; people pick their own on the Home tab                                                         |
 | `OWNER_SLACK_USER_ID`    | required                | You; see step 2.4. Only the default for `ALLOWED_SLACK_USERS`, no special treatment                              |
 | `ALLOWED_SLACK_USERS`    | the owner               | `"*"` for everyone, or comma-separated member IDs                                                                |
+| `ADMIN_SLACK_USER_IDS`   | none                    | Comma-separated member IDs who, with the owner, may share skills and keys with everyone                          |
 | `CODEX_REASONING_EFFORT` | `medium`                | `minimal` … `xhigh`                                                                                              |
 | `CODEX_FAST`             | `false`                 | `true`: fast mode, quicker answers that use more of each plan's limits                                           |
 | `ISOLATE_NETWORK`           | `true`                  | Docker: every container (yours too) gets internet only, not this machine's services, the LAN or other containers |

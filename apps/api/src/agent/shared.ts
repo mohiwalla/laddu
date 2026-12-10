@@ -1,0 +1,223 @@
+/**
+ * What people share, as files. Each share's content is kept on the host per version
+ * (`.data/shares/content/<item>/<version>/`), and each person's accepted items are laid out in
+ * their own folder (`.data/shares/people/<team>-<user>/`), mounted read-only into their container
+ * at /opt/laddu/shared (containers.ts). Writing there needs no running container, the agent can't
+ * change what it was given, and removing a folder takes it away from the container at once.
+ *
+ *   /opt/laddu/shared/index.json                      what's there, for `share list` and the wrappers
+ *   /opt/laddu/shared/skills/<qualifier>/<name>/…     a shared skill (qualifier: team, a channel, @person)
+ */
+import { paths } from "../config"
+import type { Active } from "../shares"
+import { qualifiedName, scopeLabel } from "../shares"
+
+export const SHARED_MOUNT = "/opt/laddu/shared"
+
+/** A file of a skill, as `skills export` prints it. */
+export type ExportedFile = { path: string; data: string; executable?: boolean }
+
+export const MAX_FILES = 200
+export const MAX_BYTES = 2 * 1024 * 1024
+const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/
+
+const root = () => `${paths.dataDir}/shares`
+const slug = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "")
+export const personDir = (teamId: string, userId: string) =>
+	`${root()}/people/${slug(teamId)}-${slug(userId)}`
+const contentDir = (itemId: string, version: number) =>
+	`${root()}/content/${itemId}/${version}`
+const stagedDir = (id: string) => `${root()}/staged/${id}`
+
+export const validSkillName = (name: string) => SKILL_NAME.test(name)
+
+/** Why these files can't be shared, or null. Paths stay inside the folder. */
+export function filesProblem(files: ExportedFile[]): string | null {
+	if (!files.some(file => file.path === "SKILL.md"))
+		return "It has no SKILL.md."
+	if (files.length > MAX_FILES)
+		return `It has more than ${MAX_FILES} files; share a smaller skill.`
+	let bytes = 0
+	for (const file of files) {
+		const parts = file.path.split("/")
+		if (
+			!file.path ||
+			file.path.startsWith("/") ||
+			parts.some(part => !part || part === "." || part === "..")
+		)
+			return `It has a file with an unsafe path (${file.path}).`
+		bytes += Math.ceil((file.data.length * 3) / 4)
+	}
+	if (bytes > MAX_BYTES)
+		return `It's over ${MAX_BYTES / 1024 / 1024} MB; share a smaller skill.`
+	return null
+}
+
+/** Content hash of a skill's files, independent of their order. */
+export function hashFiles(files: ExportedFile[]): string {
+	const hasher = new Bun.CryptoHasher("sha256")
+	for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path)))
+		hasher.update(
+			`${file.path}\0${file.executable ? 1 : 0}\0${file.data}\0`,
+		)
+	return hasher.digest("hex").slice(0, 16)
+}
+
+async function ensureRoot() {
+	await Bun.$`mkdir -p ${root()}/people ${root()}/content ${root()}/staged`.quiet()
+	// Only the bot's user gets in on the host; containers see their own folder through the mount.
+	await Bun.$`chmod 700 ${root()}`.quiet()
+}
+
+/** Their folder exists before their container is created, so Docker doesn't make it as root. */
+export async function ensurePersonDir(
+	teamId: string,
+	userId: string,
+): Promise<string> {
+	await ensureRoot()
+	const dir = personDir(teamId, userId)
+	await Bun.$`mkdir -p ${dir}`.quiet()
+	await Bun.$`chmod 755 ${dir}`.quiet()
+	return dir
+}
+
+async function writeFiles(dir: string, files: ExportedFile[]) {
+	for (const file of files) {
+		const path = `${dir}/${file.path}`
+		const bytes = Uint8Array.from(atob(file.data), c => c.charCodeAt(0))
+		await Bun.write(path, bytes, {
+			createPath: true,
+		})
+		if (file.executable) await Bun.$`chmod 755 ${path}`.quiet()
+	}
+}
+
+/** Keeps the files a pending share would publish, exactly as shown on its card. */
+export async function stage(id: string, files: ExportedFile[]) {
+	await ensureRoot()
+	await Bun.$`rm -rf ${stagedDir(id)}`.quiet()
+	await writeFiles(stagedDir(id), files)
+}
+
+export async function dropStaged(id: string) {
+	await Bun.$`rm -rf ${stagedDir(id)}`.quiet().nothrow()
+}
+
+/** The approved files become this version of the item. */
+export async function promote(id: string, itemId: string, version: number) {
+	const target = contentDir(itemId, version)
+	await Bun.$`rm -rf ${target}`.quiet()
+	await Bun.$`mkdir -p ${`${root()}/content/${itemId}`}`.quiet()
+	await Bun.$`mv ${stagedDir(id)} ${target}`.quiet()
+}
+
+/** Removes versions nobody uses any more (all of an item's, once it's revoked). */
+export async function pruneContent(inUse: Map<string, Set<number>>) {
+	const base = `${root()}/content`
+	for (const itemId of (await Bun.$`ls -1 ${base}`.quiet().nothrow().text())
+		.split("\n")
+		.filter(Boolean)) {
+		const keep = inUse.get(itemId)
+		if (!keep) {
+			await Bun.$`rm -rf ${`${base}/${itemId}`}`.quiet().nothrow()
+			continue
+		}
+		for (const version of (
+			await Bun.$`ls -1 ${`${base}/${itemId}`}`.quiet().nothrow().text()
+		)
+			.split("\n")
+			.filter(Boolean))
+			if (!keep.has(Number(version)))
+				await Bun.$`rm -rf ${`${base}/${itemId}/${version}`}`
+					.quiet()
+					.nothrow()
+	}
+}
+
+/** A shared skill's SKILL.md at a version, for the Home tab. */
+export async function readShared(
+	itemId: string,
+	version: number,
+	path = "SKILL.md",
+): Promise<string | null> {
+	const file = Bun.file(`${contentDir(itemId, version)}/${path}`)
+	return (await file.exists()) ? file.text() : null
+}
+
+/** One entry of index.json, which the container's `share` command reads. */
+export type IndexEntry = {
+	kind: string
+	name: string
+	qualified: string
+	qualifier: string
+	scope: string
+	channel?: string
+	publisher: string
+	version: number
+	mode: string
+	note: string
+	path: string
+}
+
+export function indexEntry({ item, version, mode }: Active): IndexEntry {
+	return {
+		kind: item.kind,
+		name: item.name,
+		qualified: qualifiedName(item),
+		qualifier: item.qualifier,
+		scope:
+			item.scope.type === "person" ? "you (1:1)" : scopeLabel(item.scope),
+		...(item.scope.type === "channel"
+			? { channel: item.scope.channelId }
+			: {}),
+		publisher: item.publisher,
+		version,
+		mode,
+		note: item.note,
+		path: `${SHARED_MOUNT}/${item.kind}s/${item.qualifier}/${item.name}`,
+	}
+}
+
+const chains = new Map<string, Promise<unknown>>()
+
+/**
+ * Lays out exactly these items in their folder: built aside, then swapped in, so their agent
+ * never sees half a skill. Anything not listed (revoked, unsubscribed, left the channel) is gone.
+ */
+export function materialise(
+	teamId: string,
+	userId: string,
+	active: Active[],
+): Promise<void> {
+	const key = `${teamId}-${userId}`
+	const run = (chains.get(key) ?? Promise.resolve())
+		.catch(() => {})
+		.then(async () => {
+			const dir = await ensurePersonDir(teamId, userId)
+			const skills = active.filter(entry => entry.item.kind === "skill")
+			const temp = `${dir}/.skills-${crypto.randomUUID()}`
+			await Bun.$`mkdir -p ${temp}`.quiet()
+			for (const { item, version } of skills) {
+				const source = contentDir(item.id, version)
+				if (!(await Bun.file(`${source}/SKILL.md`).exists())) continue
+				const target = `${temp}/${item.qualifier}/${item.name}`
+				await Bun.$`mkdir -p ${target}`.quiet()
+				await Bun.$`cp -R ${`${source}/.`} ${target}`.quiet()
+			}
+			// Readable by the container's user whatever its ID; nobody there can change it (read-only mount).
+			await Bun.$`chmod -R u+rwX,go+rX,go-w ${temp}`.quiet()
+			const old = `${dir}/.skills-old-${crypto.randomUUID()}`
+			await Bun.$`mv ${`${dir}/skills`} ${old}`.quiet().nothrow()
+			await Bun.$`mv ${temp} ${`${dir}/skills`}`.quiet()
+			await Bun.$`rm -rf ${old}`.quiet().nothrow()
+			const index = `${dir}/.index-${crypto.randomUUID()}.json`
+			await Bun.write(
+				index,
+				JSON.stringify({ items: active.map(indexEntry) }, null, 2),
+			)
+			await Bun.$`chmod 644 ${index}`.quiet()
+			await Bun.$`mv -f ${index} ${`${dir}/index.json`}`.quiet()
+		})
+	chains.set(key, run)
+	return run
+}
