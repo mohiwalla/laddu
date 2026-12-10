@@ -40,6 +40,7 @@ import {
 	runnerOf,
 	runnerPool,
 	sameSchedule,
+	staleView,
 	stillShared,
 	toAsk,
 	withApproval,
@@ -510,9 +511,12 @@ export async function manageJob(
 		})
 		return `Co-maintainers of ${id}: ${saved.maintainers?.map(user => `<@${user}>`).join(" ") || "none"}.`
 	}
+	// Consent from a page that showed an older version isn't consent to this one.
+	const shown = (stored: Job) =>
+		sharedOnly(stored) ?? staleView(jobRevision(stored), input.revision)
 	if (operation === "backup") {
 		const on = input.on !== false
-		await edit(id, sharedOnly, stored => {
+		await edit(id, on ? shown : sharedOnly, stored => {
 			// A one-off held for want of a runner gets another try now.
 			if (on && stored.waitUntil)
 				stored.waitUntil = new Date().toISOString()
@@ -540,7 +544,7 @@ export async function manageJob(
 				`You can't run it right now: you ${problem.replace(/^is /, "are ")}.`,
 				409,
 			)
-		const { before, saved } = await edit(id, sharedOnly, stored => {
+		const { before, saved } = await edit(id, shown, stored => {
 			const before = runnerOf(stored)
 			stored.runner =
 				person.userId === stored.userId ? undefined : person.userId
@@ -568,7 +572,7 @@ export async function manageJob(
  * Wraps the scheduled-task runner: a shared task runs as its runner, and when they can't (a usage
  * or sign-in pause, not allowed, left the channel) it hands over to the next eligible backup and
  * runs as them, telling the owner and co-maintainers once. With nobody eligible it's "held" (the
- * scheduler keeps a one-off for later). A run that stopped part way after doing something outside
+ * scheduler keeps a one-off for later). A run that stopped part way after it may have done something outside
  * ("partial") isn't replayed as anyone else. Personal tasks run unchanged.
  */
 export function sharedScheduleRunner(

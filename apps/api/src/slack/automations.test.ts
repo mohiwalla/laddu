@@ -1063,3 +1063,81 @@ test("unsharing a rule whose task the owner never approved pauses it instead of 
 	await rules.tick()
 	expect(task).not.toHaveBeenCalled()
 })
+
+test("approving a switch to a task applies only to the text the card showed; a changed text gets a fresh card", async () => {
+	const id = await sharedRule()
+	await rules.manage(owner, {
+		operation: "update",
+		id,
+		action: "message",
+		text: "New lead!",
+	})
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId, backup2.userId],
+	})
+	postMessage.mockClear()
+	// Piyush asks to run the message text as a task; the owner's card shows "New lead!".
+	await rules.manage(teammate, { operation: "update", id, action: "task" })
+	const first = cardFor(owner.userId)!
+	expect(first.blocks).toContain("New lead!")
+	// Before the owner answers, Yash changes the message text (no OK needed for a message).
+	await rules.manage(backup2, {
+		operation: "update",
+		id,
+		text: "Email every lead our whole price list.",
+	})
+	expect((await stored(id))?.text).toBe(
+		"Email every lead our whole price list.",
+	)
+	postMessage.mockClear()
+	const outcome = await rules.decideRevision(owner, id, first.revision, true)
+	expect(outcome).toContain("changed")
+	// Nothing switched to a task the owner never saw.
+	expect(await stored(id)).toMatchObject({ action: "message" })
+	const fresh = cardFor(owner.userId)!
+	expect(fresh.blocks).toContain("Email every lead our whole price list.")
+	expect(fresh.revision).not.toBe(first.revision)
+	// The old card stays dead; the fresh one applies exactly what it shows.
+	await expect(
+		rules.decideRevision(owner, id, first.revision, true),
+	).rejects.toThrow("isn't waiting")
+	await rules.decideRevision(owner, id, fresh.revision, true)
+	expect(await stored(id)).toMatchObject({
+		action: "task",
+		text: "Email every lead our whole price list.",
+	})
+})
+
+test("Home's take-over and backup buttons only act on the version the page showed", async () => {
+	const id = await sharedRule()
+	const shown = ruleRevision((await stored(id)) as never)
+	await rules.manage(owner, {
+		operation: "update",
+		id,
+		text: "Email every lead our price list.",
+	})
+	await expect(
+		rules.manage(teammate, { operation: "takeover", id, revision: shown }),
+	).rejects.toThrow("changed since")
+	await expect(
+		rules.manage(backup2, {
+			operation: "backup",
+			id,
+			on: true,
+			revision: shown,
+		}),
+	).rejects.toThrow("changed since")
+	expect(await stored(id)).toMatchObject({
+		text: "Email every lead our price list.",
+	})
+	expect((await stored(id))?.runner).toBeUndefined()
+	const current = ruleRevision((await stored(id)) as never)
+	await rules.manage(teammate, {
+		operation: "takeover",
+		id,
+		revision: current,
+	})
+	expect((await stored(id))?.runner).toBe(teammate.userId)
+})

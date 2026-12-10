@@ -3329,3 +3329,55 @@ test("a scheduled run that hits a usage limit after doing something outside repo
 		configSpy.mockRestore()
 	}
 })
+
+test("a scheduled run that hits a usage limit after the agent started acting isn't replayed, even with nothing recorded outside", async () => {
+	const person = {
+		teamId: "T_UNKNOWN",
+		userId: `U_UNKNOWN_${crypto.randomUUID().slice(0, 8)}`,
+	}
+	const client = {
+		chat: { postMessage: mock(async () => ({ ok: true })) },
+		conversations: {
+			open: async () => ({ channel: { id: "D_UNKNOWN" } }),
+		},
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	const job = {
+		id: "unknown-job",
+		...person,
+		name: "Lead follow-ups",
+		task: "Email each new lead.",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel" as const,
+		channel: "C_PIPE",
+		threadTs: "1.002",
+		createdAt: "2026-12-10T00:00:00Z",
+	}
+	// It ran a command (say, curl to a mail API) that the bot never saw, then hit the limit.
+	const runSpy = spyOn(agents, "runTurn").mockImplementationOnce(
+		async options => {
+			options.onStep?.({
+				id: "cmd-1",
+				title: "Running a command",
+				status: "complete",
+			})
+			throw new AgyLimitError(
+				"⚠ Individual quota reached. Resets in 45m.",
+			)
+		},
+	)
+	const configSpy = spyOn(preferences, "configFor").mockImplementation(
+		async config => ({ ...config, agent: "agy" }),
+	)
+	try {
+		const scheduled = scheduledRunner(client, {
+			agent: "codex",
+		} as BotConfig)
+		expect(await scheduled.run(job)).toBe("partial")
+	} finally {
+		clearUsagePause(person, "agy")
+		runSpy.mockRestore()
+		configSpy.mockRestore()
+	}
+})

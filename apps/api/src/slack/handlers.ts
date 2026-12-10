@@ -1522,6 +1522,10 @@ export function scheduledRunner(
 		const watched = watchScheduled(
 			sessionKey(job.channel, job.threadTs, user.userId),
 		)
+		// Whether the agent took any step (a command, a tool, an edit), in any attempt: it could have
+		// changed something the bot never saw, so the run only counts as having done nothing outside
+		// while this stays false and nothing outside was recorded.
+		let acted = false
 		const turnTarget = {
 			...user,
 			channel: job.channel,
@@ -1596,7 +1600,9 @@ export function scheduledRunner(
 							},
 							onAttribution,
 							onStep: step => {
-								if (!step.notice) subturnSteps++
+								if (step.notice) return
+								subturnSteps++
+								acted = true
 							},
 						})
 					} catch (error) {
@@ -1690,9 +1696,10 @@ export function scheduledRunner(
 				const pauseAgent = agentName ?? config.agent
 				pauseForUsageLimit(user, failure, pauseAgent)
 				await notifyPauseOnce(pauseAgent, failure.message)
-				if (watched.actions.length) {
+				// Replayed (as a backup) only when it's known to have done nothing outside.
+				if (acted || watched.actions.length) {
 					console.warn(
-						`[scheduler] ${job.id} "${job.name}" stopped part way after: ${watched.actions.join("; ")}`,
+						`[scheduler] ${job.id} "${job.name}" stopped part way after: ${watched.actions.join("; ") || "the agent had started working"}`,
 					)
 					return "partial"
 				}

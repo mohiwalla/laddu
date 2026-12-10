@@ -51,6 +51,10 @@ export type Revision = {
 	/** The fields to change, as given. */
 	changes: Record<string, unknown>
 	at: string
+	/** The instructions the card showed, exactly: approval applies these or nothing. */
+	shown?: string
+	/** The item's revision once changed, when the card was sent: approval needs the same result. */
+	revision?: string
 }
 type Shareable = Sharing & {
 	teamId: string
@@ -143,6 +147,17 @@ export function withApproval(
 		unapproved.add(person.userId)
 		return UNAPPROVED
 	}
+}
+
+/**
+ * Taking over or backing up is consent to what the item runs now. From a page (the Home tab) that
+ * showed an older version (`shown`), that consent isn't for these instructions: refused, so the
+ * page can be refreshed and they decide again. Checked in the write. Null when it's still current.
+ */
+export function staleView(current: string, shown: unknown): string | null {
+	return typeof shown === "string" && shown !== current
+		? "It changed since this page was shown, so nothing was done. Check what it does now and try again."
+		: null
 }
 
 /** Refuses a member's control once the item isn't shared any more (checked in the write). */

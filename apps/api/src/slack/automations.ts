@@ -27,9 +27,11 @@ import {
 	revisionOf,
 	runnerOf,
 	runnerPool,
+	staleView,
 	stillShared,
 	toAsk,
 	withApproval,
+	type Revision,
 	type RunnerCheck,
 	type Sharing,
 } from "./channel-sharing"
@@ -151,6 +153,22 @@ export const ruleShareSummary = (rule: Rule) =>
  */
 const executable = (from: Rule, to: Rule) =>
 	to.action === "task" && (from.action !== "task" || from.text !== to.text)
+
+/** A change held for the runner's OK, bound to exactly what their card shows (`next`). */
+const held = (
+	found: Rule,
+	by: string,
+	changes: Record<string, unknown>,
+	next: Rule,
+): Revision => ({
+	id: crypto.randomUUID(),
+	by,
+	runner: runnerOf(found),
+	changes,
+	at: new Date().toISOString(),
+	shown: next.text,
+	revision: ruleRevision(next),
+})
 
 /** The duplicate a new or newly shared rule would make in its channel, as a suggestion to use it. */
 function duplicateOf(rule: Rule, twin: Rule) {
@@ -393,13 +411,12 @@ export class SlackAutomations {
 						executable(found, next) &&
 						runnerOf(found) !== person.userId
 					) {
-						found.pending = {
-							id: crypto.randomUUID(),
-							by: person.userId,
-							runner: runnerOf(found),
+						found.pending = held(
+							found,
+							person.userId,
 							changes,
-							at: new Date().toISOString(),
-						}
+							next,
+						)
 						return {
 							held: true,
 							rule: structuredClone(found),
@@ -488,7 +505,12 @@ export class SlackAutomations {
 			const on = operation === "takeover" || input.on !== false
 			const result = await this.edit(
 				rule.id,
-				found => stillShared(found, person.userId, true),
+				found =>
+					stillShared(found, person.userId, true) ??
+					// Consent from a page that showed an older version isn't consent to this one.
+					(on
+						? staleView(ruleRevision(found), input.revision)
+						: null),
 				found => {
 					const before = runnerOf(found)
 					// Choosing to run it (now, or as a backup) is their OK for what it runs now.
@@ -735,6 +757,25 @@ export class SlackAutomations {
 				if (approved) {
 					const next = this.revised(found, revision.changes, state)
 					const changed = executable(found, next)
+					// The rule changed since the card was sent (say, new message text before a switch to
+					// a task): this OK was for other instructions, so they're asked again with these.
+					if (
+						changed &&
+						(next.text !== revision.shown ||
+							ruleRevision(next) !== revision.revision)
+					) {
+						found.pending = held(
+							found,
+							revision.by,
+							revision.changes,
+							next,
+						)
+						return {
+							revision,
+							rule: structuredClone(found),
+							stale: true,
+						}
+					}
 					for (const key of EDITABLE) delete found[key]
 					Object.assign(found, next)
 					if (changed)
@@ -743,6 +784,16 @@ export class SlackAutomations {
 				return { revision, rule: structuredClone(found) }
 			},
 		)
+		if ("stale" in result) {
+			await askRunner(
+				this.client,
+				"automation",
+				result.rule,
+				result.rule.pending!,
+				result.rule.pending!.shown!,
+			)
+			return `:arrows_counterclockwise: Not applied: "${result.rule.name}" changed since this card was sent, so this OK was for other instructions. You've got a new card with what it would run now.`
+		}
 		const verdict = approved ? "approved" : "denied"
 		if (result.revision.by !== person.userId)
 			await this.client.chat

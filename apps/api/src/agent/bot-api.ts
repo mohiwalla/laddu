@@ -58,6 +58,7 @@ import { markAction, markScheduledAction } from "../inflight"
 import { sessionKey } from "../sessions"
 import {
 	askedFor,
+	changedOutside,
 	needsOk,
 	outsideAction,
 	targetsOf,
@@ -1084,6 +1085,17 @@ async function guarded(
 			resource === "slack" &&
 			action === "api" &&
 			Boolean(methods[String(body?.method)]?.write),
+		slackRead:
+			resource === "slack" &&
+			action === "api" &&
+			methods[String(body?.method)]?.write === false,
+	}
+	const session = sessionKey(caller.channel, caller.threadTs, caller.userId)
+	// A scheduled run that stops part way is started over as a backup only if it did nothing
+	// outside (#106): every request not known to only read counts, whatever it answers.
+	if (caller.scheduled) {
+		const touched = changedOutside(described)
+		if (touched) markScheduledAction(session, touched)
 	}
 	// The body was read above, so the handler gets a fresh copy of the request.
 	const fresh = () =>
@@ -1133,10 +1145,8 @@ async function guarded(
 		}
 	const response = await dispatch(fresh(), caller, deps, attribution)
 	const done = response.ok ? outsideAction(described) : null
-	const session = sessionKey(caller.channel, caller.threadTs, caller.userId)
-	// Scheduled runs too, so one that pauses part way isn't replayed as a backup (#106).
-	if (done && caller.scheduled) markScheduledAction(session, done)
-	else if (done) await markAction(session, done).catch(() => {})
+	if (done && !caller.scheduled)
+		await markAction(session, done).catch(() => {})
 	return response
 }
 

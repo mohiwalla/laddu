@@ -460,6 +460,10 @@ the current version keeps running until they approve. Filters, message text, rea
 apply straight away. `approval` records who wrote the task instructions running now and who has
 approved them (missing means the owner's own); the author's approval is implied, the runner's
 own edits are theirs alone, and taking over or opting in as a backup approves the current version.
+A held change stores the exact instructions its card showed and the rule's revision once changed;
+if the rule changed before the runner approves (say, new message text under a pending switch to a
+task), the approval applies nothing and they get a fresh card. The Home tab's take-over and backup
+buttons carry the revision they showed and are refused (and the page redrawn) once it's changed.
 Failover never runs them on the account of someone who hasn't approved them: an otherwise eligible
 person who hasn't gets the same Approve / Deny card once per version and counts as ineligible
 until they approve, so with nobody else it goes on hold. Unsharing a rule or task whose
@@ -470,10 +474,12 @@ or the run comes back paused, it fails over to the next eligible person in the p
 backups in opt-in order, wrapping), runs the same delivery as them, and DMs the owner and
 co-maintainers once. Eligibility is checked outside the store's lock, so the write that saves a
 failover rechecks that it's still shared, the chosen backup is still opted in and the runner
-hasn't changed; an item unshared meanwhile runs as its owner. A run is replayed only if it did
-nothing outside yet: scheduled runs record their outside actions (`watchScheduled` in
-`inflight.ts`), and one that pauses after any of them comes back `partial`, isn't re-run, and the
-maintainers get one DM saying it stopped part way and as whom. With nobody eligible it goes on
+hasn't changed; an item unshared meanwhile runs as its owner. A run is replayed only when it's
+known to have done nothing outside: it paused before the agent took any step (a command, a tool,
+an edit) and no bot-API request other than a known read was made (`changedOutside` in
+`actions.ts`, recorded by `watchScheduled` in `inflight.ts`; an endpoint it has no rule for counts,
+whatever it answered). Anything else comes back `partial`, isn't re-run, and the maintainers get
+one DM saying it stopped part way and as whom. With nobody eligible it goes on
 hold, reported once until it runs again (an event that arrives when nobody who could run it is in
 the channel is dropped, and that's reported the same way). Member controls recheck in the write
 that the item is still shared, and history records who actually ran each run. Any member can take
@@ -558,7 +564,12 @@ members can pause or resume it (`paused`) and read its last ten runs, and it run
 failing over to backups on a usage or sign-in pause or when the runner leaves. A one-off that
 nobody eligible can run is `held`: it keeps its time and retries, rechecks every 10 minutes
 (`waitUntil`, never reported as missed) and runs as soon as someone opts in as a backup or takes
-over. A `partial` run (stopped part way after doing something outside) isn't retried.
+over. A `partial` run (stopped part way after it may have done something outside) isn't retried.
+`schedule update --at/--cron` changes the time in place; each run is settled against the timing it
+started with, so a run of the old time never removes or marks run a job that was moved meanwhile.
+Times are checked before they're saved: `--at` must be a real date and wall-clock time in its
+zone, and each cron field must be in range (minute 0-59, hour 0-23, day 1-31, month 1-12,
+weekday 0-7), ranges and lists included, with steps of at least 1.
 
 ## Memory, skills and reliability
 

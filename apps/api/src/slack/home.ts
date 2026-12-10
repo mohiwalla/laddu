@@ -51,14 +51,23 @@ import {
 import { listJobs, nextRun, removeJob, type Job } from "../scheduler"
 import { sessionKey } from "../sessions"
 import type { AgentSessions } from "./agent-sessions"
-import type { SlackAutomations } from "./automations"
+import {
+	ruleRevision,
+	type AutomationRule,
+	type SlackAutomations,
+} from "./automations"
 import { userFirstName } from "./context"
 import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
 import { noticeClicked, systemName, type Where } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
 import { canMaintain, runnerOf } from "./channel-sharing"
-import { manageJob, runnerCheck, visibleSharedJobs } from "./shared-schedules"
+import {
+	jobRevision,
+	manageJob,
+	runnerCheck,
+	visibleSharedJobs,
+} from "./shared-schedules"
 
 type WebClient = App["client"]
 type Block = types.KnownBlock
@@ -1010,8 +1019,13 @@ export async function sharedSection(
 			.slice(0, MAX_SHARED)
 			.flatMap(({ kind, item, channel, paused, what }) => {
 				const runner = runnerOf(item)
+				// Taking over or backing up approves what it runs now: bound to the version shown here.
+				const revision =
+					kind === "rule"
+						? ruleRevision(item as unknown as AutomationRule)
+						: jobRevision(item as Job)
 				const value = (operation: string) =>
-					`${operation}|${kind}|${item.id}`
+					`${operation}|${kind}|${item.id}${["takeover", "backup-on"].includes(operation) ? `|${revision}` : ""}`
 				// Slack wants each action_id unique within its block; the value says what to do.
 				const action = (operation: string) => `home_shared_${operation}`
 				const backup = item.backups?.includes(person.userId)
@@ -2159,11 +2173,14 @@ export function registerHome(app: App, given: Deps) {
 	const shared =
 		/^home_shared_(takeover|pause|resume|backup-on|backup-off|remove)$/
 	control(shared, async ({ person, client, value }) => {
-		const [operation, kind, id] = value.split("|") as [
+		const [operation, kind, id, revision] = value.split("|") as [
 			string,
 			string,
 			string,
+			string?,
 		]
+		// A page older than the instructions it showed is refused in the write, then redrawn.
+		const shown = revision ? { revision } : {}
 		try {
 			if (kind === "rule") {
 				const ruleOperation =
@@ -2176,6 +2193,7 @@ export function registerHome(app: App, given: Deps) {
 				await automations?.manage(person, {
 					operation: ruleOperation,
 					id,
+					...shown,
 					...(operation.startsWith("backup")
 						? { on: operation === "backup-on" }
 						: {}),
@@ -2189,6 +2207,7 @@ export function registerHome(app: App, given: Deps) {
 						operation: operation.startsWith("backup")
 							? "backup"
 							: operation,
+						...shown,
 						...(operation.startsWith("backup")
 							? { on: operation === "backup-on" }
 							: {}),

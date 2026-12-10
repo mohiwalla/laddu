@@ -2,8 +2,10 @@ import { beforeEach, expect, mock, test } from "bun:test"
 import {
 	addJob,
 	dueNow,
+	editJob,
 	settleRun,
 	teamJobs,
+	timingOf,
 	type Job,
 	type RunOutcome,
 } from "../scheduler"
@@ -730,4 +732,99 @@ test("a co-maintainer moves a shared task to a new time in place; it keeps its s
 	expect(once.cron).toBeUndefined()
 	expect(once.at).toBe("2099-01-01T03:30:00.000Z")
 	expect(once.shared).toBe(true)
+})
+
+test("moving a one-off to a new time while its old run is going keeps it for the new time", async () => {
+	const id = await sharedJob()
+	await manageJob(client, owner(), id, {
+		operation: "update",
+		at: "2099-01-01 09:00",
+	})
+	// The scheduler starts the run: it marks the minute and remembers the timing it ran for.
+	const started = timingOf(await stored(id))
+	await editJob(id, job => void (job!.lastRun = "2099-01-01T09:00"))
+	await manageJob(client, owner(), id, {
+		operation: "update",
+		at: "2099-02-01 09:00",
+	})
+	await settleRun(id, "done", undefined, started)
+	const moved = await stored(id)
+	expect(moved).toBeDefined()
+	expect(moved.at).toBe("2099-02-01T09:00:00.000Z")
+	expect(moved.lastRun).toBeUndefined()
+	expect(dueNow(moved, new Date("2099-02-01T09:00:30Z"))).toBe(true)
+	// The run itself still shows in its history.
+	expect(moved.runs?.at(-1)).toMatchObject({ outcome: "done" })
+
+	// A failed or held run of the old timing doesn't reschedule or drop it either.
+	const before = timingOf(await stored(id))
+	await manageJob(client, owner(), id, {
+		operation: "update",
+		cron: "0 9 * * 1-5",
+	})
+	await settleRun(id, "partial", undefined, before)
+	await settleRun(id, "held", undefined, before)
+	expect(await stored(id)).toMatchObject({ cron: "0 9 * * 1-5" })
+	expect((await stored(id)).waitUntil).toBeUndefined()
+	expect((await stored(id)).failures ?? 0).toBe(0)
+})
+
+test("a new time is checked against the calendar and cron ranges before it's saved", async () => {
+	const id = await sharedJob()
+	await expect(
+		manageJob(client, owner(), id, {
+			operation: "update",
+			at: "2099-02-31 09:00",
+		}),
+	).rejects.toThrow("YYYY-MM-DD HH:MM")
+	await expect(
+		manageJob(client, owner(), id, {
+			operation: "update",
+			cron: "0 25 * * *",
+		}),
+	).rejects.toThrow("Bad cron")
+	expect((await stored(id)).cron).toBe("0 9 * * 1-5")
+})
+
+test("Home's take-over and backup buttons only act on the version the page showed", async () => {
+	const id = await sharedJob()
+	const shown = jobRevision(await stored(id))
+	await manageJob(client, owner(), id, {
+		operation: "update",
+		task: "Email every lead our price list.",
+	})
+	await expect(
+		manageJob(client, piyush(), id, {
+			operation: "takeover",
+			revision: shown,
+		}),
+	).rejects.toThrow("changed since")
+	await expect(
+		manageJob(client, yash(), id, {
+			operation: "backup",
+			on: true,
+			revision: shown,
+		}),
+	).rejects.toThrow("changed since")
+	const after = await stored(id)
+	expect(runnerOf(after)).toBe("U_KAMAL")
+	expect(after.backups).toBeUndefined()
+	expect(after.approval?.approvedBy ?? ["U_KAMAL"]).not.toContain("U_PIYUSH")
+	// With the current version it works, and turning backup off needs no version.
+	await manageJob(client, piyush(), id, {
+		operation: "takeover",
+		revision: jobRevision(after),
+	})
+	expect(runnerOf(await stored(id))).toBe("U_PIYUSH")
+	await manageJob(client, yash(), id, {
+		operation: "backup",
+		on: true,
+		revision: jobRevision(await stored(id)),
+	})
+	await manageJob(client, yash(), id, {
+		operation: "backup",
+		on: false,
+		revision: shown,
+	})
+	expect((await stored(id)).backups).toBeUndefined()
 })

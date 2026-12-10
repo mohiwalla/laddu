@@ -181,7 +181,13 @@ test("each button in a shared item's row has its own action_id", async () => {
 	// Take over, Pause, Be a backup, History, Remove.
 	expect(ids).toHaveLength(5)
 	expect(new Set(ids).size).toBe(ids.length)
+	// Take over and Be a backup carry the version shown, so they can't approve a newer one.
+	const { ruleRevision } = await import("./automations")
+	const shown = ruleRevision(rule as never)
 	expect(rows[0]!.elements[0]).toMatchObject({
-		value: "takeover|rule|rule-1",
+		value: `takeover|rule|rule-1|${shown}`,
+	})
+	expect(rows[0]!.elements[2]).toMatchObject({
+		value: `backup-on|rule|rule-1|${shown}`,
 	})
 })

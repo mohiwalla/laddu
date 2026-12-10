@@ -1455,3 +1455,32 @@ test("a scheduled run reading a task's history isn't counted as doing something 
 		watching.stop()
 	}
 })
+
+test("a scheduled run's request that isn't a known read counts as outside, whatever it answered", async () => {
+	const { watchScheduled } = await import("../inflight")
+	const watching = watchScheduled(
+		sessionKey(caller.channel, caller.threadTs, caller.userId),
+	)
+	const send = (path: string, method: string, body?: unknown) =>
+		fetch(`${api.url}${path}`, {
+			method,
+			headers: {
+				"content-type": "application/json",
+				"x-laddu-caller": callerCredential({
+					...caller,
+					scheduled: true,
+				}),
+			},
+			...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		})
+	try {
+		// Reads leave it replayable.
+		await send("/slack/status", "GET")
+		expect(watching.actions).toEqual([])
+		// An endpoint the classifier has no rule for, even one that refused, doesn't.
+		await send("/ado/use", "POST", { organization: "contoso" })
+		expect(watching.actions).toEqual(["POST /ado/use"])
+	} finally {
+		watching.stop()
+	}
+})

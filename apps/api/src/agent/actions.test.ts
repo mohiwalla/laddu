@@ -3,6 +3,7 @@ import {
 	askedFor,
 	needsOk,
 	outsideAction,
+	changedOutside,
 	targetsOf,
 	type ApiRequest,
 } from "./actions"
@@ -537,5 +538,86 @@ describe("outsideAction", () => {
 				}),
 			),
 		).toBeNull()
+	})
+})
+
+describe("changedOutside", () => {
+	test("any request not known to only read counts, including endpoints the classifier doesn't list", () => {
+		expect(
+			changedOutside(
+				request({
+					action: "skills",
+					path: "/slack/skills/share",
+					body: { operation: "share" },
+				}),
+			),
+		).toBe("POST /slack/skills/share")
+		expect(
+			changedOutside(
+				request({
+					resource: "reports",
+					method: "DELETE",
+					path: "/reports/x",
+				}),
+			),
+		).toBe("DELETE /reports/x")
+		expect(
+			changedOutside(request({ action: "dm", body: { to: "<@U1>" } })),
+		).toBe("sent a Slack DM to <@U1>")
+		// A Slack method it doesn't know isn't assumed to only read.
+		expect(
+			changedOutside(
+				request({ action: "api", body: { method: "admin.newThing" } }),
+			),
+		).not.toBeNull()
+		expect(changedOutside(request({ action: "ask" }))).not.toBeNull()
+	})
+
+	test("known reads don't", () => {
+		expect(
+			changedOutside(request({ method: "GET", path: "/slack/status" })),
+		).toBeNull()
+		expect(
+			changedOutside(
+				request({
+					resource: "schedule",
+					action: "ab12cd34",
+					body: { operation: "history" },
+				}),
+			),
+		).toBeNull()
+		expect(
+			changedOutside(
+				request({
+					action: "api",
+					body: { method: "conversations.history" },
+					slackRead: true,
+				}),
+			),
+		).toBeNull()
+		expect(
+			changedOutside(
+				request({ action: "automate", body: { operation: "list" } }),
+			),
+		).toBeNull()
+		expect(
+			changedOutside(
+				request({
+					resource: "ms",
+					action: "request",
+					body: { method: "get", path: "me" },
+				}),
+			),
+		).toBeNull()
+		expect(
+			changedOutside(
+				request({
+					resource: "ado",
+					action: "git",
+					path: "/ado/git/x/_git/repo/git-upload-pack",
+				}),
+			),
+		).toBeNull()
+		expect(changedOutside(request({ action: "todo" }))).toBeNull()
 	})
 })

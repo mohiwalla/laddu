@@ -124,7 +124,10 @@ export function zonedToUtc(local: string, timezone: string): Date | null {
 		number,
 		number,
 	]
+	// Refuse dates that don't exist ("Feb 31") rather than letting them roll over.
+	if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59) return null
 	const wanted = Date.UTC(y, mo - 1, d, h, mi)
+	if (new Date(wanted).getUTCDate() !== d) return null
 	// Guess, see how far off the zone's wall clock is, correct; twice covers DST edges.
 	let guess = wanted
 	for (let i = 0; i < 2; i++) {
@@ -139,6 +142,18 @@ export function zonedToUtc(local: string, timezone: string): Date | null {
 				seen.minute,
 			)
 	}
+	// A wall-clock time the zone skips (a DST gap) doesn't come back as asked: refuse it too.
+	const seen = zoned(new Date(guess), timezone)
+	if (
+		Date.UTC(
+			seen.year,
+			seen.month - 1,
+			seen.day,
+			seen.hour,
+			seen.minute,
+		) !== wanted
+	)
+		return null
 	return new Date(guess)
 }
 
@@ -163,6 +178,32 @@ function fieldMatches(
 }
 
 const CRON_FIELD = /^(\*|\d+(-\d+)?)(\/\d+)?(,(\*|\d+(-\d+)?)(\/\d+)?)*$/
+/** Allowed values of each cron field: minute, hour, day of month, month, day of week (0 and 7 are Sunday). */
+const CRON_RANGES = [
+	["minute", 0, 59],
+	["hour", 0, 23],
+	["day of month", 1, 31],
+	["month", 1, 12],
+	["day of week", 0, 7],
+] as const
+
+/** Why one cron field's numbers fall outside its range, or null. */
+function rangeProblem(field: string, index: number): string | null {
+	const [name, min, max] = CRON_RANGES[index]!
+	for (const part of field.split(",")) {
+		const [range, step] = part.split("/") as [string, string?]
+		if (step !== undefined && Number(step) < 1)
+			return `${name} step must be at least 1`
+		if (range === "*") continue
+		const [from, to = from] = range.split("-").map(Number) as [
+			number,
+			number?,
+		]
+		if (from < min || to! > max || from > to!)
+			return `${name} must be in the range ${min}-${max} (got ${range})`
+	}
+	return null
+}
 
 /** Why a cron expression is refused, or null if it's fine. Minimum recurring interval: one minute. */
 export function cronProblem(cron: string): string | null {
@@ -171,6 +212,10 @@ export function cronProblem(cron: string): string | null {
 		return 'use five fields: "minute hour day-of-month month day-of-week"; minimum interval is one minute'
 	if (!fields.every(field => CRON_FIELD.test(field)))
 		return "only numbers, *, ranges (1-5), lists (1,3) and steps (*/2)"
+	for (const [index, field] of fields.entries()) {
+		const problem = rangeProblem(field, index)
+		if (problem) return problem
+	}
 	return null
 }
 
@@ -303,7 +348,8 @@ export function removeJob(
 
 /**
  * How a run went. "held": a shared task nobody eligible could run, kept for later. "partial": it
- * hit a usage or sign-in limit after already doing something outside, so it isn't run again.
+ * hit a usage or sign-in limit after it may have done something outside, so it isn't run again;
+ * "paused" means it's known to have done nothing yet.
  */
 export type RunOutcome = "done" | "failed" | "paused" | "held" | "partial"
 
@@ -327,8 +373,21 @@ export function dueNow(job: Job, now: Date): boolean | "missed" {
 	return now.getTime() >= at
 }
 
-/** Records how a run went: history, retries, and whether a one-off is done with. */
-export function settleRun(id: string, outcome: RunOutcome, runner?: string) {
+/** When a job runs, as one string: a run is settled against the timing it started with. */
+export const timingOf = (job: Pick<Job, "cron" | "at" | "timezone">) =>
+	JSON.stringify([job.cron ?? null, job.at ?? null, job.timezone])
+
+/**
+ * Records how a run went: history, retries, and whether a one-off is done with. `timing` is the
+ * job's timing when the run started (timingOf); if it was moved during the run, the run belongs to
+ * the old time, so it's only recorded: the job is neither removed nor marked run at its new time.
+ */
+export function settleRun(
+	id: string,
+	outcome: RunOutcome,
+	runner?: string,
+	timing?: string,
+) {
 	return change(all => {
 		const index = all.findIndex(job => job.id === id)
 		const current = all[index]
@@ -343,6 +402,7 @@ export function settleRun(id: string, outcome: RunOutcome, runner?: string) {
 					runner: runner ?? runnerOf(current),
 				},
 			].slice(-10)
+		if (timing !== undefined && timing !== timingOf(current)) return
 		if (outcome === "done") {
 			current.failures = 0
 			delete current.waitUntil
@@ -405,6 +465,7 @@ export function startScheduler(handlers: {
 			if (!due) continue
 
 			running.add(job.id)
+			const timing = timingOf(job)
 			await change(
 				all =>
 					void (
@@ -416,7 +477,12 @@ export function startScheduler(handlers: {
 				.run(job)
 				.catch((): RunOutcome => "failed")
 				.then(outcome =>
-					settleRun(job.id, outcome, handlers.ranAs?.(job.id)),
+					settleRun(
+						job.id,
+						outcome,
+						handlers.ranAs?.(job.id),
+						timing,
+					),
 				)
 				.finally(() => running.delete(job.id))
 		}
