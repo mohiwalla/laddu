@@ -46,6 +46,7 @@ import {
 	personState,
 	publish,
 	qualifiedName,
+	qualifiedNames,
 	react,
 	resolveNames,
 	revoke,
@@ -303,22 +304,24 @@ export async function resolveScope(
 	return { type: "person", userId: found.id }
 }
 
-/** The folder name recipients find it under. */
-async function qualifierFor(
-	client: WebClient,
-	publisher: string,
-	scope: Scope,
-): Promise<string> {
-	if (scope.type === "everyone") return "team"
-	if (scope.type === "channel") return scope.name
+/** The publisher's Slack handle (lowercase), or their ID when Slack can't say. */
+async function handleOf(client: WebClient, publisher: string): Promise<string> {
 	const { user } = await client.users
 		.info({ user: publisher })
 		.catch(() => ({ user: undefined }))
 	const handle = (user?.name ?? publisher)
 		.toLowerCase()
 		.replace(/[^a-z0-9._-]/g, "")
-	return `@${handle || publisher.toLowerCase()}`
+	return handle || publisher.toLowerCase()
 }
+
+/** Where recipients' agents are told it's from: `everyone`, the channel's name, or `@person`. */
+const qualifierFor = (scope: Scope, handle: string) =>
+	scope.type === "everyone"
+		? "everyone"
+		: scope.type === "channel"
+			? scope.name
+			: `@${handle}`
 
 // ---- the sender's card ----------------------------------------------------------------------
 
@@ -506,6 +509,7 @@ export async function prepareShare(
 		throw new ShareError(
 			`${name} is already shared with ${scopeLabel(scope)} and hasn't changed since (v${current.version}). Nothing to do.`,
 		)
+	const by = await handleOf(client, asker.userId)
 	const pending: PendingShare = {
 		id: crypto.randomUUID(),
 		teamId: asker.teamId,
@@ -517,7 +521,8 @@ export async function prepareShare(
 		kind: "skill",
 		name,
 		scope,
-		qualifier: await qualifierFor(client, asker.userId, scope),
+		qualifier: qualifierFor(scope, by),
+		by,
 		note,
 		files: files.map(file => file.path).sort(),
 		hash,
@@ -825,6 +830,7 @@ export async function approve(
 		name: pending.name,
 		scope: pending.scope,
 		qualifier: pending.qualifier,
+		...(pending.by ? { by: pending.by } : {}),
 		publisher: pending.userId,
 		hash: pending.hash,
 		note: pending.note,
@@ -1082,6 +1088,10 @@ export async function sharedSkillsSection(
 		own,
 	)
 	const hidden = new Set(shadowed.map(entry => entry.item.id))
+	const ownNames = new Set(own)
+	const names = qualifiedNames(forThem)
+	const nameOf = (item: SharedItem) =>
+		names.get(item.id) ?? qualifiedName(item)
 	const blocks: Block[] = []
 	if (forThem.length) {
 		blocks.push({
@@ -1124,9 +1134,11 @@ export async function sharedSkillsSection(
 			blocks.push({
 				type: "section",
 				text: md(
-					`*${escape(qualifiedName(item))}*  ·  from <@${item.publisher}> ${item.scope.type === "person" ? "(1:1)" : `in ${scopeLabel(item.scope)}`}  ·  ${status}` +
+					`*${escape(nameOf(item))}*  ·  from <@${item.publisher}> ${item.scope.type === "person" ? "(1:1)" : `in ${scopeLabel(item.scope)}`}  ·  ${status}` +
 						(hidden.has(item.id)
-							? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(qualifiedName(item))}.`
+							? ownNames.has(item.name)
+								? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
+								: `\n:warning:  Another shared *${escape(item.name)}* is used by name; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
 							: "") +
 						(item.note ? `\n${escape(clip(item.note, 160))}` : ""),
 				),

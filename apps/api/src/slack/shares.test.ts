@@ -88,11 +88,15 @@ function fakeClient(
 				channel: {
 					id: channel,
 					name:
-						channel === "CSALES" ? "sales" : channel.toLowerCase(),
+						{ CSALES: "sales", CTEAM: "team" }[channel] ??
+						channel.toLowerCase(),
 				},
 			}),
 			list: async () => ({
-				channels: [{ id: "CSALES", name: "sales" }],
+				channels: [
+					{ id: "CSALES", name: "sales" },
+					{ id: "CTEAM", name: "team" },
+				],
 			}),
 			open: async ({ users }: { users: string }) => ({
 				channel: { id: `D-${users}` },
@@ -301,17 +305,20 @@ test("share → sender card → Approve → recipient opts in → files appear r
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 	await actions.laddu_share_auto!(click(client, ASHIMA, store.offers[0]!.id))
 	expect(
-		await sharedFile(ASHIMA, "skills/sales/lead-research/SKILL.md").text(),
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).text(),
 	).toContain("Step one.")
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/scripts/find.py",
+			"skills/channel-csales-ukamal/lead-research/scripts/find.py",
 		).exists(),
 	).toBe(true)
 	const index = await sharedFile(ASHIMA, "index.json").json()
@@ -319,7 +326,7 @@ test("share → sender card → Approve → recipient opts in → files appear r
 		qualified: "sales/lead-research",
 		version: 1,
 		mode: "auto",
-		path: "/opt/laddu/shared/skills/sales/lead-research",
+		path: "/opt/laddu/shared/skills/channel-csales-ukamal/lead-research",
 	})
 
 	// Sharing it unchanged is refused; an update reaches her on its own, with a quiet note.
@@ -347,7 +354,10 @@ test("share → sender card → Approve → recipient opts in → files appear r
 	expect(JSON.stringify(note.blocks)).toContain("updated to v2")
 	expect(JSON.stringify(note.blocks)).toContain("laddu_share_unsub")
 	expect(
-		await sharedFile(ASHIMA, "skills/sales/lead-research/SKILL.md").text(),
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).text(),
 	).toContain("Step two.")
 
 	// Revoke: gone from her laddu at once.
@@ -359,7 +369,7 @@ test("share → sender card → Approve → recipient opts in → files appear r
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 	expect((await sharedFile(ASHIMA, "index.json").json()).items).toEqual([])
@@ -426,7 +436,7 @@ test("channel scope follows membership: joining offers it, leaving removes it", 
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(true)
 
@@ -439,7 +449,7 @@ test("channel scope follows membership: joining offers it, leaving removes it", 
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 
@@ -462,7 +472,7 @@ test("channel scope follows membership: joining offers it, leaving removes it", 
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(true)
 })
@@ -482,13 +492,13 @@ test("an admin's share to everyone is on by default, without cards", async () =>
 		expect(
 			await sharedFile(
 				user,
-				"skills/team/lead-research/SKILL.md",
+				"skills/everyone-uadmin/lead-research/SKILL.md",
 			).exists(),
 		).toBe(true)
 	expect(
 		await sharedFile(
 			OUTSIDER,
-			"skills/team/lead-research/SKILL.md",
+			"skills/everyone-uadmin/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 	// Switched off on their Home tab: gone.
@@ -496,10 +506,16 @@ test("an admin's share to everyone is on by default, without cards", async () =>
 		...click(client, ASHIMA, "off"),
 	})
 	expect(
-		await sharedFile(ASHIMA, "skills/team/lead-research/SKILL.md").exists(),
+		await sharedFile(
+			ASHIMA,
+			"skills/everyone-uadmin/lead-research/SKILL.md",
+		).exists(),
 	).toBe(false)
 	expect(
-		await sharedFile(KAMAL, "skills/team/lead-research/SKILL.md").exists(),
+		await sharedFile(
+			KAMAL,
+			"skills/everyone-uadmin/lead-research/SKILL.md",
+		).exists(),
 	).toBe(true)
 })
 
@@ -523,13 +539,14 @@ test("the container links shared skills under names still free; theirs always wi
 	const write = (path: string, text: string) =>
 		Bun.write(`${root}/${path}`, text, { createPath: true })
 	await write("codex/skills/notes/SKILL.md", "mine")
-	for (const [qualifier, name] of [
-		["team", "lead-research", undefined],
-		["sales", "lead-research", "CSALES"],
-		["ops", "lead-research", "COPS"],
-		["team", "notes", undefined],
+	// One folder per share, as agent/shared.ts lays them out.
+	for (const [folder, name, text] of [
+		["everyone-uadmin", "lead-research", "everyone"],
+		["channel-csales-uashima", "lead-research", "sales"],
+		["channel-cops-uashima", "lead-research", "ops"],
+		["everyone-uadmin", "notes", "everyone"],
 	] as const)
-		await write(`shared/skills/${qualifier}/${name}/SKILL.md`, qualifier)
+		await write(`shared/skills/${folder}/${name}/SKILL.md`, text)
 	await write(
 		"shared/index.json",
 		JSON.stringify({
@@ -537,34 +554,34 @@ test("the container links shared skills under names still free; theirs always wi
 				{
 					kind: "skill",
 					name: "lead-research",
-					qualifier: "team",
-					path: `${shared}/skills/team/lead-research`,
+					qualifier: "everyone",
+					path: `${shared}/skills/everyone-uadmin/lead-research`,
 				},
 				{
 					kind: "skill",
 					name: "lead-research",
 					qualifier: "sales",
 					channel: "CSALES",
-					path: `${shared}/skills/sales/lead-research`,
+					path: `${shared}/skills/channel-csales-uashima/lead-research`,
 				},
 				{
 					kind: "skill",
 					name: "lead-research",
 					qualifier: "ops",
 					channel: "COPS",
-					path: `${shared}/skills/ops/lead-research`,
+					path: `${shared}/skills/channel-cops-uashima/lead-research`,
 				},
 				{
 					kind: "skill",
 					name: "notes",
-					qualifier: "team",
-					path: `${shared}/skills/team/notes`,
+					qualifier: "everyone",
+					path: `${shared}/skills/everyone-uadmin/notes`,
 				},
 			],
 		}),
 	)
-	const run = (dest: string, channel: string) =>
-		Bun.$`python3 ${import.meta.dir}/../../runtime/share link-skills ${dest}`
+	const run = (dest: string, channel: string, flat = false) =>
+		Bun.$`python3 ${import.meta.dir}/../../runtime/share link-skills ${dest} ${flat ? ["--flat"] : []}`
 			.env({
 				...Bun.env,
 				LADDU_SHARED_DIR: shared,
@@ -582,6 +599,15 @@ test("the container links shared skills under names still free; theirs always wi
 	// In another channel, that channel's version is the one used.
 	await run(`${root}/links`, "COPS")
 	expect(await Bun.file(`${root}/links/lead-research/SKILL.md`).text()).toBe(
+		"ops",
+	)
+	// Claude Code and Antigravity link into one flat folder next to their own skills.
+	await Bun.$`mkdir -p ${root}/flat`.quiet()
+	await run(`${root}/flat`, "COPS", true)
+	expect(
+		(await Bun.$`ls ${root}/flat`.text()).split("\n").filter(Boolean),
+	).toEqual(["lead-research"])
+	expect(await Bun.file(`${root}/flat/lead-research/SKILL.md`).text()).toBe(
 		"ops",
 	)
 	await Bun.$`rm -rf ${root}`.quiet()
@@ -640,7 +666,7 @@ async function sharedIntoSales(
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(true)
 }
@@ -729,7 +755,7 @@ test("someone who left the channel can't View or re-add it, and a missed leave i
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 })
@@ -745,7 +771,7 @@ test("startup reconciles everyone's shared files against live membership", async
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 })
@@ -765,7 +791,7 @@ test("revoking an Everyone share removes every copy even when the Slack director
 		expect(
 			await sharedFile(
 				user,
-				"skills/team/lead-research/SKILL.md",
+				"skills/everyone-uadmin/lead-research/SKILL.md",
 			).exists(),
 		).toBe(true)
 	slack.usersFail = true
@@ -783,7 +809,7 @@ test("revoking an Everyone share removes every copy even when the Slack director
 		expect(
 			await sharedFile(
 				user,
-				"skills/team/lead-research/SKILL.md",
+				"skills/everyone-uadmin/lead-research/SKILL.md",
 			).exists(),
 		).toBe(false)
 })
@@ -813,7 +839,7 @@ test("a revoke that couldn't remove every copy says so, and the cleanup is retri
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(true)
 	// Kept across a restart, then retried.
@@ -822,7 +848,7 @@ test("a revoke that couldn't remove every copy says so, and the cleanup is retri
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 	expect(
@@ -852,7 +878,7 @@ test("a damaged shares.json loads without its bad records, and startup clears th
 	expect(
 		await sharedFile(
 			ASHIMA,
-			"skills/sales/lead-research/SKILL.md",
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
 	expect((await sharedFile(ASHIMA, "index.json").json()).items).toEqual([])
@@ -960,4 +986,165 @@ test("skills export refuses a skill whose folder is a link (e.g. to a skill shar
 		expect(result.stderr.toString()).toContain("link")
 	}
 	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+// ---- one folder per share ---------------------------------------------------------------------
+
+const indexOf = async (userId: string) =>
+	(
+		(await sharedFile(userId, "index.json").json()) as {
+			items: { qualified: string; path: string; name: string }[]
+		}
+	).items
+
+test("a skill shared into #team and one shared with Everyone don't land on the same path", async () => {
+	const { client } = fakeClient({ CTEAM: [ADMIN, ASHIMA] })
+	const { actions } = register(client)
+	skill = "---\nname: lead-research\n---\nFrom #team.\n"
+	await api(client, caller(ADMIN, "D1"), "skill", {
+		name: "lead-research",
+		to: "#team",
+	})
+	await actions.laddu_share_approve!(
+		click(client, ADMIN, (await shares()).pending[0]!.id),
+	)
+	await actions.laddu_share_auto!(
+		click(client, ASHIMA, (await shares()).offers[0]!.id),
+	)
+	skill = "---\nname: lead-research\n---\nFor everyone.\n"
+	await api(client, caller(ADMIN, "D1"), "skill", {
+		name: "lead-research",
+		to: "everyone",
+	})
+	await actions.laddu_share_approve!(
+		click(client, ADMIN, (await shares()).pending[0]!.id),
+	)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-cteam-uadmin/lead-research/SKILL.md",
+		).text(),
+	).toContain("From #team.")
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/everyone-uadmin/lead-research/SKILL.md",
+		).text(),
+	).toContain("For everyone.")
+	const items = await indexOf(ASHIMA)
+	expect(items.map(item => item.qualified).sort()).toEqual([
+		"everyone/lead-research",
+		"team/lead-research",
+	])
+	expect(new Set(items.map(item => item.path)).size).toBe(2)
+	// Each index path is where the files are (as the container sees them).
+	for (const item of items)
+		expect(
+			await sharedFile(
+				ASHIMA,
+				`${item.path.replace("/opt/laddu/shared/", "")}/SKILL.md`,
+			).exists(),
+		).toBe(true)
+	// Revoking one leaves the other in place.
+	await api(client, caller(ADMIN, "D1"), "revoke", {
+		kind: "skill",
+		name: "lead-research",
+		to: "everyone",
+	})
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-cteam-uadmin/lead-research/SKILL.md",
+		).exists(),
+	).toBe(true)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/everyone-uadmin/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+})
+
+test("two people sharing a skill of the same name into one channel each keep theirs, named by publisher", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA, ADMIN] })
+	const { actions } = register(client)
+	for (const [publisher, text] of [
+		[KAMAL, "Kamal's way."],
+		[ASHIMA, "Ashima's way."],
+	] as const) {
+		skill = `---\nname: lead-research\n---\n${text}\n`
+		await api(client, caller(publisher), "skill", {
+			name: "lead-research",
+			to: "#sales",
+		})
+		await actions.laddu_share_approve!(
+			click(client, publisher, (await shares()).pending[0]!.id),
+		)
+	}
+	for (const offer of (await shares()).offers.filter(
+		offer => offer.userId === ADMIN,
+	))
+		await actions.laddu_share_auto!(click(client, ADMIN, offer.id))
+	expect(
+		await sharedFile(
+			ADMIN,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).text(),
+	).toContain("Kamal's way.")
+	expect(
+		await sharedFile(
+			ADMIN,
+			"skills/channel-csales-uashima/lead-research/SKILL.md",
+		).text(),
+	).toContain("Ashima's way.")
+	expect((await indexOf(ADMIN)).map(item => item.qualified).sort()).toEqual([
+		"sales/lead-research (@ashima)",
+		"sales/lead-research (@kamal)",
+	])
+	// The Home tab tells them apart too, and flags the one not used by name.
+	const home = JSON.stringify(
+		await sharedSkillsSection(client, { teamId: team, userId: ADMIN }, []),
+	)
+	expect(home).toContain("sales/lead-research (@kamal)")
+	expect(home).toContain("sales/lead-research (@ashima)")
+	expect(home).toContain("Another shared *lead-research* is used by name")
+	expect(home).not.toContain("You have your own")
+	// Someone who has only one of them sees the plain name.
+	await actions.laddu_share_auto!(
+		click(
+			client,
+			KAMAL,
+			(await shares()).offers.find(offer => offer.userId === KAMAL)!.id,
+		),
+	)
+	expect((await indexOf(KAMAL)).map(item => item.qualified)).toEqual([
+		"sales/lead-research",
+	])
+})
+
+test("startup moves folders laid out the old way (by channel name) to one folder per share", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	// As an older bot left it: skills/<channel name>/<skill>, with its fingerprint.
+	const dir = personDir(team, ASHIMA)
+	await Bun.$`rm -rf ${dir}/skills`.quiet()
+	await Bun.write(`${dir}/skills/sales/lead-research/SKILL.md`, "old", {
+		createPath: true,
+	})
+	const store = await shares()
+	store.mounts[`${team}-${ASHIMA}`]!.sig = "from-the-old-layout"
+	await reconcileAll(client)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/sales/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).text(),
+	).toContain("Step one.")
 })

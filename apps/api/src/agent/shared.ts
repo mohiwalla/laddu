@@ -6,11 +6,15 @@
  * change what it was given, and removing a folder takes it away from the container at once.
  *
  *   /opt/laddu/shared/index.json                      what's there, for `share list` and the wrappers
- *   /opt/laddu/shared/skills/<qualifier>/<name>/…     a shared skill (qualifier: team, a channel, @person)
+ *   /opt/laddu/shared/skills/<share>/<name>/…         a shared skill; <share>: everyone-<publisher>,
+ *                                                     channel-<id>-<publisher> or person-<publisher>,
+ *                                                     one folder per share, so a #team share and an
+ *                                                     Everyone share (or two people's shares of one
+ *                                                     name in a channel) never land on one path
  */
 import { paths } from "../config"
-import type { Active } from "../shares"
-import { qualifiedName, scopeLabel } from "../shares"
+import type { Active, SharedItem } from "../shares"
+import { qualifiedName, qualifiedNames, scopeLabel } from "../shares"
 
 export const SHARED_MOUNT = "/opt/laddu/shared"
 
@@ -174,11 +178,29 @@ export type IndexEntry = {
 	path: string
 }
 
-export function indexEntry({ item, version, mode }: Active): IndexEntry {
+/**
+ * The folder a shared item is under: its share's own, from IDs only (never a channel's or
+ * person's display name), so two items of one name never land on one path.
+ */
+export function folderOf(
+	item: Pick<SharedItem, "scope" | "publisher">,
+): string {
+	const publisher = slug(item.publisher)
+	return item.scope.type === "everyone"
+		? `everyone-${publisher}`
+		: item.scope.type === "channel"
+			? `channel-${slug(item.scope.channelId)}-${publisher}`
+			: `person-${publisher}`
+}
+
+export function indexEntry(
+	{ item, version, mode }: Active,
+	qualified = qualifiedName(item),
+): IndexEntry {
 	return {
 		kind: item.kind,
 		name: item.name,
-		qualified: qualifiedName(item),
+		qualified,
 		qualifier: item.qualifier,
 		scope:
 			item.scope.type === "person" ? "you (1:1)" : scopeLabel(item.scope),
@@ -189,8 +211,14 @@ export function indexEntry({ item, version, mode }: Active): IndexEntry {
 		version,
 		mode,
 		note: item.note,
-		path: `${SHARED_MOUNT}/${item.kind}s/${item.qualifier}/${item.name}`,
+		path: `${SHARED_MOUNT}/${item.kind}s/${folderOf(item)}/${item.name}`,
 	}
+}
+
+/** index.json's entries for one person: each named so they can tell same-named ones apart. */
+export function indexEntries(active: Active[]): IndexEntry[] {
+	const names = qualifiedNames(active.map(entry => entry.item))
+	return active.map(entry => indexEntry(entry, names.get(entry.item.id)))
 }
 
 /** Every person folder on disk, by its folder name (`<team>-<user>`, lowercased). */
@@ -214,7 +242,7 @@ export async function clearPersonDir(name: string) {
 /** Fingerprint of what a folder would hold, so an unchanged one isn't rewritten each turn. */
 export const layoutSig = (active: Active[]) =>
 	new Bun.CryptoHasher("sha256")
-		.update(JSON.stringify(active.map(indexEntry)))
+		.update(JSON.stringify(indexEntries(active)))
 		.digest("hex")
 		.slice(0, 16)
 
@@ -261,7 +289,7 @@ export function materialise(
 			for (const { item, version } of skills) {
 				const source = contentDir(item.id, version)
 				if (!(await Bun.file(`${source}/SKILL.md`).exists())) continue
-				const target = `${temp}/${item.qualifier}/${item.name}`
+				const target = `${temp}/${folderOf(item)}/${item.name}`
 				await Bun.$`mkdir -p ${target}`.quiet()
 				await Bun.$`cp -R ${`${source}/.`} ${target}`.quiet()
 			}
@@ -274,7 +302,7 @@ export function materialise(
 			const index = `${dir}/.index-${crypto.randomUUID()}.json`
 			await Bun.write(
 				index,
-				JSON.stringify({ items: active.map(indexEntry) }, null, 2),
+				JSON.stringify({ items: indexEntries(active) }, null, 2),
 			)
 			await Bun.$`chmod 644 ${index}`.quiet()
 			await Bun.$`mv -f ${index} ${`${dir}/index.json`}`.quiet()

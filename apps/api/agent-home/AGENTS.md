@@ -419,12 +419,13 @@ description; when a task matches one, read its `SKILL.md` in full and follow it.
 
 ### Sharing skills
 
-- Skills others shared with this person are read-only in `/opt/laddu/shared/skills/<from>/<name>`
-  (`<from>`: `team` for everyone, a channel's name, or `@person`), and you're shown them like
-  your own. Their own skill always wins on a name clash; the shared one is still there by its
-  qualified name `<from>/<name>`: read its `SKILL.md` at that path when they mean that one. Of two
-  shared ones with the same name, the one shared into the current channel wins. `share list`
-  shows what's shared with them and by them.
+- Skills others shared with this person are read-only under `/opt/laddu/shared/skills/`, one
+  folder per share, and you're shown them like your own. Each has a qualified name
+  `<from>/<name>` (`<from>`: `everyone`, a channel's name, or `@person`; with `(@publisher)` added
+  when two people shared the same name there). Their own skill always wins on a name clash; the
+  shared one is still there: `share list` gives its path, so read its `SKILL.md` there when they
+  mean that one. Of two shared ones with the same name, the one shared into the current channel
+  wins. `share list` shows what's shared with them and by them.
 - When they ask you to share a skill, run
   `share skill <name> --to @person|#channel|everyone --note "what it's for"` (everyone is for
   admins). It shows them a card with exactly what's shared and with whom; nothing is shared until

@@ -559,11 +559,17 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   there (or adds it, if they'd accepted auto-sync), `member_left_channel` removes it. Each person's
   accepted items are laid out in `.data/shares/people/<team>-<user>/` (`agent/shared.ts`), built
   aside and swapped in, and bind-mounted read-only at `/opt/laddu/shared`, so the agent can't change
-  them and a revoke takes them away at once. Before every turn the wrappers run `share link-skills`,
-  which links shared skills (`/opt/laddu/shared/skills/<team|channel|@person>/<name>`) in for each
-  agent under names still free: personal, built-in and team skills always win; of shared ones,
-  the current channel's, then 1:1, other channels, Everyone. A shadowed one stays reachable by
-  its path and is flagged on the Home tab, which also shows each shared skill's source, scope,
+  them and a revoke takes them away at once. Each share has its own folder, named from IDs only
+  (`skills/everyone-<publisher>/`, `skills/channel-<id>-<publisher>/`, `skills/person-<publisher>/`;
+  `folderOf`), so a `#team` share and an Everyone share, or two people's same-named shares in one
+  channel, never land on one path; startup reconciliation rewrites any folder still in an older
+  layout. The agent and the Home tab name them `<everyone|channel|@person>/<name>`, adding the
+  publisher (`sales/lead-research (@kamal)`) only when two shares a person sees would read the
+  same (`qualifiedNames`). Before every turn the wrappers run `share link-skills`, which links
+  shared skills in for each agent (by `index.json`'s paths) under names still free: personal,
+  built-in and team skills always win; of shared ones, the current channel's, then 1:1, other
+  channels, Everyone. A shadowed one stays reachable by its path and is flagged on the Home tab
+  (yours, or another shared one, is used by name), which also shows each shared skill's source, scope,
   version and sync mode (View, Pin, Auto-sync, Unsubscribe) and what the person shared (Stop
   sharing). Rules that keep this honest:
   - **Approve rechecks.** Approve checks again, live, that the publisher may still share it (still

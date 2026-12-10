@@ -11,9 +11,10 @@ share again reach them on their own.
   share revoke skill NAME [--to TARGET]
                        stops sharing it; it's removed from everyone's laddu at once
 
-Skills shared with them are read-only, in /opt/laddu/shared/skills/<from>/<name> (<from>: team,
-a channel's name, or @person). Their own skills always win on a name clash: the shared one is still
-there at that path, by its qualified name <from>/<name>.
+Skills shared with them are read-only, one folder per share under /opt/laddu/shared/skills, and
+named <from>/<name> (<from>: everyone, a channel's name, or @person; plus (@publisher) when two
+people shared the same name there). Their own skills always win on a name clash: the shared one is
+still there, at the path `share list` gives.
 
 For the wrappers (not for you to use): share link-skills DEST [--flat]
 """

@@ -5,12 +5,14 @@ import {
 	emptyStore,
 	holders,
 	publish,
+	qualifiedNames,
 	react,
 	resolveNames,
 	resetShares,
 	revoke,
 	saveShares,
 	shares,
+	validStore,
 	versionsInUse,
 	type Scope,
 	type Store,
@@ -39,7 +41,7 @@ function share(
 			scope.type === "channel"
 				? scope.name
 				: scope.type === "everyone"
-					? "team"
+					? "everyone"
 					: "@kamal",
 		publisher,
 		hash,
@@ -192,4 +194,46 @@ test("the store survives a restart", async () => {
 	expect(again.items.map(entry => entry.name)).toEqual(["lead-research"])
 	expect(activeFor(again, ashima, everyoneIn)).toHaveLength(1)
 	await resetShares(true)
+})
+
+test("shared names stay readable and tell same-named shares apart only when they clash", () => {
+	const store = emptyStore()
+	const team: Scope = { type: "channel", channelId: "CTEAM", name: "team" }
+	const fromKamal = share(store, "lead-research", channel).item
+	const fromAshima = share(
+		store,
+		"lead-research",
+		channel,
+		"h1",
+		ashima.userId,
+	).item
+	fromAshima.by = "ashima"
+	const inTeam = share(store, "lead-research", team).item
+	const forAll = share(store, "lead-research", { type: "everyone" }).item
+	const names = qualifiedNames([fromKamal, fromAshima, inTeam, forAll])
+	expect(names.get(fromKamal.id)).toBe("sales/lead-research (@ukamal)")
+	expect(names.get(fromAshima.id)).toBe("sales/lead-research (@ashima)")
+	expect(names.get(inTeam.id)).toBe("team/lead-research")
+	expect(names.get(forAll.id)).toBe("everyone/lead-research")
+	expect(qualifiedNames([fromKamal]).get(fromKamal.id)).toBe(
+		"sales/lead-research",
+	)
+	// A renamed channel's old name taken by another: the channel's ID settles it.
+	const renamed = share(store, "lead-research", {
+		type: "channel",
+		channelId: "CSALES2",
+		name: "sales",
+	}).item
+	expect(new Set(qualifiedNames([fromKamal, renamed]).values()).size).toBe(2)
+})
+
+test("an Everyone share saved under the old `team` name reads back as `everyone`", () => {
+	const store = emptyStore()
+	const { item } = share(store, "lead-research", { type: "everyone" })
+	const saved = JSON.parse(JSON.stringify(store))
+	saved.items[0].qualifier = "team"
+	expect(validStore(saved).items[0]).toMatchObject({
+		id: item.id,
+		qualifier: "everyone",
+	})
 })

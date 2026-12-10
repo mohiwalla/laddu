@@ -25,9 +25,14 @@ export type SharedItem = {
 	/** The skill's folder name (or a key's NAME). */
 	name: string
 	scope: Scope
-	/** Folder it's filed under for recipients: `team`, the channel's name, or `@<publisher>`. */
+	/**
+	 * How recipients' agents name where it's from: `everyone`, the channel's name, or
+	 * `@<publisher>`. Display only: files live in one folder per share (agent/shared.ts `folderOf`).
+	 */
 	qualifier: string
 	publisher: string
+	/** The publisher's Slack handle when it was shared, to tell two people's same-named shares apart. */
+	by?: string
 	version: number
 	/** Content hash of the current version, so sharing it unchanged is a no-op. */
 	hash: string
@@ -65,6 +70,7 @@ export type PendingShare = {
 	name: string
 	scope: Scope
 	qualifier: string
+	by?: string
 	note: string
 	files: string[]
 	hash: string
@@ -145,6 +151,40 @@ export const scopeLabel = (scope: Scope) =>
 /** `sales-navigator/lead-research`: how the agent and the Home tab name a shared item. */
 export const qualifiedName = (item: Pick<SharedItem, "qualifier" | "name">) =>
 	`${item.qualifier}/${item.name}`
+
+type Named = Pick<
+	SharedItem,
+	"id" | "qualifier" | "name" | "publisher" | "by" | "scope"
+>
+
+/**
+ * Names for the items one person sees, by item ID: `sales/lead-research`, plus who shared it
+ * (`sales/lead-research (@kamal)`) when two people shared the same name there, plus the channel's
+ * ID in the rare case that still clashes (a renamed channel's old name reused).
+ */
+export function qualifiedNames(items: Named[]): Map<string, string> {
+	const who = (item: Named) => `@${item.by || item.publisher.toLowerCase()}`
+	const steps = [
+		(item: Named) => qualifiedName(item),
+		(item: Named) => `${qualifiedName(item)} (${who(item)})`,
+		(item: Named) =>
+			`${qualifiedName(item)} (${who(item)}${item.scope.type === "channel" ? `, ${item.scope.channelId}` : ""})`,
+	]
+	const names = new Map<string, string>()
+	let left = items
+	for (const [index, step] of steps.entries()) {
+		const counts = new Map<string, number>()
+		for (const item of left)
+			counts.set(step(item), (counts.get(step(item)) ?? 0) + 1)
+		const last = index === steps.length - 1
+		left = left.filter(item => {
+			if (counts.get(step(item))! > 1 && !last) return true
+			names.set(item.id, step(item))
+			return false
+		})
+	}
+	return names
+}
 
 export const emptyStore = (): Store => ({
 	items: [],
@@ -441,8 +481,12 @@ function isScope(value: unknown): value is Scope {
 	)
 }
 
+const isOptionalString = (value: unknown) =>
+	value === undefined || isString(value)
+
 const isItem = (value: unknown): value is SharedItem =>
 	isRecord(value) &&
+	isOptionalString(value.by) &&
 	[value.id, value.teamId, value.name, value.qualifier, value.publisher]
 		.concat([value.hash, value.note])
 		.every(isString) &&
@@ -468,6 +512,7 @@ const isPerson = (value: unknown): value is PersonShares =>
 
 const isPending = (value: unknown): value is PendingShare =>
 	isRecord(value) &&
+	isOptionalString(value.by) &&
 	[value.id, value.teamId, value.userId, value.channel, value.threadTs]
 		.concat([value.ts, value.name, value.qualifier, value.note, value.hash])
 		.every(isString) &&
@@ -542,6 +587,10 @@ export function validStore(saved: unknown): Store {
 	store.offers = keep("offers", saved.offers, isOffer)
 	store.people = keepAll("people", saved.people, isPerson)
 	store.mounts = keepAll("mounts", saved.mounts, isMount)
+	// Everyone shares used to be filed under `team`, the same as a #team channel's.
+	for (const entry of [...store.items, ...store.pending])
+		if (entry.scope.type === "everyone" && entry.qualifier === "team")
+			entry.qualifier = "everyone"
 	if (dropped.length)
 		console.warn(
 			`[shares] dropped invalid records from shares.json: ${dropped.join(", ")}`,
