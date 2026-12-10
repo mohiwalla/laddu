@@ -11,8 +11,10 @@
  *                                                     one folder per share, so a #team share and an
  *                                                     Everyone share (or two people's shares of one
  *                                                     name in a channel) never land on one path
+ *   /opt/laddu/shared/keys/<share>/<NAME>             a shared key's value (never bundled with a skill)
  */
 import { paths } from "../config"
+import { writePrivate } from "../files"
 import type { Active, SharedItem } from "../shares"
 import { qualifiedName, qualifiedNames, scopeLabel } from "../shares"
 
@@ -55,6 +57,23 @@ export function filesProblem(files: ExportedFile[]): string | null {
 	if (bytes > MAX_BYTES)
 		return `It's over ${MAX_BYTES / 1024 / 1024} MB; share a smaller skill.`
 	return null
+}
+
+/**
+ * Fingerprint of a key's value, to tell an unchanged re-share: keyed with a secret only this host
+ * has, so the stored fingerprint says nothing about the value.
+ */
+export async function secretHashAsync(data: string): Promise<string> {
+	const file = Bun.file(`${root()}/secret`)
+	if (!(await file.exists())) {
+		await ensureRoot()
+		await writePrivate(
+			`${root()}/secret`,
+			crypto.randomUUID() + crypto.randomUUID(),
+		)
+	}
+	const hasher = new Bun.CryptoHasher("sha256", await file.text())
+	return hasher.update(data).digest("hex").slice(0, 16)
 }
 
 /** Content hash of a skill's files, independent of their order. */
@@ -298,22 +317,36 @@ export function materialise(
 		.catch(() => {})
 		.then(async () => {
 			const dir = await ensurePersonDir(teamId, userId)
-			const skills = active.filter(entry => entry.item.kind === "skill")
-			const temp = `${dir}/.skills-${crypto.randomUUID()}`
-			await Bun.$`mkdir -p ${temp}`.quiet()
-			for (const { item, version } of skills) {
-				const source = contentDir(item.id, version)
-				if (!(await Bun.file(`${source}/SKILL.md`).exists())) continue
-				const target = `${temp}/${folderOf(item)}/${item.name}`
-				await Bun.$`mkdir -p ${target}`.quiet()
-				await Bun.$`cp -R ${`${source}/.`} ${target}`.quiet()
+			for (const kind of ["skill", "key"] as const) {
+				const temp = `${dir}/.${kind}s-${crypto.randomUUID()}`
+				await Bun.$`mkdir -p ${temp}`.quiet()
+				for (const { item, version } of active) {
+					if (item.kind !== kind) continue
+					const source = contentDir(item.id, version)
+					if (kind === "key") {
+						const value = Bun.file(`${source}/value`)
+						if (!(await value.exists())) continue
+						await Bun.write(
+							`${temp}/${folderOf(item)}/${item.name}`,
+							value,
+							{ createPath: true },
+						)
+						continue
+					}
+					if (!(await Bun.file(`${source}/SKILL.md`).exists()))
+						continue
+					const target = `${temp}/${folderOf(item)}/${item.name}`
+					await Bun.$`mkdir -p ${target}`.quiet()
+					await Bun.$`cp -R ${`${source}/.`} ${target}`.quiet()
+				}
+				// Readable by the container's user whatever its ID; nobody there can change it
+				// (read-only mount). The host side stays private: .data/shares is the bot's alone.
+				await Bun.$`chmod -R u+rwX,go+rX,go-w ${temp}`.quiet()
+				const old = `${dir}/.${kind}s-old-${crypto.randomUUID()}`
+				await Bun.$`mv ${`${dir}/${kind}s`} ${old}`.quiet().nothrow()
+				await Bun.$`mv ${temp} ${`${dir}/${kind}s`}`.quiet()
+				await Bun.$`rm -rf ${old}`.quiet().nothrow()
 			}
-			// Readable by the container's user whatever its ID; nobody there can change it (read-only mount).
-			await Bun.$`chmod -R u+rwX,go+rX,go-w ${temp}`.quiet()
-			const old = `${dir}/.skills-old-${crypto.randomUUID()}`
-			await Bun.$`mv ${`${dir}/skills`} ${old}`.quiet().nothrow()
-			await Bun.$`mv ${temp} ${`${dir}/skills`}`.quiet()
-			await Bun.$`rm -rf ${old}`.quiet().nothrow()
 			const index = `${dir}/.index-${crypto.randomUUID()}.json`
 			await Bun.write(
 				index,

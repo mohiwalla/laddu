@@ -91,7 +91,8 @@ apps/
                        recipient's choice (auto-sync, pinned, off), open cards
       agent/shared.ts  shared items as files: versions on the host, each person's accepted ones
                        mounted read-only at /opt/laddu/shared
-      slack/shares.ts  sharing in Slack: the sender's and recipients' cards, membership, Home tab
+      slack/shares.ts  sharing skills and keys in Slack: the sender's and recipients' cards,
+                       membership, Home tab
       slack/keys.ts     keys people give laddu through a private Slack form (Home tab, or laddu's
                        `connections key request`), saved in their own container, never in chat
       slack/continuations.ts pending sign-in continuations (15 min TTL, cancelled on Stop) so
@@ -109,7 +110,7 @@ apps/
                        `skills` (the Home tab's view of personal skills), `recall` (search past conversations), `schedule` (scheduled tasks),
                        `ado` (Azure DevOps), `code` (Azure Repos / CodeCommit coding tasks), `connections` (the person's keys,
                        their own MCP servers and accounts signed in on the container; the Home tab lists them),
-                       `ms` (Microsoft 365), `share` (sharing skills), `slack` (Slack Free tools and event rules), `desktop` (laddu's computer:
+                       `ms` (Microsoft 365), `share` (sharing skills and keys), `slack` (Slack Free tools and event rules), `desktop` (laddu's computer:
                        starts it, and serves Codex the tools that drive it, over MCP; with
                        `desktop-agent.py`, the person's own computers over SSH), `tailnet`
                        (the container on the person's Tailscale network)
@@ -600,6 +601,19 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
     knows about.
   - **Only their own skills.** `skills export` refuses a skill whose folder is a link or resolves
     outside `$CODEX_HOME/skills` (such as one shared with them), so it can't be republished as theirs.
+- **Sharing keys.** Keys use the same store, scopes and cards (`share key NAME --to … --note …`,
+  or Share a key… under Settings → Keys & tools; a note is required). The bot reads the value
+  from the publisher's container (`connections key export`) only once they approve, keeps it
+  under `.data/shares/content/` (the `.data/shares` folder is private to the bot's user) and
+  never posts or logs it; the store holds only a fingerprint keyed with a host secret. The sender
+  card warns that recipients' agents can read the value until it's revoked. Recipients get the
+  file read-only at `/opt/laddu/shared/keys/<team|channel|@person>/NAME`, never inside a skill;
+  their own `~/.laddu/keys/NAME` is never touched. Before every turn `share link-keys` decides
+  what `$NAME` is: the key shared into the current channel wins over theirs, theirs wins
+  elsewhere, a lone shared key is used when they have none, and several leave it unset so laddu
+  asks once. `connections key list` shows each with where it's from and what it's for. Stopping
+  a share removes it from every container at once and DMs the publisher to rotate it upstream;
+  a turn already running keeps what it had in its environment until it ends.
 - **Duplicate events.** Slack can redeliver an event (e.g. after a socket reconnect); each message
   is answered once (in-memory, 10 minutes).
 - **Failures.** `agent/errors.ts` sorts them: usage limit (message with the reset time; Codex

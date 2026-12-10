@@ -9,6 +9,7 @@
 # among them, if they'd rather pay per use than sign in), and their own MCP servers are linked
 # from ~/.laddu/agy-mcp.json (written by `connections`) into ~/.gemini/config/mcp_config.json.
 # The process is named agy[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
+# Keys shared with them are exported as in scripts/codex-docker.sh (`share link-keys`).
 exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
   config="$HOME/.gemini" &&
   mkdir -p "$config/config/skills" "$config/antigravity-cli" "$CODEX_HOME/skills" "$HOME/.laddu" &&
@@ -25,6 +26,10 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     done
   done &&
   for key in "$HOME"/.laddu/keys/*; do
+    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+  done &&
+  { /opt/laddu/runtime/bin/share link-keys "$HOME/.laddu/shared-env" || true; } &&
+  for key in "$HOME"/.laddu/shared-env/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
   { /opt/laddu/runtime/bin/share link-skills "$config/config/skills" --flat || true; } &&

@@ -6,7 +6,8 @@
 # Persona (AGENTS.md, plus the git-ignored AGENTS.local.md if present; from /opt/laddu/persona-local
 # when the deployment keeps it outside the persona folder) is written into CODEX_HOME
 # each run; config comes from a read-only directory mount, plus the person's own MCP servers
-# (~/.laddu/mcp.toml, from `connections`), with their keys (~/.laddu/keys) in the environment; and
+# (~/.laddu/mcp.toml, from `connections`), with their keys (~/.laddu/keys) in the environment, and a key shared with them (`share link-keys`)
+# as $NAME where it applies: in the channel it was shared into, or when they have none of their own; and
 # its commands (memory, recall, schedule) into ~/.local/bin, which is on PATH in Codex's login
 # shells. Built-in and team skills (agent-home/skills, skills.local) are linked into
 # ~/.agents/skills, a Codex skill root; personal skills live in $CODEX_HOME/skills; skills others
@@ -21,6 +22,10 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   rm -f "$CODEX_HOME/config.toml" &&
   cat /opt/laddu/runtime/config.toml $(ls "$HOME/.laddu/mcp.toml" 2>/dev/null) > "$CODEX_HOME/config.toml" &&
   for key in "$HOME"/.laddu/keys/*; do
+    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+  done &&
+  { /opt/laddu/runtime/bin/share link-keys "$HOME/.laddu/shared-env" || true; } &&
+  for key in "$HOME"/.laddu/shared-env/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
   mkdir -p "$HOME/.local/bin" && ln -sfn /opt/laddu/runtime/bin/* "$HOME/.local/bin/" &&
