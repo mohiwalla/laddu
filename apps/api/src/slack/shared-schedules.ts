@@ -7,8 +7,11 @@ import type { BotConfig } from "../config"
 import { usagePause } from "../agent/errors"
 import { agentFor, preferences } from "../preferences"
 import {
+	cronProblem,
 	describeWhen,
 	editJob,
+	validTimezone,
+	zonedToUtc,
 	removeJob,
 	teamJobs,
 	type Job,
@@ -302,8 +305,39 @@ export async function decideJobRevision(
 		: `:no_entry_sign: Denied; "${result.saved.name}" keeps its current task.`
 }
 
+/** A validated new --at or --cron for `update` (the same rules as `schedule add`), or null. */
+function newTime(
+	input: Record<string, unknown>,
+	current: string,
+): Pick<Job, "cron" | "at" | "timezone"> | null {
+	const cron = typeof input.cron === "string" ? input.cron.trim() : ""
+	const at = typeof input.at === "string" ? input.at.trim() : ""
+	if (!cron && !at) return null
+	if (cron && at)
+		throw new SlackToolError(
+			"Give one of --cron (recurring) or --at (once), not both.",
+		)
+	const timezone =
+		typeof input.timezone === "string" && validTimezone(input.timezone)
+			? input.timezone
+			: current
+	if (cron) {
+		const problem = cronProblem(cron)
+		if (problem) throw new SlackToolError(`Bad cron: ${problem}.`)
+		return { cron: cron.split(/\s+/).join(" "), timezone }
+	}
+	const when = zonedToUtc(at, timezone)
+	if (!when)
+		throw new SlackToolError(
+			'Give --at as "YYYY-MM-DD HH:MM" in the person\'s time zone.',
+		)
+	if (when.getTime() < Date.now() - 60_000)
+		throw new SlackToolError(`That time is in the past (${timezone}).`)
+	return { at: when.toISOString(), timezone }
+}
+
 /**
- * pause | resume | remove | history | maintainers | backup | takeover | unshare, on their own job
+ * pause | resume | remove | update | history | maintainers | backup | takeover | unshare, on their own job
  * or a shared one in a channel they're in. Returns what to tell them.
  */
 export async function manageJob(
@@ -347,13 +381,25 @@ export async function manageJob(
 				typeof input.task === "string" ? input.task.trim() : undefined
 			const name =
 				typeof input.name === "string" ? input.name.trim() : undefined
-			if (task === undefined && name === undefined)
-				throw new SlackToolError("Give a new task, name or both.")
+			const when = newTime(input, job.timezone)
+			if (task === undefined && name === undefined && !when)
+				throw new SlackToolError(
+					"Give a new task, name, time or a mix.",
+				)
 			if (task === "" || (task?.length ?? 0) > 4000 || name === "")
 				throw new SlackToolError(
 					"The task needs 1–4000 characters and the name can't be empty.",
 				)
 			const result = await edit(id, maintainer, stored => {
+				// When it runs isn't what it does: a new time applies at once, without the runner's OK.
+				if (when) {
+					delete stored.cron
+					delete stored.at
+					delete stored.waitUntil
+					delete stored.failures
+					if (when.at) delete stored.lastRun
+					Object.assign(stored, when)
+				}
 				if (heldTask(stored, person.userId, task)) {
 					stored.pending = {
 						id: crypto.randomUUID(),

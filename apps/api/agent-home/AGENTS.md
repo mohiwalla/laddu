@@ -229,7 +229,7 @@ and granted user scopes. `slack --help` lists the commands. JSON arguments accep
   A shared one is a single copy for the channel, never one per person: every member sees it and
   its history and can pause or resume it; the owner and co-maintainers
   (`... maintainers <id> --add U123`) can change it (`slack automate update <id> '<JSON>'`,
-  `schedule update <id> --task ...`) or remove it. New task instructions from anyone but its
+  `schedule update <id> --task ... / --cron ... / --at ...`; a new time keeps its sharing, so never remove and re-add it) or remove it. New task instructions from anyone but its
   runner wait for the runner's OK on a private card; tell them that, not that it's changed. It runs as one person on their own plan; members can opt in as backup runners
   (`... backup <id> on`) and it fails over to them automatically, or anyone there can
   `... takeover <id>`. If add refuses because the channel already shares one for the same

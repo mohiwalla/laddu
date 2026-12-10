@@ -681,3 +681,53 @@ test("unsharing a task whose text the owner never approved pauses it instead of 
 	expect(await stored(id)).toMatchObject({ paused: true })
 	expect((await stored(id)).shared).toBeUndefined()
 })
+
+test("a co-maintainer moves a shared task to a new time in place; it keeps its sharing and backups", async () => {
+	const id = await sharedJob()
+	await manageJob(client, owner(), id, {
+		operation: "maintainers",
+		add: ["U_PIYUSH"],
+	})
+	await manageJob(client, yash(), id, { operation: "backup", on: true })
+	await expect(
+		manageJob(client, yash(), id, {
+			operation: "update",
+			cron: "0 8 * * *",
+		}),
+	).rejects.toThrow("Only <@U_KAMAL>")
+	await expect(
+		manageJob(client, piyush(), id, {
+			operation: "update",
+			cron: "every morning",
+		}),
+	).rejects.toThrow("Bad cron")
+	await expect(
+		manageJob(client, piyush(), id, {
+			operation: "update",
+			at: "2001-01-01 09:00",
+		}),
+	).rejects.toThrow("in the past")
+
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		cron: "30  8 * * 1-5",
+		timezone: "Asia/Kolkata",
+	})
+	expect(await stored(id)).toMatchObject({
+		cron: "30 8 * * 1-5",
+		timezone: "Asia/Kolkata",
+		shared: true,
+		maintainers: ["U_PIYUSH"],
+		task: "Summarize new Upwork leads.",
+	})
+	expect((await stored(id)).backups).toContain("U_YASH")
+
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		at: "2099-01-01 09:00",
+	})
+	const once = await stored(id)
+	expect(once.cron).toBeUndefined()
+	expect(once.at).toBe("2099-01-01T03:30:00.000Z")
+	expect(once.shared).toBe(true)
+})
