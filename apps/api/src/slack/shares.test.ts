@@ -1124,7 +1124,7 @@ test("which key is $NAME: this channel's shared key beats theirs, theirs wins el
 			})
 			.quiet()
 	const linked = async () =>
-		(await Bun.$`ls ${root}/env`.text()).split("\n").filter(Boolean)
+		(await Bun.$`ls ${root}/env`.text()).split("\n").filter(Boolean).sort()
 	await run("CSALES")
 	expect(await linked()).toEqual(["ONLY_SHARED", "TREG_API_KEY"])
 	expect(await Bun.file(`${root}/env/TREG_API_KEY`).text()).toBe("sales")
