@@ -20,13 +20,16 @@ named <from>/<name> (<from>: everyone, a channel's name, or @person; plus (@publ
 people shared the same name there). Their own skills always win on a name clash: the shared one is
 still there, at the path `share list` gives.
 
-Keys shared with them: /opt/laddu/shared/keys/<from>/NAME, listed by `connections key list`.
+Keys shared with them: /opt/laddu/shared/keys/<share>/NAME (one folder per share), listed with
+where each is from by `connections key list`. Reserved names (PATH, HOME, LD_*, LADDU_*, …) can't
+be shared as keys.
 
-For the wrappers (not for you to use): share link-skills DEST [--flat], share link-keys DEST
+For the wrappers (not for you to use): share link-skills DEST [--flat], share key-env
 """
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -115,32 +118,45 @@ def link_skills(dest, flat):
         (dest / name).symlink_to(source)
 
 
-def link_keys(dest):
+# Names a shared key can't have (src/agent/shared.ts keeps the same list): they'd change how the
+# agent, its shell or its tools run, not give it a credential.
+RESERVED = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "LANG", "TZ",
+            "TMPDIR", "IFS", "ENV", "BASH_ENV", "CDPATH", "PS1", "PS2", "PS4", "PROMPT_COMMAND",
+            "HOSTNAME", "DISPLAY", "RUST_LOG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"}
+RESERVED_PREFIXES = ("LD_", "DYLD_", "LADDU_", "CODEX_", "OPENCODE_", "CLAUDE_", "BASH_FUNC_", "LC_",
+                     "XDG_", "SSH_", "GIT_", "NODE_", "NPM_CONFIG_", "PYTHON", "PERL", "RUBY", "DOCKER_")
+KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def exportable(name):
+    return bool(KEY_NAME.match(name)) and name not in RESERVED and not name.startswith(RESERVED_PREFIXES)
+
+
+def key_env():
     """
-    Which shared key is $NAME here: links in DEST for the wrappers to export after their own keys.
-    The key shared into this channel wins over theirs; elsewhere theirs wins; with no key of theirs,
-    a single shared one is used, and several leave $NAME unset (laddu asks them which).
+    Which shared key is $NAME in this turn, as NAME=PATH lines for the wrappers to export after
+    their own keys. Worked out from this turn's channel (LADDU_CALLER) each time, and written
+    nowhere, so turns in different channels never see each other's choice. The key shared into
+    this channel wins over theirs; elsewhere theirs wins; with no key of theirs, a single shared
+    one is used, and several leave $NAME unset (laddu asks them which).
     """
-    dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    for entry in dest.iterdir():
-        if entry.is_symlink():
-            entry.unlink()
     own = Path.home() / ".laddu" / "keys"
     channel = current_channel()
     by_name = {}
     for item in index():
-        if item.get("kind") == "key" and Path(item.get("path", "")).is_file():
-            by_name.setdefault(item["name"], []).append(item)
-    for name, items in by_name.items():
+        name, path = item.get("name", ""), item.get("path", "")
+        if item.get("kind") == "key" and exportable(name) and "=" not in path and Path(path).is_file():
+            by_name.setdefault(name, []).append(item)
+    for name, items in sorted(by_name.items()):
         here = [item for item in items if item.get("channel") and item["channel"] == channel]
-        if here:
+        if len(here) == 1:
             chosen = here[0]
-        elif (own / name).is_file() or len(items) != 1:
+        elif here or (own / name).is_file() or len(items) != 1:
             continue
         else:
             chosen = items[0]
-        (dest / name).symlink_to(chosen["path"])
+        print(f"{name}={chosen['path']}")
 
 
 def show_list():
@@ -184,15 +200,15 @@ def main():
     link = commands.add_parser("link-skills")
     link.add_argument("dest")
     link.add_argument("--flat", action="store_true")
-    commands.add_parser("link-keys").add_argument("dest")
+    commands.add_parser("key-env")
     args = parser.parse_args()
 
     if args.command == "skill":
         bot("POST", "/share/skill", {"name": args.name, "to": args.to, "note": args.note})
     elif args.command == "key":
         bot("POST", "/share/key", {"name": args.name, "to": args.to, "note": args.note})
-    elif args.command == "link-keys":
-        link_keys(args.dest)
+    elif args.command == "key-env":
+        key_env()
     elif args.command == "list":
         show_list()
     elif args.command == "revoke":

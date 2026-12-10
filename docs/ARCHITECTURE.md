@@ -606,14 +606,22 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   from the publisher's container (`connections key export`) only once they approve, keeps it
   under `.data/shares/content/` (the `.data/shares` folder is private to the bot's user) and
   never posts or logs it; the store holds only a fingerprint keyed with a host secret. The sender
-  card warns that recipients' agents can read the value until it's revoked. Recipients get the
-  file read-only at `/opt/laddu/shared/keys/<team|channel|@person>/NAME`, never inside a skill;
-  their own `~/.laddu/keys/NAME` is never touched. Before every turn `share link-keys` decides
-  what `$NAME` is: the key shared into the current channel wins over theirs, theirs wins
-  elsewhere, a lone shared key is used when they have none, and several leave it unset so laddu
-  asks once. `connections key list` shows each with where it's from and what it's for. Stopping
-  a share removes it from every container at once and DMs the publisher to rotate it upstream;
-  a turn already running keeps what it had in its environment until it ends.
+  card warns that recipients' agents can read the value until it's revoked. A note that contains
+  the value, or any 12 characters of it in a row, is refused before a card is posted. Reserved
+  names (`PATH`, `HOME`, `SHELL`, `LD_*`, `CODEX_*`, `LADDU_*`, proxy and CA settings, …;
+  `reservedKeyName` in `agent/shared.ts`, mirrored in `runtime/share`) can't be shared, since
+  they'd change how the agent runs rather than give it a credential. Recipients get the file
+  read-only at `/opt/laddu/shared/keys/<share>/NAME`, one folder per share
+  (`everyone-<publisher>`, `channel-<id>-<publisher>`, `person-<publisher>`), so a `#team` key and
+  an Everyone key of the same name never share a path. Never inside a skill; their own
+  `~/.laddu/keys/NAME` is never touched. Each wrapper runs `share key-env` for every turn: it
+  prints `NAME=PATH` from that turn's channel (`LADDU_CALLER`) and writes nothing, so concurrent
+  turns in different channels can't swap keys. The key shared into the current channel wins over
+  theirs, theirs wins elsewhere, a lone shared key is used when they have none, and several
+  leave it unset so laddu asks once. `connections key list` shows each with where it's from and
+  what it's for. Stopping a share removes it from every container at once, stops the turns
+  already running for anyone who had it (they get a DM saying why; `stopRunning` in
+  `slack/agent-sessions.ts`), and DMs the publisher to rotate it upstream.
 - **Duplicate events.** Slack can redeliver an event (e.g. after a socket reconnect); each message
   is answered once (in-memory, 10 minutes).
 - **Failures.** `agent/errors.ts` sorts them: usage limit (message with the reset time; Codex

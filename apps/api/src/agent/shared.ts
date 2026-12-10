@@ -212,6 +212,67 @@ export function folderOf(
 			: `person-${publisher}`
 }
 
+/**
+ * Names a shared key can't have: setting them would change how the agent, its shell or its tools
+ * run (or where their traffic goes), not give it a credential. Checked at share time and again by
+ * `share key-env` (runtime/share keeps the same list).
+ */
+const RESERVED_KEYS = new Set([
+	"PATH",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"PWD",
+	"OLDPWD",
+	"TERM",
+	"LANG",
+	"TZ",
+	"TMPDIR",
+	"IFS",
+	"ENV",
+	"BASH_ENV",
+	"CDPATH",
+	"PS1",
+	"PS2",
+	"PS4",
+	"PROMPT_COMMAND",
+	"HOSTNAME",
+	"DISPLAY",
+	"RUST_LOG",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"ALL_PROXY",
+	"NO_PROXY",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"CURL_CA_BUNDLE",
+	"REQUESTS_CA_BUNDLE",
+])
+const RESERVED_PREFIXES = [
+	"LD_",
+	"DYLD_",
+	"LADDU_",
+	"CODEX_",
+	"OPENCODE_",
+	"CLAUDE_",
+	"BASH_FUNC_",
+	"LC_",
+	"XDG_",
+	"SSH_",
+	"GIT_",
+	"NODE_",
+	"NPM_CONFIG_",
+	"PYTHON",
+	"PERL",
+	"RUBY",
+	"DOCKER_",
+]
+
+export const reservedKeyName = (name: string) =>
+	RESERVED_KEYS.has(name) ||
+	RESERVED_PREFIXES.some(prefix => name.startsWith(prefix))
+
 export function indexEntry(
 	{ item, version, mode }: Active,
 	qualified = qualifiedName(item),

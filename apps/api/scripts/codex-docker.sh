@@ -6,8 +6,10 @@
 # Persona (AGENTS.md, plus the git-ignored AGENTS.local.md if present; from /opt/laddu/persona-local
 # when the deployment keeps it outside the persona folder) is written into CODEX_HOME
 # each run; config comes from a read-only directory mount, plus the person's own MCP servers
-# (~/.laddu/mcp.toml, from `connections`), with their keys (~/.laddu/keys) in the environment, and a key shared with them (`share link-keys`)
-# as $NAME where it applies: in the channel it was shared into, or when they have none of their own; and
+# (~/.laddu/mcp.toml, from `connections`), with their keys (~/.laddu/keys) in the environment, and
+# a key shared with them as $NAME where it applies: in the channel it was shared into, or when they
+# have none of their own (`share key-env`, worked out for each turn from its channel and written
+# nowhere, so concurrent turns can't swap keys; reserved names like PATH are never exported); and
 # its commands (memory, recall, schedule) into ~/.local/bin, which is on PATH in Codex's login
 # shells. Built-in and team skills (agent-home/skills, skills.local) are linked into
 # ~/.agents/skills, a Codex skill root; personal skills live in $CODEX_HOME/skills; skills others
@@ -24,9 +26,9 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
-  { /opt/laddu/runtime/bin/share link-keys "$HOME/.laddu/shared-env" || true; } &&
-  for key in "$HOME"/.laddu/shared-env/*; do
-    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+  for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
+    name="${pair%%=*}" file="${pair#*=}"
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" ;; esac ;; esac
   done &&
   mkdir -p "$HOME/.local/bin" && ln -sfn /opt/laddu/runtime/bin/* "$HOME/.local/bin/" &&
   mkdir -p "$HOME/.agents/skills" &&

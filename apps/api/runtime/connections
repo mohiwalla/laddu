@@ -22,8 +22,8 @@ print, log, commit or paste it, and never ask for one in chat. NAME is in capita
 an MCP server gets each key as an environment variable of that name, so name a key after the
 variable the server expects. A new MCP server's tools are there from their next message.
 
-Keys others shared with them are read-only files, /opt/laddu/shared/keys/<from>/NAME (<from>:
-team, a channel's name, or @person). Their own key is never replaced. When both exist, $NAME is the
+Keys others shared with them are read-only files, /opt/laddu/shared/keys/<share>/NAME (one folder
+per share; `connections key list` shows each one's path). Their own key is never replaced. When both exist, $NAME is the
 shared one only in the channel it was shared into, theirs everywhere else; with several shared
 ones and none of theirs, $NAME isn't set: ask them once which to use (`slack ask`) and remember it.
 
@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -253,9 +254,15 @@ def shared_keys():
         items = json.loads(index.read_text()).get("items", [])
     except (OSError, ValueError):
         return []
-    env = HOME / ".laddu" / "shared-env"
-    used = {path.name: os.path.realpath(path) for path in env.iterdir()} if env.is_dir() else {}
-    return [{**item, "in_env": used.get(item["name"]) == os.path.realpath(item["path"])}
+    # What this turn exports as $NAME (`share key-env`, worked out from this turn's channel).
+    share = Path(__file__).resolve().parent / "share"
+    try:
+        lines = subprocess.run([sys.executable, str(share), "key-env"], capture_output=True,
+                               text=True, timeout=30).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        lines = []
+    used = dict(line.split("=", 1) for line in lines if "=" in line)
+    return [{**item, "in_env": used.get(item["name"]) == item["path"]}
             for item in items if item.get("kind") == "key"]
 
 

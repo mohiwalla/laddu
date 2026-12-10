@@ -12,7 +12,7 @@
 # with "true", so no browser opens and Claude Code prints its link). Claude Code's own memory is off;
 # laddu has its own. The process is named claude[turn=$LADDU_TURN] so a cancelled turn can end exactly
 # this run.
-# Keys shared with them are exported as in scripts/codex-docker.sh (`share link-keys`).
+# Keys shared with them are exported as in scripts/codex-docker.sh (`share key-env`, worked out for each turn).
 exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN -e LADDU_BROWSER "$LADDU_CONTAINER" bash -c '
   config="$HOME/.claude" &&
   mkdir -p "$config/skills" "$CODEX_HOME/skills" "$HOME/.laddu" &&
@@ -31,9 +31,9 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
-  { /opt/laddu/runtime/bin/share link-keys "$HOME/.laddu/shared-env" || true; } &&
-  for key in "$HOME"/.laddu/shared-env/*; do
-    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+  for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
+    name="${pair%%=*}" file="${pair#*=}"
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" ;; esac ;; esac
   done &&
   { /opt/laddu/runtime/bin/share link-skills "$config/skills" --flat || true; } &&
   { [ -f "$HOME/.laddu/claude-mcp.json" ] || connections sync; } &&

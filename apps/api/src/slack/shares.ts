@@ -31,6 +31,7 @@ import {
 	pruneContent,
 	pruneStaged,
 	readShared,
+	reservedKeyName,
 	restage,
 	secretHashAsync,
 	stage,
@@ -70,6 +71,7 @@ import {
 } from "../shares"
 import { object, requireMember, resolveChannel } from "./api"
 import { refreshHome } from "./home"
+import { stopRunning } from "./agent-sessions"
 import { people, recipient } from "./messaging"
 import { systemName } from "./system"
 
@@ -511,6 +513,21 @@ async function exportSkill(
 
 export const KEY_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 
+/** Shortest piece of a key's value that counts as leaking it into the note. */
+const LEAK_CHARS = 12
+
+/** Whether the note gives away the key: all of its value, or any 12 characters of it in a row. */
+function leaksValue(note: string, base64: string): boolean {
+	const value = new TextDecoder().decode(
+		Uint8Array.from(atob(base64), c => c.charCodeAt(0)),
+	)
+	if (!value || !note) return false
+	if (note.includes(value)) return true
+	for (let at = 0; at + LEAK_CHARS <= value.length; at++)
+		if (note.includes(value.slice(at, at + LEAK_CHARS))) return true
+	return false
+}
+
 /** A key's value, read from their laddu: one file, never logged or posted. */
 async function exportKey(
 	cfg: BotConfig,
@@ -557,6 +574,10 @@ export async function prepareShare(
 		throw new ShareError(
 			"A key's name is capitals, digits and _, starting with a letter (e.g. TREG_API_KEY).",
 		)
+	if (kind === "key" && reservedKeyName(name))
+		throw new ShareError(
+			`${name} is a reserved name (it would change how ${systemName()} itself runs, like PATH, HOME, LD_* or LADDU_*), so it can't be shared as a key. Save it under another name first.`,
+		)
 	if (kind === "key" && !note)
 		throw new ShareError(
 			"Say what the key is for (--note); everyone it's shared with sees that, not the value.",
@@ -571,6 +592,10 @@ export async function prepareShare(
 			: await exportSkill(cfg, asker, name)
 	const problem = kind === "skill" && filesProblem(files)
 	if (problem) throw new ShareError(problem)
+	if (kind === "key" && leaksValue(note, files[0]!.data))
+		throw new ShareError(
+			"The note has the key's value in it (or part of it). Everyone it's shared with sees the note, so take that out and say only what the key is for.",
+		)
 	const hash =
 		kind === "key"
 			? await secretHashAsync(files[0]!.data)
@@ -1020,6 +1045,11 @@ export async function unpublish(
 	const offers = store.offers.filter(offer => offer.itemId === item.id)
 	revoke(store, item.id)
 	await saveShares()
+	// A key was in the environment of turns already running for anyone who had it: stop those.
+	if (item.kind === "key")
+		for (const mount of Object.values(store.mounts))
+			if (mount.items.includes(item.id))
+				await stopTurnsUsing(client, item, mount)
 	await closeOtherCards(
 		client,
 		item,
@@ -1061,6 +1091,29 @@ export async function unpublish(
 		`[shares] ${item.teamId}-${item.publisher}: stopped sharing ${item.kind} ${qualifiedName(item)}${left.length ? `; still removing it from ${left.length}` : ""}`,
 	)
 	return left
+}
+
+/** Stops someone's running turns after a key they had is revoked, and tells them why. */
+async function stopTurnsUsing(
+	client: WebClient,
+	item: SharedItem,
+	person: Person,
+) {
+	const stopped = stopRunning(person.userId)
+	if (!stopped.length) return
+	console.log(
+		`[shares] ${personKey(person)}: stopped ${stopped.length} running turn(s) after ${qualifiedName(item)} was revoked`,
+	)
+	await dm(client, person, {
+		text: `Stopped your request: ${item.name} isn't shared with you any more`,
+		blocks: [
+			section(
+				`:lock:  <@${item.publisher}> stopped sharing the key *${escape(item.name)}*, so I stopped what I was working on for you (${stopped.length === 1 ? "1 request" : `${stopped.length} requests`}) that could have been using it. Ask again to carry on without it.`,
+			),
+		],
+	}).catch(error =>
+		console.warn(`[shares] couldn't tell ${personKey(person)}`, error),
+	)
 }
 
 /** "Still removing it from …" when a revoke hasn't reached everyone yet. */
