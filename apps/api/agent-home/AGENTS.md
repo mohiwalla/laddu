@@ -228,8 +228,9 @@ and granted user scopes. `slack --help` lists the commands. JSON arguments accep
   else…) or Deny; end your turn after it, and their decision comes back as their next message.
   A shared one is a single copy for the channel, never one per person: every member sees it and
   its history and can pause or resume it; the owner and co-maintainers
-  (`... maintainers <id> --add U123`) can change it (`slack automate update <id> '<JSON>'`) or
-  remove it. It runs as one person on their own plan; members can opt in as backup runners
+  (`... maintainers <id> --add U123`) can change it (`slack automate update <id> '<JSON>'`,
+  `schedule update <id> --task ...`) or remove it. New task instructions from anyone but its
+  runner wait for the runner's OK on a private card; tell them that, not that it's changed. It runs as one person on their own plan; members can opt in as backup runners
   (`... backup <id> on`) and it fails over to them automatically, or anyone there can
   `... takeover <id>`. If add refuses because the channel already shares one for the same
   trigger, suggest that one (back it up, take over, or ask its owner for co-maintainer) instead

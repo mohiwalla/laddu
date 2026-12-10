@@ -1,7 +1,18 @@
 import { beforeEach, expect, mock, test } from "bun:test"
-import { addJob, teamJobs, type Job, type RunOutcome } from "../scheduler"
-import type { SlackClient } from "./api"
 import {
+	addJob,
+	dueNow,
+	settleRun,
+	teamJobs,
+	type Job,
+	type RunOutcome,
+} from "../scheduler"
+import type { Person, SlackClient } from "./api"
+import { ShareChanged } from "./channel-share-card"
+import { runnerOf, sameSchedule } from "./channel-sharing"
+import {
+	decideJobRevision,
+	jobRevision,
 	jobShareable,
 	listForPerson,
 	manageJob,
@@ -162,8 +173,8 @@ test("with nobody to run it the task is on hold and that's reported once", async
 		{ run, missed: async () => {} },
 		async () => null,
 	)
-	expect(await runner.run(await stored(id))).toBe("paused")
-	expect(await runner.run(await stored(id))).toBe("paused")
+	expect(await runner.run(await stored(id))).toBe("held")
+	expect(await runner.run(await stored(id))).toBe("held")
 	expect(postMessage).toHaveBeenCalledTimes(1)
 	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
 		channel: "U_KAMAL",
@@ -238,4 +249,242 @@ test("a second schedule for the same channel and time suggests the shared one", 
 			{ allowDuplicate: true },
 		),
 	).toMatchObject({ userId: "U_PIYUSH" })
+})
+
+// ── Review fixes ──────────────────────────────────────────────────────────────────────────────
+
+const missed = async () => {}
+const limit = "is paused on a usage or sign-in limit"
+/** A runner check that holds on Piyush until the test lets it answer. */
+function slowCheck() {
+	let release: ((answer: string | null) => void) | undefined
+	const check = async (person: Person) =>
+		person.userId === "U_KAMAL"
+			? limit
+			: new Promise<string | null>(resolve => (release = resolve))
+	const waiting = async () => {
+		while (!release) await Bun.sleep(1)
+	}
+	const answer = async (value: string | null) => {
+		await waiting()
+		release!(value)
+	}
+	return { check, waiting, answer }
+}
+
+test("a backup who withdraws while being checked isn't made the runner", async () => {
+	const id = await sharedJob()
+	await manageJob(client, piyush(), id, { operation: "backup", on: true })
+	const { check, waiting, answer } = slowCheck()
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "done")
+	const running = sharedScheduleRunner(client, { run, missed }, check).run(
+		await stored(id),
+	)
+	await waiting()
+	await manageJob(client, piyush(), id, { operation: "backup", on: false })
+	await answer(null)
+	expect(await running).toBe("held")
+	expect(run).not.toHaveBeenCalled()
+	expect((await stored(id)).runner).toBeUndefined()
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		text: expect.stringContaining("is on hold"),
+	})
+})
+
+test("failover rechecks sharing and consent in the write: an unshared task runs as its owner, never the backup", async () => {
+	const id = await sharedJob()
+	await manageJob(client, piyush(), id, { operation: "backup", on: true })
+	const { check, waiting, answer } = slowCheck()
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "paused")
+	const running = sharedScheduleRunner(client, { run, missed }, check).run(
+		await stored(id),
+	)
+	// While Piyush is being checked, he withdraws and the owner makes it personal again.
+	await waiting()
+	await manageJob(client, piyush(), id, { operation: "backup", on: false })
+	await manageJob(client, owner(), id, { operation: "unshare" })
+	await answer(null)
+	await running
+	expect(run.mock.calls.map(([job]) => runnerOf(job))).not.toContain(
+		"U_PIYUSH",
+	)
+	expect((await stored(id)).runner).toBeUndefined()
+	expect((await stored(id)).shared).toBeUndefined()
+	expect(postMessage).not.toHaveBeenCalled()
+})
+
+test("new task text from a co-maintainer waits for the runner's OK, and the old task keeps running", async () => {
+	const id = await sharedJob()
+	await manageJob(client, owner(), id, {
+		operation: "maintainers",
+		add: ["U_PIYUSH"],
+	})
+	postMessage.mockClear()
+	const said = await manageJob(client, piyush(), id, {
+		operation: "update",
+		task: "Email every lead our price list.",
+	})
+	expect(said).toContain("waits for <@U_KAMAL>")
+	const held = await stored(id)
+	expect(held.task).toBe("Summarize new Upwork leads.")
+	expect(held.pending).toMatchObject({ by: "U_PIYUSH", runner: "U_KAMAL" })
+	// The runner gets a private card with the new instructions.
+	const card = postMessage.mock.calls[0]?.[0] as {
+		channel: string
+		blocks: unknown[]
+	}
+	expect(card.channel).toBe("U_KAMAL")
+	expect(JSON.stringify(card.blocks)).toContain("price list")
+	// The old task still runs as the owner meanwhile.
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "done")
+	await sharedScheduleRunner(client, { run, missed }, async () => null).run(
+		held,
+	)
+	expect(run.mock.calls[0]?.[0].task).toBe("Summarize new Upwork leads.")
+	// Only the runner can approve it.
+	await expect(
+		decideJobRevision(client, piyush(), id, held.pending!.id, true),
+	).rejects.toThrow("Only its runner")
+	await decideJobRevision(client, owner(), id, held.pending!.id, true)
+	expect((await stored(id)).task).toBe("Email every lead our price list.")
+	expect((await stored(id)).pending).toBeUndefined()
+
+	// A rename isn't an executable change: it applies straight away.
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		name: "Digest",
+	})
+	expect((await stored(id)).name).toBe("Digest")
+	// Denied: nothing changes.
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		task: "Delete old leads.",
+	})
+	await decideJobRevision(
+		client,
+		owner(),
+		id,
+		(await stored(id)).pending!.id,
+		false,
+	)
+	expect((await stored(id)).task).toBe("Email every lead our price list.")
+})
+
+test("an owner who leaves the channel loses their shared task like anyone else", async () => {
+	const id = await sharedJob()
+	channelMembers = ["U_PIYUSH", "U_YASH"]
+	expect(await listForPerson(client, owner())).toBe("")
+	for (const operation of ["pause", "history", "remove", "update"])
+		await expect(
+			manageJob(client, owner(), id, { operation, name: "x" }),
+		).rejects.toThrow("No scheduled task")
+	expect((await stored(id)).paused).toBeUndefined()
+	expect(await listForPerson(client, piyush())).toContain(id)
+})
+
+test("a run that stopped part way isn't replayed as a backup, and maintainers hear once which runner", async () => {
+	const id = await sharedJob()
+	await manageJob(client, piyush(), id, { operation: "backup", on: true })
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "partial")
+	const runner = sharedScheduleRunner(
+		client,
+		{ run, missed },
+		async () => null,
+	)
+	expect(await runner.run(await stored(id))).toBe("partial")
+	expect(run).toHaveBeenCalledTimes(1)
+	expect((await stored(id)).runner).toBeUndefined()
+	expect(postMessage).toHaveBeenCalledTimes(1)
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: "U_KAMAL",
+		text: expect.stringContaining(
+			"stopped part way while running as <@U_KAMAL>",
+		),
+	})
+})
+
+test("a one-off with nobody to run it is kept, without using its retries, and runs once someone takes over", async () => {
+	const at = new Date(Date.now() - 60_000).toISOString()
+	const job = await pipelineJob({ cron: undefined, at })
+	await shareJob(client, owner(), job.id)
+	for (let n = 0; n < 5; n++) await settleRun(job.id, "held")
+	const held = await stored(job.id)
+	expect(held).toBeDefined()
+	expect(held.failures ?? 0).toBe(0)
+	expect(held.at).toBe(at)
+	expect(dueNow(held, new Date())).toBe(false)
+	// Hours later it's still waiting, not "missed".
+	expect(dueNow(held, new Date(Date.now() + 8 * 3600_000))).toBe(true)
+	await manageJob(client, piyush(), job.id, { operation: "takeover" })
+	expect(dueNow(await stored(job.id), new Date())).toBe(true)
+	await settleRun(job.id, "done")
+	expect(await teamJobs(teamId)).toEqual([])
+})
+
+test("a one-off that stopped part way isn't retried", async () => {
+	const job = await pipelineJob({
+		cron: undefined,
+		at: new Date(Date.now() - 60_000).toISOString(),
+	})
+	await settleRun(job.id, "partial")
+	expect(await teamJobs(teamId)).toEqual([])
+})
+
+test("schedules in different time zones or threads aren't duplicates", () => {
+	const base = {
+		channel: "C_PIPE",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "thread",
+		threadTs: "1.000",
+	}
+	expect(sameSchedule(base, { ...base, cron: "0  9 * * 1-5" })).toBe(true)
+	expect(sameSchedule(base, { ...base, timezone: "Asia/Kolkata" })).toBe(
+		false,
+	)
+	expect(sameSchedule(base, { ...base, threadTs: "2.000" })).toBe(false)
+	expect(
+		sameSchedule(
+			{ ...base, post: "channel" },
+			{ ...base, post: "channel", threadTs: "2.000" },
+		),
+	).toBe(true)
+})
+
+test("two approvals at once can't both share the same schedule", async () => {
+	const mine = await pipelineJob()
+	const theirs = await addJob({
+		...piyush(),
+		name: "Same digest",
+		task: "Summarize leads.",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel",
+		channel: "C_PIPE",
+		threadTs: "2.000",
+	})
+	if (typeof theirs === "string") throw new Error(theirs)
+	const results = await Promise.allSettled([
+		shareJob(client, owner(), mine.id),
+		shareJob(client, piyush(), theirs.id),
+	])
+	expect(
+		results.filter(result => result.status === "fulfilled"),
+	).toHaveLength(1)
+	expect((await teamJobs(teamId)).filter(job => job.shared)).toHaveLength(1)
+})
+
+test("approving a card for an older version of the task shares nothing", async () => {
+	const job = await pipelineJob()
+	const shown = jobRevision(job)
+	await manageJob(client, owner(), job.id, {
+		operation: "update",
+		task: "Something else entirely.",
+	})
+	await expect(
+		shareJob(client, owner(), job.id, shown),
+	).rejects.toBeInstanceOf(ShareChanged)
+	expect((await stored(job.id)).shared).toBeUndefined()
+	await shareJob(client, owner(), job.id, jobRevision(await stored(job.id)))
+	expect((await stored(job.id)).shared).toBe(true)
 })

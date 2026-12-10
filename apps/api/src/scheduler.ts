@@ -30,6 +30,11 @@ export type Job = {
 	failures?: number
 	/** Paused from the Home tab or `schedule pause`; missing means it runs. */
 	paused?: boolean
+	/**
+	 * A one-off shared task on hold because nobody eligible could run it (#106): tried again at this
+	 * time, or as soon as someone opts in or takes over. Holding doesn't use its retries.
+	 */
+	waitUntil?: string
 } & Sharing & {
 		/** Recent runs of a shared schedule, so channel members can see its history. */
 		runs?: { at: string; outcome: RunOutcome; runner: string }[]
@@ -41,6 +46,8 @@ const TICK_MS = 30_000
 const LATE_LIMIT_MS = 6 * 60 * 60 * 1000
 /** One-off retries after a failed run, then it's reported as failed (Hermes uses the same ladder). */
 const RETRY_DELAYS_MIN = [5, 15, 30]
+/** How often a held one-off checks again for someone who can run it. */
+const HOLD_RECHECK_MS = 10 * 60_000
 
 const file = `${paths.dataDir}/schedules.json`
 let jobs: Job[] | null = null
@@ -294,11 +301,79 @@ export function removeJob(
 	})
 }
 
-export type RunOutcome = "done" | "failed" | "paused"
+/**
+ * How a run went. "held": a shared task nobody eligible could run, kept for later. "partial": it
+ * hit a usage or sign-in limit after already doing something outside, so it isn't run again.
+ */
+export type RunOutcome = "done" | "failed" | "paused" | "held" | "partial"
 
 /** Whether a failed run of this job will be tried again (one-offs, on the retry ladder). */
 export const willRetry = (job: Job) =>
 	Boolean(job.at) && (job.failures ?? 0) < RETRY_DELAYS_MIN.length
+
+/** Whether a job is due now, or a one-off is too late to run ("missed"). */
+export function dueNow(job: Job, now: Date): boolean | "missed" {
+	if (job.paused) return false
+	if (job.cron)
+		return (
+			job.lastRun !== now.toISOString().slice(0, 16) &&
+			cronMatches(job.cron, now, job.timezone)
+		)
+	if (!job.at || job.lastRun) return false
+	// Held for a runner: it waits as long as it takes, so it's never "missed".
+	if (job.waitUntil) return now.getTime() >= new Date(job.waitUntil).getTime()
+	const at = new Date(job.at).getTime()
+	if (now.getTime() - at > LATE_LIMIT_MS) return "missed"
+	return now.getTime() >= at
+}
+
+/** Records how a run went: history, retries, and whether a one-off is done with. */
+export function settleRun(id: string, outcome: RunOutcome, runner?: string) {
+	return change(all => {
+		const index = all.findIndex(job => job.id === id)
+		const current = all[index]
+		if (!current) return
+		const remove = () => all.splice(all.indexOf(current), 1)
+		if (current.shared)
+			current.runs = [
+				...(current.runs ?? []),
+				{
+					at: new Date().toISOString(),
+					outcome,
+					runner: runner ?? runnerOf(current),
+				},
+			].slice(-10)
+		if (outcome === "done") {
+			current.failures = 0
+			delete current.waitUntil
+			if (current.at) remove()
+			return
+		}
+		if (outcome === "held") {
+			// Keep the occurrence and its retries; try again later or once someone can run it.
+			if (current.at) {
+				current.lastRun = undefined
+				current.waitUntil = new Date(
+					Date.now() + HOLD_RECHECK_MS,
+				).toISOString()
+			}
+			return
+		}
+		current.failures = (current.failures ?? 0) + 1
+		delete current.waitUntil
+		// Stopped part way: running it again could repeat what it already did.
+		if (outcome === "partial") {
+			if (current.at) remove()
+			return
+		}
+		// One-off: try again on the ladder, then give up (the runner has posted why).
+		const delay = RETRY_DELAYS_MIN[current.failures - 1]
+		if (current.at && delay !== undefined) {
+			current.at = new Date(Date.now() + delay * 60_000).toISOString()
+			current.lastRun = undefined
+		} else if (current.at) remove()
+	})
+}
 
 /**
  * Starts the 30-second check. `run` does one job (a Codex turn plus posting) and reports how it
@@ -314,27 +389,16 @@ export function startScheduler(handlers: {
 		const now = new Date()
 		const minute = now.toISOString().slice(0, 16)
 		for (const job of await load()) {
-			if (running.has(job.id) || job.paused) continue
-			let due = false
-			if (job.cron)
-				due =
-					job.lastRun !== minute &&
-					cronMatches(job.cron, now, job.timezone)
-			else if (job.at && !job.lastRun) {
-				const at = new Date(job.at).getTime()
-				if (now.getTime() - at > LATE_LIMIT_MS) {
-					await change(() => void removeFrom(job.id))
-					void handlers
-						.missed(job)
-						.catch(error =>
-							console.warn(
-								"[scheduler] missed note failed:",
-								error,
-							),
-						)
-					continue
-				}
-				due = now.getTime() >= at
+			if (running.has(job.id)) continue
+			const due = dueNow(job, now)
+			if (due === "missed") {
+				await change(() => void removeFrom(job.id))
+				void handlers
+					.missed(job)
+					.catch(error =>
+						console.warn("[scheduler] missed note failed:", error),
+					)
+				continue
 			}
 			if (!due) continue
 
@@ -349,35 +413,7 @@ export function startScheduler(handlers: {
 			void handlers
 				.run(job)
 				.catch((): RunOutcome => "failed")
-				.then(outcome =>
-					change(all => {
-						const current = find(all, job.id)
-						if (!current) return
-						if (current.shared)
-							current.runs = [
-								...(current.runs ?? []),
-								{
-									at: new Date().toISOString(),
-									outcome,
-									runner: runnerOf(current),
-								},
-							].slice(-10)
-						if (outcome === "done") {
-							current.failures = 0
-							if (current.at) removeFrom(job.id)
-							return
-						}
-						current.failures = (current.failures ?? 0) + 1
-						// One-off: try again on the ladder, then give up (the runner has posted why).
-						const delay = RETRY_DELAYS_MIN[current.failures - 1]
-						if (current.at && delay !== undefined) {
-							current.at = new Date(
-								Date.now() + delay * 60_000,
-							).toISOString()
-							current.lastRun = undefined
-						} else if (current.at) removeFrom(job.id)
-					}),
-				)
+				.then(outcome => settleRun(job.id, outcome))
 				.finally(() => running.delete(job.id))
 		}
 	}

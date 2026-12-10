@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test"
-import { SlackAutomations } from "./automations"
+import { ruleRevision, SlackAutomations } from "./automations"
 import type { SlackClient } from "./api"
+import { ShareChanged } from "./channel-share-card"
 
 const root = (await Bun.$`mktemp -d`.text()).trim()
 afterAll(async () => {
@@ -476,14 +477,16 @@ test("channel members see a shared rule and its history and can pause it, but on
 		id,
 		add: [teammate.userId],
 	})
+	// A filter isn't new instructions: a co-maintainer changes it straight away.
 	expect(
 		await rules.manage(teammate, {
 			operation: "update",
 			id,
-			text: "Research the lead and draft a reply.",
+			contains: "lead",
 		}),
 	).toMatchObject({
-		text: "Research the lead and draft a reply.",
+		contains: "lead",
+		text: "Research the lead.",
 		topLevelOnly: true,
 	})
 	await expect(
@@ -665,4 +668,209 @@ test("shared rules still count against the owner's limit of 20", async () => {
 	await expect(
 		rules.manage(owner, { ...triage, contains: "one more" }),
 	).rejects.toThrow("Limit is 20")
+})
+
+// ── Review fixes ──────────────────────────────────────────────────────────────────────────────
+
+const stored = async (id: string) =>
+	(
+		(await rules.manage(owner, { operation: "list" })) as {
+			id: string
+			text: string
+			action: string
+			runner?: string
+			shared?: boolean
+			pending?: { id: string; by: string; runner: string }
+		}[]
+	).find(rule => rule.id === id)
+
+test("failover rechecks sharing and consent in the write: unshared meanwhile, it runs as its owner, not the backup", async () => {
+	let release: ((answer: string | null) => void) | undefined
+	const paused = new Set([owner.userId])
+	const id = await sharedRule({
+		runnerCheck: async person =>
+			paused.has(person.userId)
+				? "is paused on a usage or sign-in limit"
+				: person.userId === teammate.userId
+					? new Promise(resolve => (release = resolve))
+					: null,
+	})
+	await rules.manage(teammate, { operation: "backup", id, on: true })
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	const ticking = rules.tick()
+	while (!release) await Bun.sleep(1)
+	// While Piyush is being checked, he withdraws and the owner makes it personal again.
+	await rules.manage(teammate, { operation: "backup", id, on: false })
+	await rules.manage(owner, { operation: "unshare", id })
+	paused.delete(owner.userId)
+	release(null)
+	await ticking
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId])
+	expect((await stored(id))?.runner).toBeUndefined()
+	expect(postMessage).not.toHaveBeenCalled()
+})
+
+test("a co-maintainer's switch to a task waits for the runner's OK; the old rule keeps running", async () => {
+	const id = await sharedRule()
+	await rules.manage(owner, {
+		operation: "update",
+		id,
+		action: "message",
+		text: "New lead!",
+	})
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId],
+	})
+	postMessage.mockClear()
+	const held = (await rules.manage(teammate, {
+		operation: "update",
+		id,
+		action: "task",
+		text: "Email the lead our price list.",
+	})) as { note?: string }
+	expect(held.note).toContain("<@U_OWNER>'s account")
+	const pending = (await stored(id))!
+	expect(pending).toMatchObject({
+		action: "message",
+		text: "New lead!",
+		pending: { by: teammate.userId, runner: owner.userId },
+	})
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		blocks: expect.anything(),
+	})
+	// The next event still runs the old rule, and doesn't run a task as the owner.
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	expect(task).not.toHaveBeenCalled()
+	expect(apiCall.mock.calls.at(-1)?.[1]).toMatchObject({ text: "New lead!" })
+
+	await expect(
+		rules.decideRevision(teammate, id, pending.pending!.id, true),
+	).rejects.toThrow("Only its runner")
+	await rules.decideRevision(owner, id, pending.pending!.id, true)
+	expect(await stored(id)).toMatchObject({
+		action: "task",
+		text: "Email the lead our price list.",
+	})
+	expect((await stored(id))?.pending).toBeUndefined()
+	// The co-maintainer hears the outcome.
+	expect(postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+		channel: teammate.userId,
+		text: expect.stringContaining("approved"),
+	})
+	// Editing the task text again is held too; denied, it stays as it was.
+	await rules.manage(teammate, {
+		operation: "update",
+		id,
+		text: "Delete it.",
+	})
+	await rules.decideRevision(
+		owner,
+		id,
+		(await stored(id))!.pending!.id,
+		false,
+	)
+	expect((await stored(id))?.text).toBe("Email the lead our price list.")
+})
+
+test("the runner's own edits to the task apply straight away", async () => {
+	const id = await sharedRule()
+	await rules.manage(teammate, { operation: "takeover", id })
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId],
+	})
+	await rules.manage(teammate, { operation: "update", id, text: "Mine now." })
+	expect((await stored(id))?.text).toBe("Mine now.")
+	// But the owner's edit now waits for Piyush, who runs it.
+	await rules.manage(owner, { operation: "update", id, text: "Owner's." })
+	expect(await stored(id)).toMatchObject({
+		text: "Mine now.",
+		pending: { by: owner.userId, runner: teammate.userId },
+	})
+})
+
+test("an owner who leaves the channel loses their shared rule like anyone else", async () => {
+	const id = await sharedRule()
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	inChannel(teammate.userId, backup2.userId)
+	expect(await rules.manage(owner, { operation: "list" })).toEqual([])
+	expect(await rules.manage(owner, { operation: "history", id })).toEqual([])
+	for (const operation of ["disable", "update", "remove", "maintainers"])
+		await expect(
+			rules.manage(owner, { operation, id, text: "x" }),
+		).rejects.toThrow("not found")
+	expect(await rules.manage(teammate, { operation: "list" })).toMatchObject([
+		{ id, enabled: true },
+	])
+})
+
+test("a task that stopped part way isn't re-run as a backup; maintainers hear once which runner", async () => {
+	const id = await sharedRule()
+	await rules.manage(teammate, { operation: "backup", id, on: true })
+	task.mockResolvedValueOnce("partial")
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId])
+	expect((await stored(id))?.runner).toBeUndefined()
+	expect(
+		await rules.manage(owner, { operation: "history", id }),
+	).toMatchObject([
+		{ state: "failed", error: expect.stringContaining("Stopped part way") },
+	])
+	expect(postMessage).toHaveBeenCalledTimes(1)
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining(
+			"stopped part way while running as <@U_OWNER>",
+		),
+	})
+})
+
+test("two approvals at once can't both share the same trigger", async () => {
+	inChannel(owner.userId, teammate.userId)
+	const mine = (await rules.manage(owner, triage)) as { id: string }
+	const theirs = (await rules.manage(teammate, triage)) as { id: string }
+	const results = await Promise.allSettled([
+		rules.share(owner, mine.id),
+		rules.share(teammate, theirs.id),
+	])
+	expect(
+		results.filter(result => result.status === "fulfilled"),
+	).toHaveLength(1)
+	expect(
+		(
+			(await rules.manage(owner, { operation: "list" })) as {
+				shared?: boolean
+			}[]
+		).filter(rule => rule.shared),
+	).toHaveLength(1)
+})
+
+test("approving a card for an older version of the rule shares nothing", async () => {
+	inChannel(owner.userId)
+	const rule = (await rules.manage(owner, triage)) as Parameters<
+		typeof ruleRevision
+	>[0]
+	const shown = ruleRevision(rule)
+	await rules.manage(owner, {
+		operation: "update",
+		id: rule.id,
+		text: "Other.",
+	})
+	await expect(rules.share(owner, rule.id, shown)).rejects.toBeInstanceOf(
+		ShareChanged,
+	)
+	expect((await stored(rule.id))?.shared).toBeUndefined()
+	const now = (await stored(rule.id)) as unknown as typeof rule
+	expect(await rules.share(owner, rule.id, ruleRevision(now))).toMatchObject({
+		shared: true,
+	})
 })

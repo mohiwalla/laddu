@@ -4,6 +4,7 @@ import {
 	openShareRequests,
 	registerShareCard,
 	requestShare,
+	ShareChanged,
 } from "./channel-share-card"
 
 type Handler = (args: Record<string, unknown>) => Promise<void>
@@ -20,7 +21,8 @@ const client = {
 	views: { open },
 } as unknown as App["client"]
 const share = mock(
-	async (_kind: string, _person: unknown, id: string) => `shared ${id}`,
+	async (_kind: string, _person: unknown, id: string, _revision?: string) =>
+		`shared ${id}`,
 )
 const decided = mock((_asker: unknown, _message: string) => {})
 registerShareCard(app, share, decided)
@@ -39,7 +41,14 @@ beforeEach(() => {
 })
 
 async function card() {
-	await requestShare(client, asker, "automation", "rule-1", "*Lead triage* …")
+	await requestShare(
+		client,
+		asker,
+		"automation",
+		"rule-1",
+		"*Lead triage* …",
+		"rev-1",
+	)
 	const posted = postEphemeral.mock.calls.at(-1)![0] as {
 		user: string
 		thread_ts: string
@@ -93,6 +102,7 @@ test("Approve shares it once and tells laddu; a second click does nothing", asyn
 		"automation",
 		expect.objectContaining({ userId: "U_KAMAL" }),
 		"rule-1",
+		"rev-1",
 	])
 	expect(respond.mock.calls[0]?.[0]).toMatchObject({ replace_original: true })
 	expect(decided).toHaveBeenCalledTimes(1)
@@ -147,4 +157,51 @@ test("Something else… opens a box and passes their correction back without sha
 	expect((await openShareRequests()).some(pending => pending.id === id)).toBe(
 		false,
 	)
+})
+
+test("approving a card for a version that has since changed shares nothing and posts a fresh card", async () => {
+	const { id } = await card()
+	share.mockImplementationOnce(async () => {
+		throw new ShareChanged("*Lead triage* now posts everywhere", "rev-2")
+	})
+	const respond = await click("channel_share_approve", id)
+	expect(respond.mock.calls[0]?.[0]).toMatchObject({
+		replace_original: true,
+		text: expect.stringContaining("changed since this card"),
+	})
+	// Laddu is still waiting on their decision; the fresh card shows what it is now.
+	expect(decided).not.toHaveBeenCalled()
+	expect(postEphemeral).toHaveBeenCalledTimes(2)
+	const fresh = JSON.stringify(postEphemeral.mock.calls[1]?.[0])
+	expect(fresh).toContain("now posts everywhere")
+	const reopened = (await openShareRequests()).find(
+		pending => pending.itemId === "rule-1" && pending.revision === "rev-2",
+	)
+	expect(reopened).toBeDefined()
+	share.mockClear()
+	await click("channel_share_approve", reopened!.id)
+	expect(share.mock.calls[0]?.[3]).toBe("rev-2")
+})
+
+test("each answer carries its request's ID, so a second correction in the same thread isn't a repeat", async () => {
+	const first = await card()
+	const second = await card()
+	for (const { id } of [first, second])
+		await views.get("channel_share_other_view")!({
+			ack: async () => {},
+			body: { user: { id: "U_KAMAL" } },
+			view: {
+				private_metadata: JSON.stringify({ id }),
+				state: {
+					values: { correction: { text: { value: `fix ${id}` } } },
+				},
+			},
+		})
+	expect(decided).toHaveBeenCalledTimes(2)
+	const [a, b] = decided.mock.calls.map(
+		call => call[0] as { ts: string; answerId: string },
+	)
+	expect(a!.ts).toBe(b!.ts)
+	expect(a!.answerId).toBe(first.id)
+	expect(b!.answerId).toBe(second.id)
 })

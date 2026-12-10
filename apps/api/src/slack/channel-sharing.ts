@@ -20,6 +20,22 @@ export type Sharing = {
 	runner?: string
 	/** The runner it's stuck on with no backup available, so that's only reported once. */
 	stalled?: string
+	/**
+	 * New instructions someone other than the runner asked for: they'd run on the runner's account,
+	 * so they wait for the runner's OK on a private card, and the current ones keep running.
+	 */
+	pending?: Revision
+}
+/** A held change to what a shared item runs. */
+export type Revision = {
+	id: string
+	/** Who asked for it. */
+	by: string
+	/** The runner who was asked; only the runner at the time of approval can approve. */
+	runner: string
+	/** The fields to change, as given. */
+	changes: Record<string, unknown>
+	at: string
 }
 type Shareable = Sharing & {
 	teamId: string
@@ -42,16 +58,53 @@ export const runnerPool = (item: Sharing & { userId: string }) => [
 	...new Set([item.userId, ...(item.backups ?? [])]),
 ]
 
-/** Two schedules that would post the same thing in the same place at the same times. */
-export function sameSchedule(
-	a: { channel: string; cron?: string; at?: string; post: string },
-	b: { channel: string; cron?: string; at?: string; post: string },
-): boolean {
-	const when = (job: { cron?: string; at?: string }) =>
+/** Who may act on an item: a shared one only through channel membership (owners who leave lose it too); a personal one only its owner. */
+export async function mayReach(
+	item: Sharing & { userId: string; channel: string },
+	person: Person,
+	member: (channel: string) => Promise<boolean>,
+): Promise<boolean> {
+	return item.shared ? member(item.channel) : item.userId === person.userId
+}
+
+type Schedule = {
+	channel: string
+	cron?: string
+	at?: string
+	timezone?: string
+	post: string
+	threadTs?: string
+}
+/** Canonical zone name, so aliases ("Asia/Calcutta", "Asia/Kolkata") compare equal where the runtime knows them. */
+function zone(timezone = "UTC") {
+	try {
+		return new Intl.DateTimeFormat("en-US", {
+			timeZone: timezone,
+		}).resolvedOptions().timeZone
+	} catch {
+		return timezone
+	}
+}
+/**
+ * Two schedules that would post the same thing in the same place at the same times: a cron in a
+ * different time zone, or a post into a different thread, is a different schedule.
+ */
+export function sameSchedule(a: Schedule, b: Schedule): boolean {
+	const when = (job: Schedule) =>
 		job.cron
-			? `cron ${job.cron.trim().split(/\s+/).join(" ")}`
-			: `at ${job.at}`
-	return a.channel === b.channel && a.post === b.post && when(a) === when(b)
+			? `cron ${job.cron.trim().split(/\s+/).join(" ")} ${zone(job.timezone)}`
+			: `at ${new Date(job.at ?? "").getTime()}`
+	const where = (job: Schedule) =>
+		`${job.channel} ${job.post}${job.post === "thread" ? ` ${job.threadTs ?? ""}` : ""}`
+	return where(a) === where(b) && when(a) === when(b)
+}
+
+/** A short hash of the fields that say what an item does, so a card can tell it's been changed since. */
+export function revisionOf(item: object, keys: readonly string[]): string {
+	const fields = item as Record<string, unknown>
+	return Bun.hash(
+		JSON.stringify(keys.map(key => [key, fields[key] ?? null])),
+	).toString(36)
 }
 
 /**
@@ -102,14 +155,22 @@ export async function nextRunner(
 	return null
 }
 
-/** Applies a failover decided by `nextRunner` to the stored item; what to tell maintainers, if anything. */
+/**
+ * Applies a failover decided by `nextRunner` to the stored item, inside the same serialized write
+ * that saves it, so it rechecks what may have changed while eligibility was being checked. What to
+ * tell maintainers, if anything; "stale" when `to` withdrew meanwhile (decide again).
+ */
 export function applyFailover(
 	item: Shareable,
 	from: string,
 	to: string | null,
-): "moved" | "stalled" | null {
+): "moved" | "stalled" | "stale" | null {
+	// Unshared meanwhile: it's personal and runs as its owner, never as a backup.
+	if (!item.shared) return null
 	// Someone else already moved it (another delivery, or a take-over): nothing more to say.
 	if (runnerOf(item) !== from) return null
+	// The chosen backup withdrew (or was the owner's pool changing) while they were being checked.
+	if (to && !runnerPool(item).includes(to)) return "stale"
 	if (to) {
 		item.runner = to === item.userId ? undefined : to
 		delete item.stalled
@@ -147,6 +208,14 @@ export function failoverText(
 	return outcome === "moved"
 		? `:arrows_counterclockwise: Shared ${kind} "${item.name}" in <#${item.channel}> now runs as <@${runnerOf(item)}>, because <@${from}> ${reason}. Anyone in the channel can take over as runner from laddu's Home tab.`
 		: `:double_vertical_bar: Shared ${kind} "${item.name}" in <#${item.channel}> is on hold: <@${from}> ${reason} and no backup runner can take over. Someone in the channel can opt in as a backup or take over as runner from laddu's Home tab.`
+}
+
+export function partialText(
+	kind: "automation" | "scheduled task",
+	item: Shareable,
+	runner: string,
+): string {
+	return `:warning: Shared ${kind} "${item.name}" in <#${item.channel}> stopped part way while running as <@${runner}>: they hit a usage or sign-in limit after it had already done something outside the conversation. It wasn't re-run as a backup, so nothing happens twice; check what it did before running it again.`
 }
 
 /** Members of a channel the person is in, memoised for one page or listing. */

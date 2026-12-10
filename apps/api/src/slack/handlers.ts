@@ -5,7 +5,8 @@ import type { App } from "@slack/bolt"
 import { ruleEvents, type SlackAutomations } from "./automations"
 import { registerShareCard } from "./channel-share-card"
 import { runnerOf } from "./channel-sharing"
-import { shareJob } from "./shared-schedules"
+import { registerRevisionCard } from "./revision-card"
+import { decideJobRevision, shareJob } from "./shared-schedules"
 import type { SlackForms } from "./forms"
 import type { BotConfig } from "../config"
 import { runTurn } from "../agent/agents"
@@ -94,6 +95,7 @@ import {
 	markRunning,
 	markStarted,
 	takeInterrupted,
+	watchScheduled,
 } from "../inflight"
 import {
 	forgetWords,
@@ -187,11 +189,16 @@ class TurnFailed extends Error {
 	}
 }
 
-/** One request: a message, or someone's reaction, /laddu or shortcut on it. */
-const triggerKey = (trigger: Trigger) =>
-	trigger.via
-		? `${trigger.channel}:${trigger.ts}:${trigger.via}:${trigger.userId}`
-		: `${trigger.channel}:${trigger.ts}`
+/**
+ * One request: a message, or someone's reaction, /laddu or shortcut on it. An answer with its own
+ * ID (a share card's) is keyed by that, since several can come back to the same thread.
+ */
+export const triggerKey = (trigger: Trigger) =>
+	trigger.via === "answer" && trigger.answerId
+		? `${trigger.channel}:${trigger.ts}:answer:${trigger.answerId}:${trigger.userId}`
+		: trigger.via
+			? `${trigger.channel}:${trigger.ts}:${trigger.via}:${trigger.userId}`
+			: `${trigger.channel}:${trigger.ts}`
 
 /** Slack can deliver an event twice (e.g. after a socket reconnect); answer each request once. */
 const handled = new Map<string, number>()
@@ -1054,7 +1061,9 @@ export function registerHandlers(
 	// Answers to `slack ask`, and decisions on risky actions: a turn of their own, or into theirs if
 	// one is running here.
 	const answer = (
-		question: Parameters<Parameters<typeof registerQuestions>[1]>[0],
+		question: Parameters<Parameters<typeof registerQuestions>[1]>[0] & {
+			answerId?: string
+		},
 		request: string,
 	) =>
 		void handle(app.client, config, botUserId, {
@@ -1066,23 +1075,36 @@ export function registerHandlers(
 			isDm: question.channel.startsWith("D"),
 			via: "answer",
 			request,
+			...(question.answerId ? { answerId: question.answerId } : {}),
 		})
 	registerQuestions(app, answer)
 	registerApprovals(app, answer)
 	// Sharing an automation or scheduled task to its channel: their decision on the private card.
 	registerShareCard(
 		app,
-		async (kind, person, id) => {
+		async (kind, person, id, revision) => {
 			if (kind === "schedule") {
-				const job = await shareJob(app.client, person, id)
+				const job = await shareJob(app.client, person, id, revision)
 				return `scheduled task "${job.name}" is now shared in <#${job.channel}>.`
 			}
 			if (!features) throw new Error("Automations aren't configured.")
-			const rule = await features.automations.share(person, id)
+			const rule = await features.automations.share(person, id, revision)
 			return `automation "${rule.name}" is now shared in <#${rule.channel}>.`
 		},
 		answer,
 	)
+	// The runner's OK on new instructions someone else gave a shared automation or scheduled task.
+	registerRevisionCard(app, async (kind, person, id, revision, approve) => {
+		if (kind === "schedule")
+			return decideJobRevision(app.client, person, id, revision, approve)
+		if (!features) throw new Error("Automations aren't configured.")
+		return features.automations.decideRevision(
+			person,
+			id,
+			revision,
+			approve,
+		)
+	})
 
 	// Keys they add when asked (`connections key request`): carry on like an answer.
 	registerKeys(app, { config, isAllowed }, (request, message) => {
@@ -1496,6 +1518,10 @@ export function scheduledRunner(
 			`Do it now. Your reply is posted ${where} as-is${job.post === "dm" ? "" : `; mention <@${job.userId}> if it's a reminder or needs their attention`}. If there's nothing worth posting this time (e.g. nothing changed), reply exactly [SILENT].`,
 		].join("\n")
 		let agentName: BotConfig["agent"] | undefined
+		// What this run does outside: a usage pause after any of it means it can't simply run again.
+		const watched = watchScheduled(
+			sessionKey(job.channel, job.threadTs, user.userId),
+		)
 		const turnTarget = {
 			...user,
 			channel: job.channel,
@@ -1664,6 +1690,12 @@ export function scheduledRunner(
 				const pauseAgent = agentName ?? config.agent
 				pauseForUsageLimit(user, failure, pauseAgent)
 				await notifyPauseOnce(pauseAgent, failure.message)
+				if (watched.actions.length) {
+					console.warn(
+						`[scheduler] ${job.id} "${job.name}" stopped part way after: ${watched.actions.join("; ")}`,
+					)
+					return "partial"
+				}
 				return "paused"
 			}
 			if (!willRetry(job))
@@ -1675,6 +1707,7 @@ export function scheduledRunner(
 				).catch(() => {})
 			return "failed"
 		} finally {
+			watched.stop()
 			clearTurnAttribution(turnTarget)
 		}
 	}

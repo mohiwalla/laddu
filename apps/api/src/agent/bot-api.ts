@@ -54,7 +54,7 @@ import {
 	wordsFor,
 	type ApprovalPayload,
 } from "../slack/approvals"
-import { markAction } from "../inflight"
+import { markAction, markScheduledAction } from "../inflight"
 import { sessionKey } from "../sessions"
 import {
 	askedFor,
@@ -74,8 +74,11 @@ import { chunkMarkdown, postMarkdownMessage, showTodos } from "../slack/reply"
 import type { SlackAutomations } from "../slack/automations"
 import type { SlackForms } from "../slack/forms"
 import { requestShare } from "../slack/channel-share-card"
+import { ruleRevision, ruleShareSummary } from "../slack/automations"
 import {
+	jobRevision,
 	jobShareable,
+	jobShareSummary,
 	listForPerson,
 	manageJob,
 	runnerCheck,
@@ -176,7 +179,11 @@ async function handleSchedule(
 		return reply(200, listing || "No scheduled tasks.")
 	}
 	if (request.method === "DELETE" && id) {
-		if ((await listJobs(teamId, userId)).some(job => job.id === id))
+		if (
+			(await listJobs(teamId, userId)).some(
+				job => job.id === id && !job.shared,
+			)
+		)
 			return (await removeJob(teamId, userId, id))
 				? reply(200, `Removed ${id}.`)
 				: reply(404, `No task ${id} of yours.`)
@@ -278,11 +285,8 @@ async function sharedJob(
 					caller,
 					"schedule",
 					id,
-					[
-						`*${job.name}* (${describeWhen(job)}), posting in <#${job.channel}>${job.post === "thread" ? " (in the thread it was set up in)" : ""}.`,
-						`*Who:* everyone in <#${job.channel}>, now and as people join, can see it and its run history and pause or resume it. You, and co-maintainers you name, can change or remove it; people who leave lose access.`,
-						`*Runs as:* you, on your own plan. Teammates can opt in as backup runners; if you hit a usage or sign-in limit or leave the channel, it moves to the next backup and you're told privately. Anyone in the channel can take over as runner.`,
-					].join("\n"),
+					jobShareSummary(job),
+					jobRevision(job),
 				),
 			)
 		}
@@ -622,11 +626,8 @@ async function handleSlack(
 						caller,
 						"automation",
 						rule.id,
-						[
-							`*${rule.name}*: on ${rule.event.replace(/_/g, " ")} in <#${rule.channel}>${rule.contains ? ` containing “${rule.contains}”` : ""}${rule.user ? ` by <@${rule.user}>` : ""}, ${rule.action === "task" ? `${systemName()} works on: ` : rule.action === "reaction" ? "react with :" : "post: "}${rule.text.slice(0, 300)}${rule.action === "reaction" ? ":" : ""}`,
-							`*Who:* everyone in <#${rule.channel}>, now and as people join, can see it and its delivery history and pause or resume it. You, and co-maintainers you name, can change or remove it; people who leave lose access.`,
-							`*Runs as:* you, on your own plan. Teammates can opt in as backup runners; if you hit a usage or sign-in limit or leave the channel, it moves to the next backup and you're told privately. Anyone in the channel can take over as runner.`,
-						].join("\n"),
+						ruleShareSummary(rule),
+						ruleRevision(rule),
 					),
 				)
 			}
@@ -1129,11 +1130,10 @@ async function guarded(
 		}
 	const response = await dispatch(fresh(), caller, deps, attribution)
 	const done = response.ok ? outsideAction(described) : null
-	if (done && !caller.scheduled)
-		await markAction(
-			sessionKey(caller.channel, caller.threadTs, caller.userId),
-			done,
-		).catch(() => {})
+	const session = sessionKey(caller.channel, caller.threadTs, caller.userId)
+	// Scheduled runs too, so one that pauses part way isn't replayed as a backup (#106).
+	if (done && caller.scheduled) markScheduledAction(session, done)
+	else if (done) await markAction(session, done).catch(() => {})
 	return response
 }
 

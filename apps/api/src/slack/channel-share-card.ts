@@ -18,19 +18,38 @@ type Pending = ShareAsker & {
 	kind: ShareKind
 	itemId: string
 	summary: string
+	/** Hash of the item as the card shows it; approving refuses if it changed since. */
+	revision?: string
 	askedAt: number
 }
-/** Shares the item for them once they approve; returns what was done. */
+/**
+ * Shares the item for them once they approve, if it's still the revision they saw; returns what
+ * was done. Throws `ShareChanged` when it changed since the card was posted.
+ */
 export type Sharer = (
 	kind: ShareKind,
 	person: Person,
 	itemId: string,
+	revision: string | undefined,
 ) => Promise<string>
-/** Tells laddu what they decided, as their next message in that thread. */
+/**
+ * Tells laddu what they decided, as their next message in that thread. `answerId` (the request's
+ * own ID) tells answers apart, so a second answer in the same thread isn't taken for a repeat.
+ */
 export type ShareDecided = (
-	asker: ShareAsker & { ts: string },
+	asker: ShareAsker & { ts: string; answerId: string },
 	message: string,
 ) => void
+
+/** The item changed since its card was posted: what it is now, for a fresh card. */
+export class ShareChanged extends Error {
+	constructor(
+		readonly summary: string,
+		readonly revision: string,
+	) {
+		super("It changed since the card was posted.")
+	}
+}
 
 const OPEN_MS = 24 * 3600_000
 const file = () => `${paths.dataDir}/channel-share-requests.json`
@@ -112,13 +131,18 @@ export async function requestShare(
 	kind: ShareKind,
 	itemId: string,
 	summary: string,
+	revision: string,
 ): Promise<string> {
 	const pending: Pending = {
-		...asker,
+		teamId: asker.teamId,
+		userId: asker.userId,
+		channel: asker.channel,
+		threadTs: asker.threadTs,
 		id: crypto.randomUUID(),
 		kind,
 		itemId,
 		summary,
+		revision,
 		askedAt: Date.now(),
 	}
 	await change(all => void all.push(pending))
@@ -165,7 +189,10 @@ export function registerShareCard(
 			console.warn("[share card] couldn't update the card", error),
 		)
 	const answer = (pending: Pending, message: string) =>
-		decided({ ...pending, ts: pending.threadTs }, message)
+		decided(
+			{ ...pending, ts: pending.threadTs, answerId: pending.id },
+			message,
+		)
 	const gone = (
 		respond: Respond,
 		taken: null | "not theirs",
@@ -181,7 +208,7 @@ export function registerShareCard(
 
 	app.action(
 		"channel_share_approve",
-		async ({ ack, body, action, respond }) => {
+		async ({ ack, body, action, respond, client }) => {
 			await ack()
 			if (body.type !== "block_actions" || !("value" in action)) return
 			const pending = await take(action.value ?? "", body.user.id)
@@ -191,7 +218,13 @@ export function registerShareCard(
 			}
 			const label = `${what(pending.kind)} ${pending.itemId}`
 			try {
-				const done = await share(pending.kind, pending, pending.itemId)
+				const done = await share(
+					pending.kind,
+					{ teamId: pending.teamId, userId: pending.userId },
+					pending.itemId,
+					// A card from before revisions were stored can't prove what it showed: re-ask.
+					pending.revision ?? "",
+				)
 				await close(
 					respond,
 					pending,
@@ -202,6 +235,28 @@ export function registerShareCard(
 					`They approved sharing ${label} with its channel. Done: ${done}`,
 				)
 			} catch (error) {
+				if (error instanceof ShareChanged) {
+					// Approving shares what the card showed or nothing: show them what it is now.
+					await close(
+						respond,
+						pending,
+						":arrows_counterclockwise: It changed since this card was posted, so it wasn't shared. A fresh card with what it is now is below.",
+					)
+					await requestShare(
+						client,
+						pending,
+						pending.kind,
+						pending.itemId,
+						error.summary,
+						error.revision,
+					).catch(failure =>
+						console.warn(
+							"[share card] couldn't post a fresh card",
+							failure,
+						),
+					)
+					return
+				}
 				const message =
 					error instanceof Error ? error.message : String(error)
 				await close(

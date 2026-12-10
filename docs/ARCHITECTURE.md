@@ -443,22 +443,36 @@ Rules require laddu to be in the channel. Link events additionally require match
 in Slack app settings. No rules are enabled merely by installing this feature.
 
 **Shared channel automations and schedules** (`slack/channel-sharing.ts`, `shared-schedules.ts`,
-`channel-share-card.ts`). A rule or scheduled task can be shared to its channel as one object,
+`channel-share-card.ts`, `revision-card.ts`). A rule or scheduled task can be shared to its channel as one object,
 never per-member copies. `share` only posts the owner a private card (Approve / Something else…
 with a box to correct the request, fed back to the agent / Deny); the item is shared on Approve.
-Sharing adds optional fields (`shared`, `maintainers`, `backups`, `runner`, `stalled`); missing
-fields mean personal, so existing rules and jobs need no migration. Every current channel member
-can list it, read its delivery or run history and pause or resume it (membership is checked live,
-so newcomers see it and leavers lose it); the owner and named co-maintainers can update or remove
-it and change co-maintainers. It runs as its runner (the owner unless someone took over) on that
+The card stores a hash of the item as shown; if it changed since, Approve shares nothing and posts
+a fresh card. Each answer is keyed by its request ID, so a second correction in the same thread
+isn't dropped as a repeat. Sharing adds optional fields (`shared`, `maintainers`, `backups`,
+`runner`, `stalled`, `pending`, plus `waitUntil` on jobs); missing fields mean personal, so
+existing rules and jobs need no migration. Every current channel member can list it, read its
+delivery or run history and pause or resume it. Membership is checked live and before ownership,
+so newcomers see it and leavers lose it, the owner included. The owner and named co-maintainers
+can update or remove it and change co-maintainers. A change to what runs on someone's account
+(switching a rule to a task, new task instructions for a rule or schedule) made by anyone other
+than the current runner is held as `pending`: the runner gets a private Approve / Deny card, and
+the current version keeps running until they approve. Filters, message text, reactions and names
+apply straight away. It runs as its runner (the owner unless someone took over) on that
 person's agent, plan and container. Before each delivery or run the runner is rechecked (channel
 member, allowed, no usage or sign-in pause on their engine, the #101 pause signal); if they fail,
 or the run comes back paused, it fails over to the next eligible person in the pool (owner, then
 backups in opt-in order, wrapping), runs the same delivery as them, and DMs the owner and
-co-maintainers once. With nobody eligible it goes on hold, reported once until it runs again. Any
-member can take over as runner. Adding a rule with the same trigger (event, channel, filters) as
-one already shared in that channel, or a schedule with the same channel, time and destination,
-is refused with a pointer to the shared one unless `allowDuplicate` is set. Shared rules still
+co-maintainers once. Eligibility is checked outside the store's lock, so the write that saves a
+failover rechecks that it's still shared, the chosen backup is still opted in and the runner
+hasn't changed; an item unshared meanwhile runs as its owner. A run is replayed only if it did
+nothing outside yet: scheduled runs record their outside actions (`watchScheduled` in
+`inflight.ts`), and one that pauses after any of them comes back `partial`, isn't re-run, and the
+maintainers get one DM saying it stopped part way and as whom. With nobody eligible it goes on
+hold, reported once until it runs again. Any member can take over as runner. Adding a rule with
+the same trigger (event, channel, filters) as one already shared in that channel, or a schedule
+with the same channel, cron time zone (or instant) and destination (thread included), is refused
+with a pointer to the shared one unless `allowDuplicate` is set; the share itself rechecks this in
+the same write, so two approvals at once can't both publish. Shared rules still
 count against the owner's 20. The Home tab lists them under "Shared in your channels".
 
 `slack form <JSON>` creates a channel button backed by a stored form definition. The button opens
@@ -532,7 +546,10 @@ can't schedule more tasks, and failed one-offs retry after 5, 15 and 30 minutes 
 One-offs missed by more than 6 hours while the bot was down are reported instead of run.
 A task that posts in a channel can be shared there (see shared channel automations above):
 members can pause or resume it (`paused`) and read its last ten runs, and it runs as its runner,
-failing over to backups on a usage or sign-in pause or when the runner leaves.
+failing over to backups on a usage or sign-in pause or when the runner leaves. A one-off that
+nobody eligible can run is `held`: it keeps its time and retries, rechecks every 10 minutes
+(`waitUntil`, never reported as missed) and runs as soon as someone opts in as a backup or takes
+over. A `partial` run (stopped part way after doing something outside) isn't retried.
 
 ## Memory, skills and reliability
 

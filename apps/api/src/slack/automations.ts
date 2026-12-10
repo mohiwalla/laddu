@@ -15,15 +15,21 @@ import {
 	applyFailover,
 	canMaintain,
 	failoverText,
+	mayReach,
 	memberCheck,
 	membership,
 	nextRunner,
 	notifyMaintainers,
+	partialText,
+	revisionOf,
 	runnerOf,
 	runnerPool,
 	type RunnerCheck,
 	type Sharing,
 } from "./channel-sharing"
+import { ShareChanged } from "./channel-share-card"
+import { askRunner } from "./revision-card"
+import { systemName } from "./system"
 
 export const ruleEvents = [
 	"member_joined_channel",
@@ -67,6 +73,7 @@ type Rule = Person & {
 	enabled: boolean
 	createdAt: string
 } & Sharing
+export type AutomationRule = Rule
 type Delivery = {
 	id: string
 	ruleId: string
@@ -100,6 +107,15 @@ const TRIGGER = [
 ] as const
 const sameTrigger = (a: Rule, b: Rule) =>
 	TRIGGER.every(key => a[key] === b[key])
+/** Another shared rule in the workspace with the same trigger. */
+const sharedTwin = (rule: Rule, rules: Rule[]) =>
+	rules.find(
+		other =>
+			other.shared &&
+			other.id !== rule.id &&
+			other.teamId === rule.teamId &&
+			sameTrigger(other, rule),
+	)
 const EDITABLE = [
 	"name",
 	"text",
@@ -110,6 +126,25 @@ const EDITABLE = [
 	"reaction",
 	"domain",
 ] as const
+
+/** What a rule does, for binding a confirmation card to the version it showed. */
+export const ruleRevision = (rule: Rule) =>
+	revisionOf(rule, [...TRIGGER, "name", "action", "text"])
+
+/** What sharing this rule means, as the confirmation card states it. */
+export const ruleShareSummary = (rule: Rule) =>
+	[
+		`*${rule.name}*: on ${rule.event.replace(/_/g, " ")} in <#${rule.channel}>${rule.contains ? ` containing “${rule.contains}”` : ""}${rule.user ? ` by <@${rule.user}>` : ""}, ${rule.action === "task" ? `${systemName()} works on: ` : rule.action === "reaction" ? "react with :" : "post: "}${rule.text.slice(0, 300)}${rule.action === "reaction" ? ":" : ""}`,
+		`*Who:* everyone in <#${rule.channel}>, now and as people join, can see it and its delivery history and pause or resume it. You, and co-maintainers you name, can change or remove it; people who leave lose access.`,
+		`*Runs as:* you, on your own plan. Teammates can opt in as backup runners; if you hit a usage or sign-in limit or leave the channel, it moves to the next backup and you're told privately. Anyone in the channel can take over as runner.`,
+	].join("\n")
+
+/**
+ * Whether changing `from` into `to` changes what runs on the runner's account: switching to a task,
+ * or new task instructions. Filters, message text and reactions don't.
+ */
+const executable = (from: Rule, to: Rule) =>
+	to.action === "task" && (from.action !== "task" || from.text !== to.text)
 
 /** The duplicate a new or newly shared rule would make in its channel, as a suggestion to use it. */
 function duplicateOf(rule: Rule, twin: Rule) {
@@ -152,7 +187,10 @@ export class SlackAutomations {
 			memberCheck(this.client, this.options.allowed)
 		)
 	}
-	/** The rule this person may act on: their own, or a shared one in a channel they're in. */
+	/**
+	 * The rule this person may act on: their own personal one, or a shared one in a channel they're
+	 * in now. Membership comes first for shared ones, so an owner who left loses it like anyone else.
+	 */
 	private async reachable(person: Person, id: unknown): Promise<Rule> {
 		await this.chain
 		const rule = (await this.read()).rules.find(
@@ -160,9 +198,7 @@ export class SlackAutomations {
 		)
 		if (
 			rule &&
-			(rule.userId === person.userId ||
-				(rule.shared &&
-					(await membership(this.client, person)(rule.channel))))
+			(await mayReach(rule, person, membership(this.client, person)))
 		)
 			return rule
 		throw new SlackToolError("Rule not found for this person.", 404)
@@ -280,13 +316,15 @@ export class SlackAutomations {
 			await this.chain
 			const state = await this.read()
 			const member = membership(this.client, person)
-			// Their own rules, then shared rules in channels they're in now (leavers lose them).
-			const rules: Rule[] = state.rules.filter(own)
+			// Their own personal rules, then shared rules in channels they're in now: leavers lose
+			// them, owners included.
+			const rules: Rule[] = state.rules.filter(
+				rule => own(rule) && !rule.shared,
+			)
 			for (const rule of state.rules)
 				if (
 					rule.shared &&
 					rule.teamId === person.teamId &&
-					!own(rule) &&
 					(await member(rule.channel))
 				)
 					rules.push(rule)
@@ -337,23 +375,48 @@ export class SlackAutomations {
 				throw new SlackToolError(
 					`Give at least one of ${EDITABLE.join(", ")} to change.`,
 				)
-			const fields = this.validate(changes, rule)
-			return this.edit(rule.id, maintainer, (found, state) => {
-				const next: Rule = { ...found }
-				for (const key of EDITABLE) delete next[key]
-				Object.assign(next, { name: found.name, ...fields })
-				const twin = state.rules.find(
-					other =>
-						other.shared &&
-						other.id !== found.id &&
-						other.teamId === found.teamId &&
-						sameTrigger(other, next),
-				)
-				if (twin && found.shared) throw duplicateOf(next, twin)
-				for (const key of EDITABLE) delete found[key]
-				Object.assign(found, next)
-				return found
-			})
+			this.validate(changes, rule)
+			const result = await this.edit(
+				rule.id,
+				maintainer,
+				(found, state) => {
+					const next = this.revised(found, changes, state)
+					// New instructions would run on the runner's account: theirs to approve.
+					if (
+						found.shared &&
+						executable(found, next) &&
+						runnerOf(found) !== person.userId
+					) {
+						found.pending = {
+							id: crypto.randomUUID(),
+							by: person.userId,
+							runner: runnerOf(found),
+							changes,
+							at: new Date().toISOString(),
+						}
+						return {
+							held: true,
+							rule: structuredClone(found),
+							next,
+						}
+					}
+					for (const key of EDITABLE) delete found[key]
+					Object.assign(found, next)
+					return { held: false, rule: found, next }
+				},
+			)
+			if (!result.held) return result.rule
+			await askRunner(
+				this.client,
+				"automation",
+				result.rule,
+				result.rule.pending!,
+				result.next.text,
+			)
+			return {
+				...result.rule,
+				note: `Not changed yet: the new instructions would run on <@${runnerOf(result.rule)}>'s account, so they got a private card to approve them. Until then it keeps running its current instructions.`,
+			}
 		}
 		if (operation === "maintainers") {
 			const rule = await this.reachable(person, input.id)
@@ -465,6 +528,7 @@ export class SlackAutomations {
 						"backups",
 						"runner",
 						"stalled",
+						"pending",
 					] as const)
 						delete found[key]
 					return found
@@ -546,18 +610,16 @@ export class SlackAutomations {
 				409,
 			)
 		await requireMember(this.client, person, rule.channel)
-		const state = await this.read()
-		const twin = state.rules.find(
-			other =>
-				other.shared &&
-				other.teamId === rule.teamId &&
-				sameTrigger(other, rule),
-		)
+		const twin = sharedTwin(rule, (await this.read()).rules)
 		if (twin) throw duplicateOf({ ...rule, shared: true }, twin)
 		return structuredClone(rule)
 	}
-	/** Shares the rule to its channel once they approved it on the confirmation card. */
-	async share(person: Person, id: string) {
+	/**
+	 * Shares the rule to its channel once they approved it on the confirmation card, if it's still
+	 * the version the card showed (`revision`). Uniqueness is checked again in the same write that
+	 * shares it, so two approvals at once can't both publish the same trigger.
+	 */
+	async share(person: Person, id: string, revision?: string) {
 		await this.shareable(person, id)
 		return this.edit(
 			id,
@@ -565,11 +627,81 @@ export class SlackAutomations {
 				rule.userId === person.userId
 					? null
 					: `Only <@${rule.userId}> can share it.`,
-			rule => {
+			(rule, state) => {
+				if (revision !== undefined && ruleRevision(rule) !== revision)
+					throw new ShareChanged(
+						ruleShareSummary(rule),
+						ruleRevision(rule),
+					)
+				if (rule.shared)
+					throw new SlackToolError(
+						`It's already shared in <#${rule.channel}>.`,
+						409,
+					)
+				const twin = sharedTwin(rule, state.rules)
+				if (twin) throw duplicateOf({ ...rule, shared: true }, twin)
 				rule.shared = true
 				return structuredClone(rule)
 			},
 		)
+	}
+	/** `found` with `changes` applied, validated; throws if that would duplicate a shared rule. */
+	private revised(
+		found: Rule,
+		changes: Record<string, unknown>,
+		state: State,
+	): Rule {
+		const fields = this.validate(changes, found)
+		const next: Rule = { ...found }
+		for (const key of EDITABLE) delete next[key]
+		Object.assign(next, { name: found.name, ...fields })
+		const twin = sharedTwin(next, state.rules)
+		if (twin && found.shared) throw duplicateOf(next, twin)
+		return next
+	}
+	/** The runner approves or denies a held change (the card in revision-card.ts). */
+	async decideRevision(
+		person: Person,
+		id: string,
+		revisionId: string,
+		approve: boolean,
+	): Promise<string> {
+		await this.reachable(person, id)
+		const result = await this.edit(
+			id,
+			() => null,
+			(found, state) => {
+				const revision = found.pending
+				if (!revision || revision.id !== revisionId)
+					throw new SlackToolError(
+						"That change isn't waiting any more: it was approved, denied or replaced by a newer one.",
+						409,
+					)
+				if (runnerOf(found) !== person.userId)
+					throw new SlackToolError(
+						`Only its runner, <@${runnerOf(found)}>, can approve it: it runs on their account. Ask <@${revision.by}> to send the change again so they're asked.`,
+						403,
+					)
+				delete found.pending
+				if (approve) {
+					const next = this.revised(found, revision.changes, state)
+					for (const key of EDITABLE) delete found[key]
+					Object.assign(found, next)
+				}
+				return { revision, rule: structuredClone(found) }
+			},
+		)
+		const verdict = approve ? "approved" : "denied"
+		if (result.revision.by !== person.userId)
+			await this.client.chat
+				.postMessage({
+					channel: result.revision.by,
+					text: `<@${person.userId}> ${verdict} your change to shared automation "${result.rule.name}" in <#${result.rule.channel}>${approve ? "; it runs the new instructions from now on" : "; it keeps its current instructions"}.`,
+				})
+				.catch(() => {})
+		return approve
+			? `:white_check_mark: Approved; "${result.rule.name}" runs the new instructions from now on.`
+			: `:no_entry_sign: Denied; "${result.rule.name}" keeps its current instructions.`
 	}
 	async receive(
 		teamId: string,
@@ -797,16 +929,26 @@ export class SlackAutomations {
 			const stored = state.rules.find(
 				candidate => candidate.id === rule.id,
 			)
+			// Rechecked in this write: unshared (runs as its owner), moved by someone else, or the
+			// chosen backup withdrew while being checked ("stale"): try the delivery again from there.
 			const outcome = stored ? applyFailover(stored, from, to) : null
-			const moved = stored && runnerOf(stored) !== from
+			const again =
+				!!stored &&
+				(outcome === "moved" ||
+					outcome === "stale" ||
+					!stored.shared ||
+					runnerOf(stored) !== from)
 			// Each runner change is one more try; bounded by the pool so it can't loop.
 			const retry =
-				moved && delivery.attempts <= runnerPool(rule).length + 1
+				again && delivery.attempts <= runnerPool(rule).length + 1
 			found.state = retry ? "pending" : "failed"
 			found.due = now
 			found.runner = from
-			found.error = `On hold: <@${from}> ${reason}${retry ? `; running it as <@${runnerOf(stored!)}> instead` : " and no backup runner can take over"}.`
-			return { outcome, saved: stored && structuredClone(stored) }
+			found.error = `On hold: <@${from}> ${reason}${retry ? (outcome === "moved" ? `; running it as <@${runnerOf(stored!)}> instead` : "; trying again") : " and no backup runner can take over"}.`
+			return {
+				outcome: outcome === "stale" ? null : outcome,
+				saved: stored && structuredClone(stored),
+			}
 		})
 		console.info(
 			`[slack rules] ${rule.id} ${delivery.id}: runner ${from} ${reason}; ${to ? `failover to ${to}` : "no backup"}`,
@@ -868,6 +1010,19 @@ export class SlackAutomations {
 				const reason = await this.check(as, rule.channel)
 				if (reason)
 					return await this.failover(rule, delivery, reason, now)
+				// Unshared, or its runner changed, while they were checked: start this delivery over.
+				await this.chain
+				const stored = (await this.read()).rules.find(
+					candidate => candidate.id === rule.id,
+				)
+				if (!stored?.shared || runnerOf(stored) !== runner)
+					return await this.change(state => {
+						const found = state.deliveries.find(
+							candidate => candidate.id === delivery.id,
+						)!
+						found.state = "pending"
+						found.due = now
+					})
 			}
 			try {
 				await requireMember(this.client, as, rule.channel)
@@ -938,6 +1093,24 @@ export class SlackAutomations {
 						createdAt: rule.createdAt,
 						failures: 99,
 					})
+					// Stopped part way after doing something outside: running it again as anyone
+					// could repeat that, so it stops here and the maintainers hear once.
+					if (outcome === "partial" && rule.shared) {
+						await this.change(state => {
+							const found = state.deliveries.find(
+								candidate => candidate.id === delivery.id,
+							)!
+							found.state = "failed"
+							found.runner = runner
+							found.error = `Stopped part way as <@${runner}> (usage or sign-in limit) after doing something outside; not re-run.`
+						})
+						await notifyMaintainers(
+							this.client,
+							rule,
+							partialText("automation", rule, runner),
+						)
+						return
+					}
 					if (outcome === "paused" && rule.shared)
 						return await this.failover(
 							rule,
@@ -945,7 +1118,7 @@ export class SlackAutomations {
 							"is paused on a usage or sign-in limit",
 							now,
 						)
-					if (outcome === "paused") {
+					if (outcome === "paused" || outcome === "partial") {
 						paused = true
 						problem = "Paused due to account usage or sign-in limit"
 					} else if (outcome === "failed")
