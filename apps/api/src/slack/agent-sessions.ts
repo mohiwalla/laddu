@@ -103,45 +103,9 @@ function recover(session: Session) {
 	return session.updates
 }
 
-/** Every AgentSessions, so something outside a thread (a revoked key) can stop someone's runs. */
-const everywhere = new Set<AgentSessions>()
-
-/**
- * Stops everything already running for this person, in every thread (queued requests start later
- * and see things as they are then). Returns the threads it stopped something in.
- */
-export function stopRunning(
-	userId: string,
-): { channel: string; threadTs: string }[] {
-	return [...everywhere].flatMap(sessions => sessions.stopAll(userId))
-}
-
 /** Slack has one agent status per thread, even when several people ask laddu at once. */
 export class AgentSessions {
 	private sessions = new Map<string, Session>()
-
-	constructor() {
-		everywhere.add(this)
-	}
-
-	/** Stops this person's started runs in every thread here. */
-	stopAll(userId: string): { channel: string; threadTs: string }[] {
-		const stopped = []
-		for (const session of this.sessions.values())
-			for (const run of session.runs)
-				if (
-					run.userId === userId &&
-					run.started &&
-					!run.controller.signal.aborted
-				) {
-					run.controller.abort()
-					stopped.push({
-						channel: session.channel,
-						threadTs: session.threadTs,
-					})
-				}
-		return stopped
-	}
 
 	track(client: App["client"], target: ReplyTarget) {
 		const key = `${target.channel}:${target.threadTs}`

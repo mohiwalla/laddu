@@ -961,6 +961,9 @@ const READS_BODY = new Set([
 	"slack/automate",
 	"ms/request",
 	"ado/write",
+	"share/skill",
+	"share/key",
+	"share/revoke",
 ])
 
 /**

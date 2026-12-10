@@ -123,8 +123,19 @@ def link_skills(dest, flat):
 RESERVED = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM", "LANG", "TZ",
             "TMPDIR", "IFS", "ENV", "BASH_ENV", "CDPATH", "PS1", "PS2", "PS4", "PROMPT_COMMAND",
             "HOSTNAME", "DISPLAY", "RUST_LOG", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-            "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"}
-RESERVED_PREFIXES = ("LD_", "DYLD_", "LADDU_", "CODEX_", "OPENCODE_", "CLAUDE_", "BASH_FUNC_", "LC_",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+            # Bash's own variables: read-only ones (SHELLOPTS, UID…) abort an export, the rest
+            # change how the shell behaves.
+            "SHELLOPTS", "BASHOPTS", "BASH", "BASHPID", "PS0", "PS3", "UID", "EUID", "PPID",
+            "GROUPS", "SHLVL", "OPTIND", "OPTARG", "OPTERR", "PIPESTATUS", "FUNCNAME", "LINENO",
+            "RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "DIRSTACK",
+            "HOSTTYPE", "MACHTYPE", "OSTYPE", "POSIXLY_CORRECT", "GLOBIGNORE", "FIGNORE",
+            "EXECIGNORE", "TIMEFORMAT", "TMOUT", "INPUTRC", "MAIL", "MAILPATH", "MAILCHECK",
+            "COLUMNS", "LINES", "CHILD_MAX", "PROMPT_DIRTRIM", "HOSTFILE",
+            "HISTFILE", "HISTSIZE", "HISTFILESIZE", "HISTCONTROL", "HISTIGNORE", "HISTTIMEFORMAT",
+            "HISTCMD"}
+RESERVED_PREFIXES = ("LD_", "DYLD_", "LADDU_", "CODEX_", "OPENCODE_", "CLAUDE_", "BASH_",
+                     "COMP_", "READLINE_", "LC_",
                      "XDG_", "SSH_", "GIT_", "NODE_", "NPM_CONFIG_", "PYTHON", "PERL", "RUBY", "DOCKER_")
 KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 

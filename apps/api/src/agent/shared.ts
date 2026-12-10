@@ -248,6 +248,56 @@ const RESERVED_KEYS = new Set([
 	"SSL_CERT_DIR",
 	"CURL_CA_BUNDLE",
 	"REQUESTS_CA_BUNDLE",
+	// Bash's own variables: read-only ones (SHELLOPTS, UID…) abort an export, the rest change
+	// how the shell behaves.
+	"SHELLOPTS",
+	"BASHOPTS",
+	"BASH",
+	"BASHPID",
+	"PS0",
+	"PS3",
+	"UID",
+	"EUID",
+	"PPID",
+	"GROUPS",
+	"SHLVL",
+	"OPTIND",
+	"OPTARG",
+	"OPTERR",
+	"PIPESTATUS",
+	"FUNCNAME",
+	"LINENO",
+	"RANDOM",
+	"SRANDOM",
+	"SECONDS",
+	"EPOCHSECONDS",
+	"EPOCHREALTIME",
+	"DIRSTACK",
+	"HOSTTYPE",
+	"MACHTYPE",
+	"OSTYPE",
+	"POSIXLY_CORRECT",
+	"GLOBIGNORE",
+	"FIGNORE",
+	"EXECIGNORE",
+	"TIMEFORMAT",
+	"TMOUT",
+	"INPUTRC",
+	"MAIL",
+	"MAILPATH",
+	"MAILCHECK",
+	"COLUMNS",
+	"LINES",
+	"CHILD_MAX",
+	"PROMPT_DIRTRIM",
+	"HOSTFILE",
+	"HISTFILE",
+	"HISTSIZE",
+	"HISTFILESIZE",
+	"HISTCONTROL",
+	"HISTIGNORE",
+	"HISTTIMEFORMAT",
+	"HISTCMD",
 ])
 const RESERVED_PREFIXES = [
 	"LD_",
@@ -256,7 +306,9 @@ const RESERVED_PREFIXES = [
 	"CODEX_",
 	"OPENCODE_",
 	"CLAUDE_",
-	"BASH_FUNC_",
+	"BASH_",
+	"COMP_",
+	"READLINE_",
 	"LC_",
 	"XDG_",
 	"SSH_",
@@ -418,4 +470,71 @@ export function materialise(
 		})
 	chains.set(key, run)
 	return run
+}
+
+/** Why a turn was stopped: a key it could read stopped being shared with them. */
+export class SharedKeyRevoked extends Error {}
+
+type RunningTurn = {
+	teamId: string
+	userId: string
+	/** Shares that were in their folder at some point during the turn, so it could have read them. */
+	loaded: Set<string>
+	controller: AbortController
+}
+
+/** Every turn running now, whatever started it (a message, a scheduled task, an automation). */
+const running = new Set<RunningTurn>()
+
+/** Notes shares in their folder against each of their running turns: those turns can read them. */
+export function noteLoaded(
+	user: { teamId: string; userId: string },
+	ids: Iterable<string>,
+) {
+	for (const turn of running)
+		if (turn.teamId === user.teamId && turn.userId === user.userId)
+			for (const id of ids) turn.loaded.add(id)
+}
+
+/** Stops every running turn that could have read this share. Returns whose, once per turn. */
+export function stopTurnsLoading(
+	itemId: string,
+	reason: SharedKeyRevoked,
+): { teamId: string; userId: string }[] {
+	const stopped = []
+	for (const turn of running)
+		if (turn.loaded.has(itemId) && !turn.controller.signal.aborted) {
+			turn.controller.abort(reason)
+			stopped.push({ teamId: turn.teamId, userId: turn.userId })
+		}
+	return stopped
+}
+
+/**
+ * Runs a turn so a revoke can stop it (`stopTurnsLoading`): registered before its shared folder
+ * is brought up to date, so whatever that lays out is noted against it. Stopped that way, it
+ * fails with the SharedKeyRevoked reason; the caller's own `signal` still stops it as before.
+ */
+export async function trackTurn<T>(
+	user: { teamId: string; userId: string },
+	signal: AbortSignal | undefined,
+	run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const controller = new AbortController()
+	const turn = { ...user, loaded: new Set<string>(), controller }
+	const forward = () => controller.abort(signal?.reason)
+	if (signal?.aborted) forward()
+	else signal?.addEventListener("abort", forward, { once: true })
+	running.add(turn)
+	const revoked = () => controller.signal.reason instanceof SharedKeyRevoked
+	try {
+		const result = await run(controller.signal)
+		if (revoked()) throw controller.signal.reason
+		return result
+	} catch (error) {
+		throw revoked() ? controller.signal.reason : error
+	} finally {
+		running.delete(turn)
+		signal?.removeEventListener("abort", forward)
+	}
 }

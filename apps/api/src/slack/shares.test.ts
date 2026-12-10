@@ -11,9 +11,9 @@ import type { BotConfig } from "../config"
 import { paths } from "../config"
 import * as tools from "../agent/tools"
 import * as sharedFiles from "../agent/shared"
-import { beforeTurn, personDir } from "../agent/shared"
+import { beforeTurn, personDir, SharedKeyRevoked } from "../agent/shared"
 import { resetShares, shares } from "../shares"
-import { AgentSessions } from "./agent-sessions"
+import { AGENTS, runTurn } from "../agent/agents"
 import {
 	handleShareApi,
 	reconcileAll,
@@ -1267,7 +1267,7 @@ test("a reserved name (PATH, HOME, LD_*, CODEX_HOME, LADDU_*…) can't be shared
 	await Bun.$`rm -rf ${root}`.quiet()
 })
 
-test("revoking a key stops recipients' running turns and tells them why", async () => {
+test("revoking a key stops every running turn that could read it: in a thread, scheduled or an automation", async () => {
 	const { client, posted } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
 	const { actions } = register(client)
 	await api(client, caller(KAMAL), "key", {
@@ -1281,37 +1281,70 @@ test("revoking a key stops recipients' running turns and tells them why", async 
 	await actions.laddu_share_auto!(
 		click(client, ASHIMA, (await shares()).offers[0]!.id),
 	)
-	const sessions = new AgentSessions()
-	const quiet = {
-		...client,
-		apiCall: async () => ({}),
-	} as unknown as App["client"]
-	const hers = sessions.track(quiet, {
-		channel: "C9",
-		threadTs: "5.5",
-		userId: ASHIMA,
-		teamId: team,
-	})
-	await hers.start()
-	const others = sessions.track(quiet, {
-		channel: "C9",
-		threadTs: "6.6",
-		userId: ADMIN,
-		teamId: team,
-	})
-	await others.start()
-	const before = posted.length
-	await api(client, caller(KAMAL), "revoke", {
-		kind: "key",
-		name: "TREG_API_KEY",
-	})
-	expect(hers.signal.aborted).toBe(true)
-	expect(others.signal.aborted).toBe(false)
-	const told = posted
-		.slice(before)
-		.find(message => message.channel === ASHIMA)!
-	expect(JSON.stringify(told)).toContain("stopped")
-	expect(JSON.stringify(told)).toContain("TREG_API_KEY")
+	let started = 0
+	const agent = spyOn(AGENTS.codex, "runTurn").mockImplementation(
+		options =>
+			new Promise((_, reject) => {
+				started++
+				options.signal?.addEventListener("abort", () =>
+					reject(options.signal!.reason),
+				)
+			}),
+	)
+	const turn = (
+		userId: string,
+		extra: Partial<Parameters<typeof runTurn>[0]> = {},
+	) =>
+		runTurn({
+			config: { ...config, agent: "codex" } as BotConfig,
+			user: { teamId: team, userId },
+			input: "hi",
+			...extra,
+		}).then(
+			() => "finished",
+			(error: unknown) => error,
+		)
+	const stop = new AbortController()
+	const settled: unknown[] = []
+	try {
+		const inThread = turn(ASHIMA, { signal: new AbortController().signal })
+		const scheduled = turn(ASHIMA, {
+			slack: {
+				channel: "C9",
+				threadTs: "5.5",
+				timezone: "UTC",
+				scheduled: true,
+			},
+		})
+		const automation = turn(ASHIMA)
+		// Admin isn't in #sales, so never had the key: that turn goes on.
+		void turn(ADMIN, { signal: stop.signal }).then(result =>
+			settled.push(result),
+		)
+		while (started < 4) await Bun.sleep(1)
+		const before = posted.length
+		await api(client, caller(KAMAL), "revoke", {
+			kind: "key",
+			name: "TREG_API_KEY",
+		})
+		for (const result of await Promise.all([
+			inThread,
+			scheduled,
+			automation,
+		]))
+			expect(result).toBeInstanceOf(SharedKeyRevoked)
+		await Bun.sleep(5)
+		expect(settled).toHaveLength(0)
+		const told = posted
+			.slice(before)
+			.find(message => message.channel === ASHIMA)!
+		expect(JSON.stringify(told)).toContain("stopped")
+		expect(JSON.stringify(told)).toContain("TREG_API_KEY")
+		expect(JSON.stringify(told)).toContain("3 requests")
+	} finally {
+		stop.abort()
+		agent.mockRestore()
+	}
 })
 
 test("a key's note can't contain its value, or part of it", async () => {
@@ -1621,4 +1654,105 @@ test("when the folder can't be rewritten before a turn, channel shares are taken
 			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
+})
+
+const SHELL_NAMES = [
+	"SHELLOPTS",
+	"BASHOPTS",
+	"BASH",
+	"BASHPID",
+	"BASH_ARGV",
+	"BASH_COMPAT",
+	"IFS",
+	"PS1",
+	"PS3",
+	"PS4",
+	"PROMPT_COMMAND",
+	"ENV",
+	"UID",
+	"EUID",
+	"PPID",
+	"GROUPS",
+	"HISTFILE",
+	"POSIXLY_CORRECT",
+	"GLOBIGNORE",
+]
+
+test("shell control names (SHELLOPTS, BASH_*, IFS, PS1-4, UID…) can't be shared as keys or exported from one", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	register(client)
+	for (const name of SHELL_NAMES) {
+		const response = await api(client, caller(KAMAL), "key", {
+			name,
+			to: "#sales",
+			note: "x",
+		})
+		expect([name, response.status]).toEqual([name, 400])
+		expect(response.text).toContain("reserved")
+	}
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const shared = `${root}/shared`
+	const items = []
+	for (const name of [...SHELL_NAMES, "TREG_API_KEY"]) {
+		await Bun.write(`${shared}/keys/x/${name}`, "v", { createPath: true })
+		items.push({
+			kind: "key",
+			name,
+			qualifier: "team",
+			path: `${shared}/keys/x/${name}`,
+		})
+	}
+	await Bun.write(`${shared}/index.json`, JSON.stringify({ items }))
+	expect(
+		Object.keys(
+			await keyEnv(root, shared, `${team}.${ASHIMA}.C1.1.1.0.sig`),
+		),
+	).toEqual(["TREG_API_KEY"])
+	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("a key the shell won't take (a read-only name) is skipped; the agent still starts", async () => {
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	await Bun.write(`${root}/home/.laddu/keys/MY_KEY`, "mine", {
+		createPath: true,
+	})
+	await Bun.write(`${root}/home/.laddu/keys/UID`, "1", { createPath: true })
+	await Bun.write(`${root}/TREG_API_KEY`, "shared")
+	await Bun.write(`${root}/SHELLOPTS`, "x")
+	await Bun.write(
+		`${root}/key-env`,
+		`#!/bin/sh\necho TREG_API_KEY=${root}/TREG_API_KEY\necho SHELLOPTS=${root}/SHELLOPTS\n`,
+	)
+	await Bun.$`chmod +x ${root}/key-env`.quiet()
+	for (const agent of ["codex", "claude", "agy", "opencode"]) {
+		const script = await Bun.file(
+			`${import.meta.dir}/../../scripts/${agent}-docker.sh`,
+		).text()
+		const loops = script
+			.split("\n")
+			.reduce<{ lines: string[]; inside: boolean }>(
+				(state, line) => {
+					if (/^\s*for (key|pair) in .*(keys|key-env)/.test(line))
+						state.inside = true
+					if (state.inside) state.lines.push(line)
+					if (state.inside && /^\s*done &&/.test(line))
+						state.inside = false
+					return state
+				},
+				{ lines: [], inside: false },
+			)
+			.lines.join("\n")
+			.replace("/opt/laddu/runtime/bin/share key-env", `${root}/key-env`)
+		expect(loops).toContain("key-env")
+		const out =
+			await Bun.$`bash -c ${`${loops}\necho "launched $MY_KEY $TREG_API_KEY"`}`
+				.env({ ...Bun.env, HOME: `${root}/home` })
+				.nothrow()
+				.quiet()
+		expect([agent, out.stdout.toString().trim()]).toEqual([
+			agent,
+			"launched mine shared",
+		])
+	}
+	await Bun.$`rm -rf ${root}`.quiet()
 })

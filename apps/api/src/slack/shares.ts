@@ -24,6 +24,7 @@ import {
 	hashFiles,
 	layoutSig,
 	materialise,
+	noteLoaded,
 	onTurn,
 	personDir,
 	personDirs,
@@ -34,7 +35,9 @@ import {
 	reservedKeyName,
 	restage,
 	secretHashAsync,
+	SharedKeyRevoked,
 	stage,
+	stopTurnsLoading,
 	unmountChannels,
 	validSkillName,
 	type ExportedFile,
@@ -71,7 +74,6 @@ import {
 } from "../shares"
 import { object, requireMember, resolveChannel } from "./api"
 import { refreshHome } from "./home"
-import { stopRunning } from "./agent-sessions"
 import { people, recipient } from "./messaging"
 import { systemName } from "./system"
 
@@ -799,6 +801,11 @@ export function syncPerson(
 			const store = await shares()
 			const isMember = await membership(client, store, person, beforeTurn)
 			const active = activeFor(store, person, isMember)
+			// Their running turns can read what's there now and what's laid out next.
+			noteLoaded(person, [
+				...(store.mounts[key]?.items ?? []),
+				...active.map(entry => entry.item.id),
+			])
 			const sig = layoutSig(active)
 			if (
 				store.mounts[key]?.sig === sig &&
@@ -1046,10 +1053,7 @@ export async function unpublish(
 	revoke(store, item.id)
 	await saveShares()
 	// A key was in the environment of turns already running for anyone who had it: stop those.
-	if (item.kind === "key")
-		for (const mount of Object.values(store.mounts))
-			if (mount.items.includes(item.id))
-				await stopTurnsUsing(client, item, mount)
+	if (item.kind === "key") await stopTurnsUsing(client, item)
 	await closeOtherCards(
 		client,
 		item,
@@ -1093,27 +1097,37 @@ export async function unpublish(
 	return left
 }
 
-/** Stops someone's running turns after a key they had is revoked, and tells them why. */
-async function stopTurnsUsing(
-	client: WebClient,
-	item: SharedItem,
-	person: Person,
-) {
-	const stopped = stopRunning(person.userId)
-	if (!stopped.length) return
-	console.log(
-		`[shares] ${personKey(person)}: stopped ${stopped.length} running turn(s) after ${qualifiedName(item)} was revoked`,
-	)
-	await dm(client, person, {
-		text: `Stopped your request: ${item.name} isn't shared with you any more`,
-		blocks: [
-			section(
-				`:lock:  <@${item.publisher}> stopped sharing the key *${escape(item.name)}*, so I stopped what I was working on for you (${stopped.length === 1 ? "1 request" : `${stopped.length} requests`}) that could have been using it. Ask again to carry on without it.`,
-			),
-		],
-	}).catch(error =>
-		console.warn(`[shares] couldn't tell ${personKey(person)}`, error),
-	)
+/**
+ * Stops every running turn (in a thread, scheduled or an automation) that could read a key that
+ * was just revoked, and tells each person why.
+ */
+async function stopTurnsUsing(client: WebClient, item: SharedItem) {
+	const stopped = new Map<string, { person: Person; count: number }>()
+	for (const person of stopTurnsLoading(
+		item.id,
+		new SharedKeyRevoked(
+			`<@${item.publisher}> stopped sharing the key ${item.name}, so this request was stopped. Ask again to carry on without it.`,
+		),
+	)) {
+		const entry = stopped.get(personKey(person)) ?? { person, count: 0 }
+		entry.count++
+		stopped.set(personKey(person), entry)
+	}
+	for (const { person, count } of stopped.values()) {
+		console.log(
+			`[shares] ${personKey(person)}: stopped ${count} running turn(s) after ${qualifiedName(item)} was revoked`,
+		)
+		await dm(client, person, {
+			text: `Stopped your request: ${item.name} isn't shared with you any more`,
+			blocks: [
+				section(
+					`:lock:  <@${item.publisher}> stopped sharing the key *${escape(item.name)}*, so I stopped what I was working on for you (${count === 1 ? "1 request" : `${count} requests`}) that could have been using it. Ask again to carry on without it.`,
+				),
+			],
+		}).catch(error =>
+			console.warn(`[shares] couldn't tell ${personKey(person)}`, error),
+		)
+	}
 }
 
 /** "Still removing it from …" when a revoke hasn't reached everyone yet. */

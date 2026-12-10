@@ -26,11 +26,11 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     done
   done &&
   for key in "$HOME"/.laddu/keys/*; do
-    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" 2>/dev/null || true ;; esac ;; esac
   done &&
   for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
     name="${pair%%=*}" file="${pair#*=}"
-    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" ;; esac ;; esac
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
   done &&
   { /opt/laddu/runtime/bin/share link-skills "$config/config/skills" --flat || true; } &&
   connections sync &&
