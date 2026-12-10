@@ -608,9 +608,12 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   never posts or logs it; the store holds only a fingerprint keyed with a host secret. The sender
   card warns that recipients' agents can read the value until it's revoked. A note that contains
   the value, or any 12 characters of it in a row, is refused before a card is posted. Reserved
-  names (`PATH`, `HOME`, `SHELL`, `LD_*`, `CODEX_*`, `LADDU_*`, proxy and CA settings, …;
-  `reservedKeyName` in `agent/shared.ts`, mirrored in `runtime/share`) can't be shared, since
-  they'd change how the agent runs rather than give it a credential. Recipients get the file
+  names (`PATH`, `HOME`, `SHELL`, `LD_*`, `CODEX_*`, `LADDU_*`, proxy and CA settings, Bash's
+  own variables such as `SHELLOPTS`, `BASHOPTS`, `BASH_*`, `IFS`, `PS0`-`PS4`, `PROMPT_COMMAND`,
+  `ENV`, `UID`/`EUID`/`PPID`, …; `reservedKeyName` in `agent/shared.ts`, mirrored in
+  `runtime/share`) can't be shared, since they'd change how the agent runs rather than give it a
+  credential. The wrappers' export loops skip any assignment the shell refuses (a read-only name)
+  instead of aborting the launch. Recipients get the file
   read-only at `/opt/laddu/shared/keys/<share>/NAME`, one folder per share
   (`everyone-<publisher>`, `channel-<id>-<publisher>`, `person-<publisher>`), so a `#team` key and
   an Everyone key of the same name never share a path. Never inside a skill; their own
@@ -619,9 +622,13 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   turns in different channels can't swap keys. The key shared into the current channel wins over
   theirs, theirs wins elsewhere, a lone shared key is used when they have none, and several
   leave it unset so laddu asks once. `connections key list` shows each with where it's from and
-  what it's for. Stopping a share removes it from every container at once, stops the turns
-  already running for anyone who had it (they get a DM saying why; `stopRunning` in
-  `slack/agent-sessions.ts`), and DMs the publisher to rotate it upstream.
+  what it's for. Stopping a share removes it from every container at once, stops every running
+  turn that could read it, whatever started it (a message, a scheduled task, an automation:
+  `runTurn` tracks each turn with the shares laid out in its folder while it runs, `trackTurn` and
+  `stopTurnsLoading` in `agent/shared.ts`; those people get a DM saying why), and DMs the
+  publisher to rotate it upstream. A successful `share revoke`, `share skill` or `share key`
+  counts as done outside the conversation (`outsideAction` in `agent/actions.ts`), so a cut-off
+  run that already did one isn't replayed.
 - **Duplicate events.** Slack can redeliver an event (e.g. after a socket reconnect); each message
   is answered once (in-memory, 10 minutes).
 - **Failures.** `agent/errors.ts` sorts them: usage limit (message with the reset time; Codex
