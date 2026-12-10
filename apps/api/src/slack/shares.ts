@@ -634,7 +634,7 @@ export async function prepareShare(
 		base: current?.version ?? 0,
 		generation: generationOf(store, {
 			teamId: asker.teamId,
-			kind: "skill",
+			kind,
 			name,
 			scope,
 			publisher: asker.userId,
