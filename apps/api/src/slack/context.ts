@@ -110,6 +110,8 @@ export type Trigger = {
 	 * mentioned, so laddu decides whether it's for it.
 	 */
 	untagged?: "alone" | "group"
+	/** For `answer`: the ID of what was answered, when several answers can come to one thread. */
+	answerId?: string
 	/**
 	 * For `command`/`shortcut`: what they typed. For `reaction`: the emoji's name. For `answer`:
 	 * their answer to a question laddu asked with `slack ask`.

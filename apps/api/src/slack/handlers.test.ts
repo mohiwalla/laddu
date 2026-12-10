@@ -27,7 +27,7 @@ import {
 	rememberToolSignIn,
 	resumeAfterSignIn,
 } from "./continuations"
-import { registerHandlers, scheduledRunner } from "./handlers"
+import { registerHandlers, scheduledRunner, triggerKey } from "./handlers"
 
 const botUserId = "U_LADDU"
 const userId = "U_PERSON"
@@ -3178,5 +3178,206 @@ test("OpenCode free_limit shows the multi-provider connect picker and resumes af
 		clearUsagePause(ocPerson, "opencode")
 		await setPreferences(ocPerson, { agent: undefined })
 		for (const spy of extraSpies) spy.mockRestore()
+	}
+})
+
+test("a shared scheduled task runs on its runner's account, and their pause is theirs", async () => {
+	const owner = { teamId: "T_SHARED_RUN", userId: "U_SHARED_OWNER" }
+	const runner = `U_SHARED_RUNNER_${crypto.randomUUID().slice(0, 8)}`
+	const postMessage = mock(async (_args: unknown) => ({ ok: true }))
+	const open = mock(async ({ users }: { users: string }) => ({
+		channel: { id: `D_${users}` },
+	}))
+	const client = {
+		chat: { postMessage },
+		conversations: { open },
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	const runSpy = spyOn(agents, "runTurn").mockResolvedValueOnce({
+		threadId: "shared-1",
+		text: "Pipeline digest.",
+		files: [],
+		skipped: [],
+	})
+	const uploadSpy = spyOn(attachments, "uploadFiles").mockResolvedValue(
+		undefined,
+	)
+	const learnSpy = spyOn(learning, "afterTurn").mockResolvedValue(undefined)
+	const job = {
+		id: "shared-job",
+		...owner,
+		name: "Pipeline digest",
+		task: "Summarize leads",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel" as const,
+		channel: "C_PIPE",
+		threadTs: "1.001",
+		createdAt: "2026-12-10T00:00:00Z",
+		shared: true,
+		runner,
+	}
+	try {
+		const scheduled = scheduledRunner(client, {
+			agent: "codex",
+		} as BotConfig)
+		expect(await scheduled.run(job)).toBe("done")
+		const turn = runSpy.mock.calls[0]?.[0] as {
+			user: { userId: string }
+			input: string
+		}
+		expect(turn.user.userId).toBe(runner)
+		expect(turn.input).toContain("set up by Owner (<@U_SHARED_OWNER>)")
+		expect(turn.input).toContain(
+			`you're running it for the channel as <@${runner}>`,
+		)
+
+		// The runner hits their limit: the pause DM goes to the runner, not the owner.
+		runSpy.mockRejectedValueOnce(
+			new AgyLimitError("⚠ Individual quota reached. Resets in 45m."),
+		)
+		const configSpy = spyOn(preferences, "configFor").mockImplementation(
+			async config => ({ ...config, agent: "agy" }),
+		)
+		try {
+			expect(await scheduled.run(job)).toBe("paused")
+		} finally {
+			configSpy.mockRestore()
+		}
+		expect(open).toHaveBeenCalledWith({ users: runner })
+		expect(
+			usagePause({ teamId: owner.teamId, userId: runner }, "agy"),
+		).toContain("quota")
+		expect(usagePause(owner, "agy")).toBeNull()
+	} finally {
+		runSpy.mockRestore()
+		uploadSpy.mockRestore()
+		learnSpy.mockRestore()
+	}
+})
+
+test("two answers to share cards in the same thread are two requests, not a repeat", () => {
+	const answer = {
+		teamId: "T1",
+		userId: "U_KAMAL",
+		channel: "C_PIPE",
+		ts: "10.000",
+		threadTs: "10.000",
+		isDm: false,
+		via: "answer" as const,
+	}
+	expect(triggerKey({ ...answer, answerId: "share-1" })).not.toBe(
+		triggerKey({ ...answer, answerId: "share-2" }),
+	)
+})
+
+test("a scheduled run that hits a usage limit after doing something outside reports it stopped part way", async () => {
+	const person = {
+		teamId: "T_PARTIAL",
+		userId: `U_PARTIAL_${crypto.randomUUID().slice(0, 8)}`,
+	}
+	const client = {
+		chat: { postMessage: mock(async () => ({ ok: true })) },
+		conversations: {
+			open: async () => ({ channel: { id: "D_PARTIAL" } }),
+		},
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	const job = {
+		id: "partial-job",
+		...person,
+		name: "Lead follow-ups",
+		task: "Email each new lead.",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel" as const,
+		channel: "C_PIPE",
+		threadTs: "1.001",
+		createdAt: "2026-12-10T00:00:00Z",
+	}
+	const session = sessions.sessionKey(
+		job.channel,
+		job.threadTs,
+		person.userId,
+	)
+	const runSpy = spyOn(agents, "runTurn")
+		.mockImplementationOnce(async () => {
+			inflight.markScheduledAction(session, "sent a Slack DM to @lead")
+			throw new AgyLimitError(
+				"⚠ Individual quota reached. Resets in 45m.",
+			)
+		})
+		.mockImplementationOnce(async () => {
+			throw new AgyLimitError(
+				"⚠ Individual quota reached. Resets in 45m.",
+			)
+		})
+	const configSpy = spyOn(preferences, "configFor").mockImplementation(
+		async config => ({ ...config, agent: "agy" }),
+	)
+	try {
+		const scheduled = scheduledRunner(client, {
+			agent: "codex",
+		} as BotConfig)
+		expect(await scheduled.run(job)).toBe("partial")
+		clearUsagePause(person, "agy")
+		// Nothing done outside yet: an ordinary pause, safe to run again (as a backup).
+		expect(await scheduled.run(job)).toBe("paused")
+	} finally {
+		clearUsagePause(person, "agy")
+		runSpy.mockRestore()
+		configSpy.mockRestore()
+	}
+})
+
+test("a scheduled run that hits a usage limit after the agent started acting isn't replayed, even with nothing recorded outside", async () => {
+	const person = {
+		teamId: "T_UNKNOWN",
+		userId: `U_UNKNOWN_${crypto.randomUUID().slice(0, 8)}`,
+	}
+	const client = {
+		chat: { postMessage: mock(async () => ({ ok: true })) },
+		conversations: {
+			open: async () => ({ channel: { id: "D_UNKNOWN" } }),
+		},
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	const job = {
+		id: "unknown-job",
+		...person,
+		name: "Lead follow-ups",
+		task: "Email each new lead.",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel" as const,
+		channel: "C_PIPE",
+		threadTs: "1.002",
+		createdAt: "2026-12-10T00:00:00Z",
+	}
+	// It ran a command (say, curl to a mail API) that the bot never saw, then hit the limit.
+	const runSpy = spyOn(agents, "runTurn").mockImplementationOnce(
+		async options => {
+			options.onStep?.({
+				id: "cmd-1",
+				title: "Running a command",
+				status: "complete",
+			})
+			throw new AgyLimitError(
+				"⚠ Individual quota reached. Resets in 45m.",
+			)
+		},
+	)
+	const configSpy = spyOn(preferences, "configFor").mockImplementation(
+		async config => ({ ...config, agent: "agy" }),
+	)
+	try {
+		const scheduled = scheduledRunner(client, {
+			agent: "codex",
+		} as BotConfig)
+		expect(await scheduled.run(job)).toBe("partial")
+	} finally {
+		clearUsagePause(person, "agy")
+		runSpy.mockRestore()
+		configSpy.mockRestore()
 	}
 })

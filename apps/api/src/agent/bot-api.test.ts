@@ -1418,3 +1418,69 @@ test("risky bot-api approval survives a simulated restart and executes on Allow"
 	expect(decisions[0]).toContain("Done:")
 	await clearApprovals()
 })
+
+test("a scheduled run reading a task's history isn't counted as doing something outside", async () => {
+	const { addJob } = await import("../scheduler")
+	const { watchScheduled } = await import("../inflight")
+	const job = await addJob({
+		teamId: caller.teamId,
+		userId: caller.userId,
+		name: "Digest",
+		task: "Summarize.",
+		cron: "0 9 * * *",
+		timezone: "UTC",
+		post: "dm",
+		channel: caller.channel,
+		threadTs: caller.threadTs,
+	})
+	if (typeof job === "string") throw new Error(job)
+	const watching = watchScheduled(
+		sessionKey(caller.channel, caller.threadTs, caller.userId),
+	)
+	try {
+		const response = await fetch(`${api.url}/schedule/${job.id}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-laddu-caller": callerCredential({
+					...caller,
+					scheduled: true,
+				}),
+			},
+			body: JSON.stringify({ operation: "history" }),
+		})
+		expect(response.status).toBe(200)
+		expect(watching.actions).toEqual([])
+	} finally {
+		watching.stop()
+	}
+})
+
+test("a scheduled run's request that isn't a known read counts as outside, whatever it answered", async () => {
+	const { watchScheduled } = await import("../inflight")
+	const watching = watchScheduled(
+		sessionKey(caller.channel, caller.threadTs, caller.userId),
+	)
+	const send = (path: string, method: string, body?: unknown) =>
+		fetch(`${api.url}${path}`, {
+			method,
+			headers: {
+				"content-type": "application/json",
+				"x-laddu-caller": callerCredential({
+					...caller,
+					scheduled: true,
+				}),
+			},
+			...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		})
+	try {
+		// Reads leave it replayable.
+		await send("/slack/status", "GET")
+		expect(watching.actions).toEqual([])
+		// An endpoint the classifier has no rule for, even one that refused, doesn't.
+		await send("/ado/use", "POST", { organization: "contoso" })
+		expect(watching.actions).toEqual(["POST /ado/use"])
+	} finally {
+		watching.stop()
+	}
+})

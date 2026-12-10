@@ -17,6 +17,8 @@ export type ApiRequest = {
 	asPerson: boolean
 	/** A `slack api` call to a method that changes something. */
 	slackWrite: boolean
+	/** A `slack api` call to a method known to only read (unknown methods are neither). */
+	slackRead?: boolean
 }
 
 export type Risky = {
@@ -730,7 +732,12 @@ export function outsideAction(request: ApiRequest): string | null {
 	const push = method === "POST" && request.path.endsWith("/git-receive-pack")
 	switch (resource) {
 		case "schedule":
-			if (method === "POST") return "added a scheduled task"
+			if (method === "POST" && text(body?.operation) === "history")
+				return null
+			if (method === "POST")
+				return action
+					? "changed a scheduled task"
+					: "added a scheduled task"
 			if (method === "DELETE") return "removed a scheduled task"
 			return null
 		case "ado":
@@ -771,4 +778,48 @@ export function outsideAction(request: ApiRequest): string | null {
 			return null
 	}
 	return null
+}
+
+/**
+ * Whether a request is known to only read, so doing it again can't repeat anything. Anything not
+ * listed here (a new endpoint, a Slack method laddu doesn't know) isn't.
+ */
+function onlyReads(request: ApiRequest): boolean {
+	const { resource, action, method, path, body } = request
+	if (method === "GET" || method === "HEAD") return true
+	const operation = text(body?.operation)
+	const fetch = action === "git" && path.endsWith("/git-upload-pack")
+	switch (resource) {
+		case "schedule":
+			return method === "POST" && ["history", "list"].includes(operation)
+		case "slack":
+			if (action === "automate")
+				return ["list", "history"].includes(operation)
+			if (action === "api") return request.slackRead === true
+			// The agent's own to-do list for the turn, and looking someone up.
+			return action === "todo" || action === "find"
+		case "ms":
+			return (
+				action === "request" &&
+				(text(body?.method) || "GET").toUpperCase() === "GET"
+			)
+		case "ado":
+			// `ado request` refuses anything but reads; writes go through `ado write`.
+			return action === "request" || fetch
+		case "codecommit":
+			return action === "repository" || action === "check" || fetch
+	}
+	return false
+}
+
+/**
+ * What a request may have changed outside the conversation, for deciding whether a run that
+ * stopped can be started over (#106): what outsideAction names, else the request itself for
+ * anything not known to only read. Unknown means it may have changed something.
+ */
+export function changedOutside(request: ApiRequest): string | null {
+	return (
+		outsideAction(request) ??
+		(onlyReads(request) ? null : `${request.method} ${request.path}`)
+	)
 }

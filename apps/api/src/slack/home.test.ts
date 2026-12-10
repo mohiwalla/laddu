@@ -145,3 +145,49 @@ test("Agent settings include Model attribution toggle enabled by default and hon
 		listSpy.mockRestore()
 	}
 })
+
+test("each button in a shared item's row has its own action_id", async () => {
+	const { sharedSection } = await import("./home")
+	const person = {
+		teamId: `T_${crypto.randomUUID().slice(0, 8)}`,
+		userId: "U_PIYUSH",
+	}
+	const rule = {
+		...person,
+		userId: "U_KAMAL",
+		id: "rule-1",
+		name: "Lead triage",
+		event: "message",
+		channel: "C_PIPE",
+		action: "task",
+		text: "Research the lead.",
+		enabled: true,
+		createdAt: new Date().toISOString(),
+		shared: true,
+		maintainers: ["U_PIYUSH"],
+	}
+	const blocks = await sharedSection(
+		{} as never,
+		{ manage: async () => [rule] } as never,
+		person,
+	)
+	const rows = blocks.filter(
+		block => block.type === "actions",
+	) as unknown as {
+		elements: { action_id: string; value: string }[]
+	}[]
+	expect(rows).toHaveLength(1)
+	const ids = rows[0]!.elements.map(button => button.action_id)
+	// Take over, Pause, Be a backup, History, Remove.
+	expect(ids).toHaveLength(5)
+	expect(new Set(ids).size).toBe(ids.length)
+	// Take over and Be a backup carry the version shown, so they can't approve a newer one.
+	const { ruleRevision } = await import("./automations")
+	const shown = ruleRevision(rule as never)
+	expect(rows[0]!.elements[0]).toMatchObject({
+		value: `takeover|rule|rule-1|${shown}`,
+	})
+	expect(rows[0]!.elements[2]).toMatchObject({
+		value: `backup-on|rule|rule-1|${shown}`,
+	})
+})
