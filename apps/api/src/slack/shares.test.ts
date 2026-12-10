@@ -1148,3 +1148,128 @@ test("startup moves folders laid out the old way (by channel name) to one folder
 		).text(),
 	).toContain("Step one.")
 })
+
+/** Holds the next `conversations.members` read until released. */
+function holdNextMembersRead(client: App["client"]) {
+	const conversations = client.conversations as unknown as {
+		members: (args: { channel: string }) => Promise<unknown>
+	}
+	const original = conversations.members
+	let release = () => {}
+	const gate = new Promise<void>(resolve => (release = resolve))
+	let reached = false
+	let armed = true
+	conversations.members = async args => {
+		if (armed) {
+			armed = false
+			reached = true
+			await gate
+		}
+		return original(args)
+	}
+	return { release, reached: () => reached }
+}
+
+test("an approval already under way can't publish after another card for it was approved and revoked", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	for (let i = 0; i < 2; i++)
+		await api(client, caller(KAMAL, "D1"), "skill", {
+			name: "lead-research",
+			to: "#sales",
+		})
+	const [first, second] = (await shares()).pending.map(entry => entry.id)
+	// The first click waits on Slack while the second card is approved and then revoked.
+	const hold = holdNextMembersRead(client)
+	const clicking = actions.laddu_share_approve!(click(client, KAMAL, first!))
+	while (!hold.reached()) await Bun.sleep(1)
+	await actions.laddu_share_approve!(click(client, KAMAL, second!))
+	expect((await shares()).items).toHaveLength(1)
+	await api(client, caller(KAMAL, "D1"), "revoke", { name: "lead-research" })
+	hold.release()
+	await clicking
+	expect((await shares()).items).toHaveLength(0)
+	// The counter it was checked against survives the revoke (and a restart).
+	await resetShares()
+	expect(Object.values((await shares()).generations)).toEqual([2])
+})
+
+test("a turn re-reads channel membership: a missed leave drops the files even while the list is cached", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client } = fakeClient(members)
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	// She leaves, the leave event never arrives, and the cached list still has her.
+	members.CSALES = [KAMAL]
+	await beforeTurn({ teamId: team, userId: ASHIMA })
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+})
+
+test("when Slack can't say who's in the channel, that channel's shares sit out the turn", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client } = fakeClient(members)
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	const conversations = client.conversations as unknown as {
+		members: () => Promise<unknown>
+	}
+	const original = conversations.members
+	conversations.members = async () => {
+		throw new Error("ratelimited")
+	}
+	const warn = spyOn(console, "warn").mockImplementation(() => {})
+	let logged = ""
+	try {
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+		logged = JSON.stringify(warn.mock.calls)
+	} finally {
+		warn.mockRestore()
+		conversations.members = original
+	}
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+	expect(logged).toContain("CSALES")
+	// Once Slack answers again, it's back.
+	await beforeTurn({ teamId: team, userId: ASHIMA })
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).exists(),
+	).toBe(true)
+})
+
+test("when the folder can't be rewritten before a turn, channel shares are taken out anyway", async () => {
+	const members = { CSALES: [KAMAL, ASHIMA] }
+	const { client } = fakeClient(members)
+	const { actions } = register(client)
+	await sharedIntoSales(client, actions)
+	members.CSALES = [KAMAL]
+	const materialise = spyOn(sharedFiles, "materialise").mockImplementation(
+		async () => {
+			throw new Error("disk full")
+		},
+	)
+	const warn = spyOn(console, "warn").mockImplementation(() => {})
+	try {
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+	} finally {
+		materialise.mockRestore()
+		warn.mockRestore()
+	}
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/lead-research/SKILL.md",
+		).exists(),
+	).toBe(false)
+})

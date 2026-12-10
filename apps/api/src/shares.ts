@@ -74,11 +74,13 @@ export type PendingShare = {
 	note: string
 	files: string[]
 	hash: string
-	/**
-	 * The version already shared this way when the card was posted (0: none). Approve only applies
-	 * on top of that version, so an older card can't undo a newer share or a revoke.
-	 */
+	/** The version already shared this way when the card was posted (0: none). */
 	base: number
+	/**
+	 * The share's generation when the card was posted (`generationOf`). It only ever goes up, on
+	 * every publish and revoke, so a card approved later applies only if nothing happened between.
+	 */
+	generation: number
 	/** Who it reaches (people who use laddu, minus the publisher) when the card was posted. */
 	recipients: string[]
 	askedAt: number
@@ -115,6 +117,11 @@ export type Store = {
 	offers: Offer[]
 	/** By personKey(). */
 	mounts: Record<string, Mount>
+	/**
+	 * By `shareKey()`: bumped on every publish and revoke of that share and never reset or
+	 * removed, so a revoke can't bring an old card's binding back to life.
+	 */
+	generations: Record<string, number>
 }
 
 type Person = { teamId: string; userId: string }
@@ -192,7 +199,31 @@ export const emptyStore = (): Store => ({
 	pending: [],
 	offers: [],
 	mounts: {},
+	generations: {},
 })
+
+type ShareId = Pick<SharedItem, "teamId" | "kind" | "name" | "scope"> &
+	({ publisher: string } | { userId: string })
+
+/** One share (this thing, from this publisher, shared this way), across its versions and revokes. */
+export function shareKey(share: ShareId): string {
+	const { scope } = share
+	const publisher = "publisher" in share ? share.publisher : share.userId
+	const where =
+		scope.type === "everyone"
+			? "everyone"
+			: scope.type === "channel"
+				? `channel:${scope.channelId}`
+				: `person:${scope.userId}`
+	return [share.teamId, share.kind, publisher, where, share.name].join("|")
+}
+
+export const generationOf = (store: Store, share: ShareId) =>
+	store.generations[shareKey(share)] ?? 0
+
+const bump = (store: Store, share: ShareId) => {
+	store.generations[shareKey(share)] = generationOf(store, share) + 1
+}
 
 export const personState = (store: Store, person: Person): PersonShares =>
 	(store.people[personKey(person)] ??= { consent: {}, subs: {} })
@@ -368,6 +399,7 @@ export function publish(
 	)
 	if (existing) {
 		const changed = existing.hash !== draft.hash
+		if (changed) bump(store, existing)
 		Object.assign(existing, {
 			...draft,
 			// A note says what it's for; an update without one keeps it.
@@ -386,6 +418,7 @@ export function publish(
 		updatedAt: now,
 	}
 	store.items.push(item)
+	bump(store, item)
 	return { item, isNew: true, changed: true }
 }
 
@@ -393,6 +426,7 @@ export function publish(
 export function revoke(store: Store, itemId: string): SharedItem | undefined {
 	const item = store.items.find(item => item.id === itemId)
 	if (!item) return undefined
+	bump(store, item)
 	store.items = store.items.filter(other => other.id !== itemId)
 	for (const state of Object.values(store.people)) delete state.subs[itemId]
 	store.offers = store.offers.filter(offer => offer.itemId !== itemId)
@@ -522,6 +556,7 @@ const isPending = (value: unknown): value is PendingShare =>
 	strings(value.files) &&
 	strings(value.recipients) &&
 	isNumber(value.base) &&
+	(value.generation === undefined || isNumber(value.generation)) &&
 	isNumber(value.askedAt)
 
 const isOffer = (value: unknown): value is Offer =>
@@ -587,6 +622,9 @@ export function validStore(saved: unknown): Store {
 	store.offers = keep("offers", saved.offers, isOffer)
 	store.people = keepAll("people", saved.people, isPerson)
 	store.mounts = keepAll("mounts", saved.mounts, isMount)
+	store.generations = keepAll("generations", saved.generations, isNumber)
+	// A card from before generations were kept can't tell what happened since: it no longer applies.
+	for (const pending of store.pending) pending.generation ??= -1
 	// Everyone shares used to be filed under `team`, the same as a #team channel's.
 	for (const entry of [...store.items, ...store.pending])
 		if (entry.scope.type === "everyone" && entry.qualifier === "team")

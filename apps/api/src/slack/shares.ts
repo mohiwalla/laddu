@@ -33,6 +33,7 @@ import {
 	readShared,
 	restage,
 	stage,
+	unmountChannels,
 	validSkillName,
 	type ExportedFile,
 } from "../agent/shared"
@@ -41,6 +42,7 @@ import {
 	choose,
 	cleanupPending,
 	eligible,
+	generationOf,
 	holders,
 	personKey,
 	personState,
@@ -161,15 +163,26 @@ export async function channelMembers(
 /** Someone joined or left: read the channel afresh next time. */
 export const forgetMembers = (channel: string) => members.delete(channel)
 
-/** Which of the store's channels they're in now. */
+/**
+ * Which of the store's channels they're in now. Fails closed: a channel Slack can't answer for
+ * counts as one they're not in (its shares come back once it can). `fresh` (before a turn) reads
+ * Slack now for every channel they have something from, so a missed leave event or a cached list
+ * can't give a former member that channel's shares for one more turn.
+ */
 async function membership(
 	client: WebClient,
 	store: Store,
 	person: Person,
+	fresh = false,
 ): Promise<(channel: string) => boolean> {
+	const state = store.people[personKey(person)]
 	const channels = new Set(
 		store.items.flatMap(item =>
-			item.teamId === person.teamId && item.scope.type === "channel"
+			item.teamId === person.teamId &&
+			item.scope.type === "channel" &&
+			// Before a turn only what they'd get matters (channel shares are never on by default).
+			(!fresh ||
+				(state?.subs[item.id] && state.subs[item.id]!.mode !== "off"))
 				? [item.scope.channelId]
 				: [],
 		),
@@ -177,8 +190,19 @@ async function membership(
 	const inside = new Set<string>()
 	await Promise.all(
 		[...channels].map(async channel => {
-			if ((await channelMembers(client, channel)).has(person.userId))
-				inside.add(channel)
+			const known = members.get(channel)
+			try {
+				const ids =
+					!fresh && known && Date.now() - known.at < MEMBERS_TTL_MS
+						? known.ids
+						: await liveMembers(client, channel)
+				if (ids.has(person.userId)) inside.add(channel)
+			} catch (error) {
+				console.warn(
+					`[shares] couldn't check whether ${personKey(person)} is still in ${channel}; leaving out what was shared there until Slack can say`,
+					error,
+				)
+			}
 		}),
 	)
 	return channel => inside.has(channel)
@@ -527,6 +551,13 @@ export async function prepareShare(
 		files: files.map(file => file.path).sort(),
 		hash,
 		base: current?.version ?? 0,
+		generation: generationOf(store, {
+			teamId: asker.teamId,
+			kind: "skill",
+			name,
+			scope,
+			publisher: asker.userId,
+		}),
 		recipients: await recipientsFor(
 			client,
 			cfg,
@@ -668,13 +699,17 @@ const syncs = new Map<string, Promise<unknown>>()
  * folder, one sync per person at a time, and records what's there so a revoke reaches exactly
  * them. Unchanged since the last time: nothing to write.
  */
-export function syncPerson(client: WebClient, person: Person): Promise<void> {
+export function syncPerson(
+	client: WebClient,
+	person: Person,
+	beforeTurn = false,
+): Promise<void> {
 	const key = personKey(person)
 	const run = (syncs.get(key) ?? Promise.resolve())
 		.catch(() => {})
 		.then(async () => {
 			const store = await shares()
-			const isMember = await membership(client, store, person)
+			const isMember = await membership(client, store, person, beforeTurn)
 			const active = activeFor(store, person, isMember)
 			const sig = layoutSig(active)
 			if (
@@ -684,7 +719,21 @@ export function syncPerson(client: WebClient, person: Person): Promise<void> {
 				).exists())
 			)
 				return
-			await materialise(person.teamId, person.userId, active)
+			try {
+				await materialise(person.teamId, person.userId, active)
+			} catch (error) {
+				if (!beforeTurn) throw error
+				// Their turn goes on, but not with channel shares nobody could check they still have.
+				console.warn(
+					`[shares] couldn't lay out ${key}'s shared folder before their turn; taking out channel shares`,
+					error,
+				)
+				await unmountChannels(person.teamId, person.userId)
+				// Laid out in full again next time.
+				if (store.mounts[key]) store.mounts[key].sig = ""
+				await saveShares()
+				return
+			}
 			store.mounts[key] = {
 				teamId: person.teamId,
 				userId: person.userId,
@@ -760,9 +809,13 @@ export class AudienceChanged extends Error {
 const sameSet = (a: string[], b: string[]) =>
 	a.length === b.length && [...a].sort().join() === [...b].sort().join()
 
-/** The version shared this way now (0: none), for binding an approval to what its card showed. */
-const currentVersion = (store: Store, pending: PendingShare) =>
-	store.items.find(item => sameShare(item, pending))?.version ?? 0
+/**
+ * Whether nothing was published or revoked for this share since its card was posted. The
+ * generation only goes up (a revoke too), so a click that was already under way when another card
+ * was approved and then revoked can't publish afterwards.
+ */
+const stillCurrent = (store: Store, pending: PendingShare) =>
+	generationOf(store, pending) === pending.generation
 
 const replaced = (pending: PendingShare) =>
 	`${pending.name} was shared again or unshared since this card was posted, so it no longer applies. Share it again to see what it would do now.`
@@ -797,7 +850,7 @@ async function recheck(
 		throw new ShareError(
 			`<@${scope.userId}> doesn't use ${systemName()} any more.`,
 		)
-	if (currentVersion(await shares(), pending) !== pending.base)
+	if (!stillCurrent(await shares(), pending))
 		throw new ShareError(replaced(pending))
 }
 
@@ -822,8 +875,7 @@ export async function approve(
 	if (!sameSet(now, pending.recipients)) throw new AudienceChanged(now)
 	const store = await shares()
 	// Checked again with nothing awaited before publishing, so two cards can't both apply.
-	if (currentVersion(store, pending) !== pending.base)
-		throw new ShareError(replaced(pending))
+	if (!stillCurrent(store, pending)) throw new ShareError(replaced(pending))
 	const { item, isNew, changed } = publish(store, {
 		teamId: pending.teamId,
 		kind: pending.kind,
@@ -1332,7 +1384,7 @@ export function registerShares(
 	answered = onAnswer
 	const slack = (app as { client?: WebClient }).client
 	// Before each turn their shared folder follows live membership and the store.
-	onTurn(slack ? user => syncPerson(slack, user) : null)
+	onTurn(slack ? user => syncPerson(slack, user, true) : null)
 	if (slack && deps.reconcile !== false) {
 		void reconcileAll(slack).catch(error =>
 			console.warn("[shares] couldn't reconcile at startup", error),

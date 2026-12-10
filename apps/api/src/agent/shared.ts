@@ -267,6 +267,21 @@ export async function beforeTurn(user: {
 	)
 }
 
+/**
+ * Removes every channel share from their folder, as a last resort when it can't be laid out
+ * before a turn (a channel share is the one kind that depends on membership checked then).
+ */
+export async function unmountChannels(teamId: string, userId: string) {
+	const dir = personDir(teamId, userId)
+	for (const kind of ["skills", "keys"])
+		for (const name of (
+			await Bun.$`ls -1 ${`${dir}/${kind}`}`.quiet().nothrow().text()
+		)
+			.split("\n")
+			.filter(name => name.startsWith("channel-")))
+			await Bun.$`rm -rf ${`${dir}/${kind}/${name}`}`.quiet()
+}
+
 const chains = new Map<string, Promise<unknown>>()
 
 /**
