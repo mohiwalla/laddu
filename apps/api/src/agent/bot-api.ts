@@ -54,10 +54,11 @@ import {
 	wordsFor,
 	type ApprovalPayload,
 } from "../slack/approvals"
-import { markAction } from "../inflight"
+import { markAction, markScheduledAction } from "../inflight"
 import { sessionKey } from "../sessions"
 import {
 	askedFor,
+	changedOutside,
 	needsOk,
 	outsideAction,
 	targetsOf,
@@ -73,6 +74,16 @@ import { uploadFiles } from "../slack/attachments"
 import { chunkMarkdown, postMarkdownMessage, showTodos } from "../slack/reply"
 import type { SlackAutomations } from "../slack/automations"
 import type { SlackForms } from "../slack/forms"
+import { requestShare } from "../slack/channel-share-card"
+import { ruleRevision, ruleShareSummary } from "../slack/automations"
+import {
+	jobRevision,
+	jobShareable,
+	jobShareSummary,
+	listForPerson,
+	manageJob,
+	runnerCheck,
+} from "../slack/shared-schedules"
 import { systemName } from "../slack/system"
 import { sendDesktopLink } from "./desktop"
 import { refreshHome } from "../slack/home"
@@ -160,31 +171,44 @@ async function handleSchedule(
 	request: Request,
 	caller: Caller,
 	id: string | undefined,
+	deps: Deps,
 ): Promise<Response> {
 	const { teamId, userId } = caller
+	const person = { teamId, userId }
 	if (request.method === "GET") {
-		const jobs = await listJobs(teamId, userId)
-		if (!jobs.length) return reply(200, "No scheduled tasks.")
-		return reply(
-			200,
-			jobs
-				.map(
-					job =>
-						`${job.id}  ${job.name}  (${describeWhen(job)}; posts to ${job.post})\n    ${job.task}`,
-				)
-				.join("\n"),
-		)
+		const listing = await listForPerson(deps.client, person)
+		return reply(200, listing || "No scheduled tasks.")
 	}
 	if (request.method === "DELETE" && id) {
-		return (await removeJob(teamId, userId, id))
-			? reply(200, `Removed ${id}.`)
-			: reply(404, `No task ${id} of yours.`)
+		if (
+			(await listJobs(teamId, userId)).some(
+				job => job.id === id && !job.shared,
+			)
+		)
+			return (await removeJob(teamId, userId, id))
+				? reply(200, `Removed ${id}.`)
+				: reply(404, `No task ${id} of yours.`)
+		if (caller.scheduled)
+			return reply(403, "A scheduled run can't change shared tasks.")
+		return sharedJob(deps, caller, id, { operation: "remove" })
 	}
 	if (request.method !== "POST") return reply(405, "Use list, add or remove.")
+	// `schedule pause|resume|share|backup|takeover|maintainers|unshare|history <id>`
+	if (id) {
+		const body = (await request.json().catch(() => ({}))) as Record<
+			string,
+			unknown
+		>
+		if (caller.scheduled && body.operation !== "history")
+			return reply(403, "A scheduled run can't change scheduled tasks.")
+		return sharedJob(deps, caller, id, body)
+	}
 
 	if (caller.scheduled)
 		return reply(403, "A scheduled run can't schedule more tasks.")
-	const body = (await request.json().catch(() => ({}))) as NewJob
+	const body = (await request.json().catch(() => ({}))) as NewJob & {
+		allowDuplicate?: boolean
+	}
 	const task = body.task?.trim()
 	if (!task)
 		return reply(
@@ -220,22 +244,67 @@ async function handleSchedule(
 		when = { at: at.toISOString() }
 	}
 
-	const job = await addJob({
-		teamId,
-		userId,
-		name: body.name?.trim() || task.slice(0, 60),
-		task,
-		...when,
-		timezone,
-		post,
-		channel: caller.channel,
-		threadTs: caller.threadTs,
-	})
+	const job = await addJob(
+		{
+			teamId,
+			userId,
+			name: body.name?.trim() || task.slice(0, 60),
+			task,
+			...when,
+			timezone,
+			post,
+			channel: caller.channel,
+			threadTs: caller.threadTs,
+		},
+		{ allowDuplicate: body.allowDuplicate === true },
+	)
 	if (typeof job === "string") return reply(409, job)
 	return reply(
 		200,
 		`Scheduled ${job.id}: ${job.name} — ${describeWhen(job)}; posts to ${job.post}.`,
 	)
+}
+
+const allowedBy = (config: BotConfig) => (userId: string) =>
+	config.allowedUsers === "*" || config.allowedUsers.has(userId)
+
+/** Shared-channel operations on one scheduled task; sharing itself asks first, on a private card. */
+async function sharedJob(
+	deps: Deps,
+	caller: Caller,
+	id: string,
+	body: Record<string, unknown>,
+): Promise<Response> {
+	const person = { teamId: caller.teamId, userId: caller.userId }
+	try {
+		if (body.operation === "share") {
+			const job = await jobShareable(deps.client, person, id)
+			return reply(
+				200,
+				await requestShare(
+					deps.client,
+					caller,
+					"schedule",
+					id,
+					jobShareSummary(job),
+					jobRevision(job),
+				),
+			)
+		}
+		return reply(
+			200,
+			await manageJob(
+				deps.client,
+				person,
+				id,
+				body,
+				runnerCheck(deps.client, deps.config, allowedBy(deps.config)),
+			),
+		)
+	} catch (error) {
+		const failure = slackFailure(error)
+		return reply(failure.status, failure.message)
+	}
 }
 
 const notSetUp = () =>
@@ -546,6 +615,23 @@ async function handleSlack(
 					403,
 					"Background tasks can't create or modify event automations.",
 				)
+			if (input.operation === "share") {
+				const rule = await deps.slack.automations.shareable(
+					person,
+					input.id,
+				)
+				return reply(
+					200,
+					await requestShare(
+						deps.client,
+						caller,
+						"automation",
+						rule.id,
+						ruleShareSummary(rule),
+						ruleRevision(rule),
+					),
+				)
+			}
 			return reply(
 				200,
 				JSON.stringify(
@@ -936,7 +1022,8 @@ function dispatch(
 	attribution?: string,
 ): Promise<Response> | Response {
 	const [, resource, id] = new URL(request.url).pathname.split("/")
-	if (resource === "schedule") return handleSchedule(request, caller, id)
+	if (resource === "schedule")
+		return handleSchedule(request, caller, id, deps)
 	if (resource === "ado") return handleAzureDevOps(request, caller, id, deps)
 	if (resource === "ms") return handleGraph(request, caller, id, deps)
 	if (resource === "codecommit")
@@ -973,9 +1060,12 @@ async function guarded(
 ): Promise<Response> {
 	const url = new URL(request.url)
 	const [, resource = "", action] = url.pathname.split("/")
-	const raw = READS_BODY.has(`${resource}/${action}`)
-		? await request.text()
-		: undefined
+	// Schedule operations too: `schedule history <id>` only reads, so it isn't something done outside.
+	const raw =
+		READS_BODY.has(`${resource}/${action}`) ||
+		(resource === "schedule" && request.method === "POST")
+			? await request.text()
+			: undefined
 	let body: Record<string, unknown> | null = null
 	try {
 		const parsed: unknown = raw ? JSON.parse(raw) : null
@@ -995,6 +1085,17 @@ async function guarded(
 			resource === "slack" &&
 			action === "api" &&
 			Boolean(methods[String(body?.method)]?.write),
+		slackRead:
+			resource === "slack" &&
+			action === "api" &&
+			methods[String(body?.method)]?.write === false,
+	}
+	const session = sessionKey(caller.channel, caller.threadTs, caller.userId)
+	// A scheduled run that stops part way is started over as a backup only if it did nothing
+	// outside (#106): every request not known to only read counts, whatever it answers.
+	if (caller.scheduled) {
+		const touched = changedOutside(described)
+		if (touched) markScheduledAction(session, touched)
 	}
 	// The body was read above, so the handler gets a fresh copy of the request.
 	const fresh = () =>
@@ -1045,10 +1146,7 @@ async function guarded(
 	const response = await dispatch(fresh(), caller, deps, attribution)
 	const done = response.ok ? outsideAction(described) : null
 	if (done && !caller.scheduled)
-		await markAction(
-			sessionKey(caller.channel, caller.threadTs, caller.userId),
-			done,
-		).catch(() => {})
+		await markAction(session, done).catch(() => {})
 	return response
 }
 

@@ -24,6 +24,7 @@ import { oauthCallback } from "./slack/user-tokens"
 import { SlackAutomations } from "./slack/automations"
 import { SlackForms } from "./slack/forms"
 import { setSystemName } from "./slack/system"
+import { runnerCheck, sharedScheduleRunner } from "./slack/shared-schedules"
 
 const config = loadBotConfig()
 if (config.reasoningEffort === "low")
@@ -42,11 +43,15 @@ const app = new App({
 
 const auth = await app.client.auth.test()
 setSystemName(auth.user ?? "")
+const allowed = (user: string) =>
+	config.allowedUsers === "*" || config.allowedUsers.has(user)
+// Shared channel automations and schedules run as whoever can run them now (#106).
+const canRun = runnerCheck(app.client, config, allowed)
 const slack = {
 	automations: new SlackAutomations(app.client, auth.user_id!, {
-		allowed: user =>
-			config.allowedUsers === "*" || config.allowedUsers.has(user),
+		allowed,
 		task: scheduledRunner(app.client, config).run,
+		runnerCheck: canRun,
 	}),
 	forms: new SlackForms(app.client),
 }
@@ -84,7 +89,13 @@ await Promise.all([loadKeys(), loadQuestions(), loadApprovals()])
 await app.start()
 // Turns the previous process was in the middle of: close their replies and answer again.
 await resumeInterrupted(app.client, config, auth.user_id!)
-startScheduler(scheduledRunner(app.client, config))
+startScheduler(
+	sharedScheduleRunner(
+		app.client,
+		scheduledRunner(app.client, config),
+		canRun,
+	),
+)
 await slack.automations.start()
 const who =
 	config.allowedUsers === "*"

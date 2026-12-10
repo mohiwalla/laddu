@@ -6,6 +6,7 @@
  */
 import { paths } from "./config"
 import { readJson, writeJsonPrivate } from "./files"
+import { runnerOf, sameSchedule, type Sharing } from "./slack/channel-sharing"
 
 export type Job = {
 	id: string
@@ -27,7 +28,17 @@ export type Job = {
 	/** UTC minute ("2026-10-16T03:30") of the last run, so a minute never runs twice. */
 	lastRun?: string
 	failures?: number
-}
+	/** Paused from the Home tab or `schedule pause`; missing means it runs. */
+	paused?: boolean
+	/**
+	 * A one-off shared task on hold because nobody eligible could run it (#106): tried again at this
+	 * time, or as soon as someone opts in or takes over. Holding doesn't use its retries.
+	 */
+	waitUntil?: string
+} & Sharing & {
+		/** Recent runs of a shared schedule, so channel members can see its history. */
+		runs?: { at: string; outcome: RunOutcome; runner: string }[]
+	}
 
 const MAX_JOBS_PER_USER = 20
 const TICK_MS = 30_000
@@ -35,6 +46,8 @@ const TICK_MS = 30_000
 const LATE_LIMIT_MS = 6 * 60 * 60 * 1000
 /** One-off retries after a failed run, then it's reported as failed (Hermes uses the same ladder). */
 const RETRY_DELAYS_MIN = [5, 15, 30]
+/** How often a held one-off checks again for someone who can run it. */
+const HOLD_RECHECK_MS = 10 * 60_000
 
 const file = `${paths.dataDir}/schedules.json`
 let jobs: Job[] | null = null
@@ -111,7 +124,10 @@ export function zonedToUtc(local: string, timezone: string): Date | null {
 		number,
 		number,
 	]
+	// Refuse dates that don't exist ("Feb 31") rather than letting them roll over.
+	if (mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59) return null
 	const wanted = Date.UTC(y, mo - 1, d, h, mi)
+	if (new Date(wanted).getUTCDate() !== d) return null
 	// Guess, see how far off the zone's wall clock is, correct; twice covers DST edges.
 	let guess = wanted
 	for (let i = 0; i < 2; i++) {
@@ -126,6 +142,18 @@ export function zonedToUtc(local: string, timezone: string): Date | null {
 				seen.minute,
 			)
 	}
+	// A wall-clock time the zone skips (a DST gap) doesn't come back as asked: refuse it too.
+	const seen = zoned(new Date(guess), timezone)
+	if (
+		Date.UTC(
+			seen.year,
+			seen.month - 1,
+			seen.day,
+			seen.hour,
+			seen.minute,
+		) !== wanted
+	)
+		return null
 	return new Date(guess)
 }
 
@@ -150,6 +178,32 @@ function fieldMatches(
 }
 
 const CRON_FIELD = /^(\*|\d+(-\d+)?)(\/\d+)?(,(\*|\d+(-\d+)?)(\/\d+)?)*$/
+/** Allowed values of each cron field: minute, hour, day of month, month, day of week (0 and 7 are Sunday). */
+const CRON_RANGES = [
+	["minute", 0, 59],
+	["hour", 0, 23],
+	["day of month", 1, 31],
+	["month", 1, 12],
+	["day of week", 0, 7],
+] as const
+
+/** Why one cron field's numbers fall outside its range, or null. */
+function rangeProblem(field: string, index: number): string | null {
+	const [name, min, max] = CRON_RANGES[index]!
+	for (const part of field.split(",")) {
+		const [range, step] = part.split("/") as [string, string?]
+		if (step !== undefined && Number(step) < 1)
+			return `${name} step must be at least 1`
+		if (range === "*") continue
+		const [from, to = from] = range.split("-").map(Number) as [
+			number,
+			number?,
+		]
+		if (from < min || to! > max || from > to!)
+			return `${name} must be in the range ${min}-${max} (got ${range})`
+	}
+	return null
+}
 
 /** Why a cron expression is refused, or null if it's fine. Minimum recurring interval: one minute. */
 export function cronProblem(cron: string): string | null {
@@ -158,6 +212,10 @@ export function cronProblem(cron: string): string | null {
 		return 'use five fields: "minute hour day-of-month month day-of-week"; minimum interval is one minute'
 	if (!fields.every(field => CRON_FIELD.test(field)))
 		return "only numbers, *, ranges (1-5), lists (1,3) and steps (*/2)"
+	for (const [index, field] of fields.entries()) {
+		const problem = rangeProblem(field, index)
+		if (problem) return problem
+	}
 	return null
 }
 
@@ -228,10 +286,34 @@ export function describeWhen(job: Job): string {
 export const listJobs = async (teamId: string, userId: string) =>
 	(await load()).filter(job => job.teamId === teamId && job.userId === userId)
 
+/** Every job in a workspace (shared schedules are found through this). */
+export const teamJobs = async (teamId: string) =>
+	(await load()).filter(job => job.teamId === teamId)
+
+/** Changes one job atomically; `apply` gets null when it no longer exists. */
+export function editJob<T>(
+	id: string,
+	apply: (job: Job | null, all: Job[]) => T,
+): Promise<T> {
+	return change(all => apply(all.find(job => job.id === id) ?? null, all))
+}
+
 export function addJob(
 	job: Omit<Job, "id" | "createdAt">,
+	options: { allowDuplicate?: boolean } = {},
 ): Promise<Job | string> {
 	return change(all => {
+		const twin = options.allowDuplicate
+			? undefined
+			: all.find(
+					other =>
+						other.shared &&
+						other.teamId === job.teamId &&
+						other.userId !== job.userId &&
+						sameSchedule(other, job),
+				)
+		if (twin)
+			return `<#${twin.channel}> already has a shared scheduled task for this: "${twin.name}" (${twin.id}), set up by <@${twin.userId}>. Suggest using it instead of a duplicate: they can see it and pause it on their Home tab, opt in as a backup runner (\`schedule backup ${twin.id} on\`), take over as its runner, or ask <@${twin.userId}> to make them a co-maintainer to change it. Only if they still want a separate one of their own, add it again with --allow-duplicate.`
 		if (
 			all.filter(
 				other =>
@@ -264,11 +346,94 @@ export function removeJob(
 	})
 }
 
-export type RunOutcome = "done" | "failed" | "paused"
+/**
+ * How a run went. "held": a shared task nobody eligible could run, kept for later. "partial": it
+ * hit a usage or sign-in limit after it may have done something outside, so it isn't run again;
+ * "paused" means it's known to have done nothing yet.
+ */
+export type RunOutcome = "done" | "failed" | "paused" | "held" | "partial"
 
 /** Whether a failed run of this job will be tried again (one-offs, on the retry ladder). */
 export const willRetry = (job: Job) =>
 	Boolean(job.at) && (job.failures ?? 0) < RETRY_DELAYS_MIN.length
+
+/** Whether a job is due now, or a one-off is too late to run ("missed"). */
+export function dueNow(job: Job, now: Date): boolean | "missed" {
+	if (job.paused) return false
+	if (job.cron)
+		return (
+			job.lastRun !== now.toISOString().slice(0, 16) &&
+			cronMatches(job.cron, now, job.timezone)
+		)
+	if (!job.at || job.lastRun) return false
+	// Held for a runner: it waits as long as it takes, so it's never "missed".
+	if (job.waitUntil) return now.getTime() >= new Date(job.waitUntil).getTime()
+	const at = new Date(job.at).getTime()
+	if (now.getTime() - at > LATE_LIMIT_MS) return "missed"
+	return now.getTime() >= at
+}
+
+/** When a job runs, as one string: a run is settled against the timing it started with. */
+export const timingOf = (job: Pick<Job, "cron" | "at" | "timezone">) =>
+	JSON.stringify([job.cron ?? null, job.at ?? null, job.timezone])
+
+/**
+ * Records how a run went: history, retries, and whether a one-off is done with. `timing` is the
+ * job's timing when the run started (timingOf); if it was moved during the run, the run belongs to
+ * the old time, so it's only recorded: the job is neither removed nor marked run at its new time.
+ */
+export function settleRun(
+	id: string,
+	outcome: RunOutcome,
+	runner?: string,
+	timing?: string,
+) {
+	return change(all => {
+		const index = all.findIndex(job => job.id === id)
+		const current = all[index]
+		if (!current) return
+		const remove = () => all.splice(all.indexOf(current), 1)
+		if (current.shared)
+			current.runs = [
+				...(current.runs ?? []),
+				{
+					at: new Date().toISOString(),
+					outcome,
+					runner: runner ?? runnerOf(current),
+				},
+			].slice(-10)
+		if (timing !== undefined && timing !== timingOf(current)) return
+		if (outcome === "done") {
+			current.failures = 0
+			delete current.waitUntil
+			if (current.at) remove()
+			return
+		}
+		if (outcome === "held") {
+			// Keep the occurrence and its retries; try again later or once someone can run it.
+			if (current.at) {
+				current.lastRun = undefined
+				current.waitUntil = new Date(
+					Date.now() + HOLD_RECHECK_MS,
+				).toISOString()
+			}
+			return
+		}
+		current.failures = (current.failures ?? 0) + 1
+		delete current.waitUntil
+		// Stopped part way: running it again could repeat what it already did.
+		if (outcome === "partial") {
+			if (current.at) remove()
+			return
+		}
+		// One-off: try again on the ladder, then give up (the runner has posted why).
+		const delay = RETRY_DELAYS_MIN[current.failures - 1]
+		if (current.at && delay !== undefined) {
+			current.at = new Date(Date.now() + delay * 60_000).toISOString()
+			current.lastRun = undefined
+		} else if (current.at) remove()
+	})
+}
 
 /**
  * Starts the 30-second check. `run` does one job (a Codex turn plus posting) and reports how it
@@ -277,6 +442,8 @@ export const willRetry = (job: Job) =>
 export function startScheduler(handlers: {
 	run: (job: Job) => Promise<RunOutcome>
 	missed: (job: Job) => Promise<void>
+	/** Who actually ran a shared job's run, for its history; the stored runner may have changed. */
+	ranAs?: (id: string) => string | undefined
 }) {
 	const running = new Set<string>()
 
@@ -285,30 +452,20 @@ export function startScheduler(handlers: {
 		const minute = now.toISOString().slice(0, 16)
 		for (const job of await load()) {
 			if (running.has(job.id)) continue
-			let due = false
-			if (job.cron)
-				due =
-					job.lastRun !== minute &&
-					cronMatches(job.cron, now, job.timezone)
-			else if (job.at && !job.lastRun) {
-				const at = new Date(job.at).getTime()
-				if (now.getTime() - at > LATE_LIMIT_MS) {
-					await change(() => void removeFrom(job.id))
-					void handlers
-						.missed(job)
-						.catch(error =>
-							console.warn(
-								"[scheduler] missed note failed:",
-								error,
-							),
-						)
-					continue
-				}
-				due = now.getTime() >= at
+			const due = dueNow(job, now)
+			if (due === "missed") {
+				await change(() => void removeFrom(job.id))
+				void handlers
+					.missed(job)
+					.catch(error =>
+						console.warn("[scheduler] missed note failed:", error),
+					)
+				continue
 			}
 			if (!due) continue
 
 			running.add(job.id)
+			const timing = timingOf(job)
 			await change(
 				all =>
 					void (
@@ -320,24 +477,12 @@ export function startScheduler(handlers: {
 				.run(job)
 				.catch((): RunOutcome => "failed")
 				.then(outcome =>
-					change(all => {
-						const current = find(all, job.id)
-						if (!current) return
-						if (outcome === "done") {
-							current.failures = 0
-							if (current.at) removeFrom(job.id)
-							return
-						}
-						current.failures = (current.failures ?? 0) + 1
-						// One-off: try again on the ladder, then give up (the runner has posted why).
-						const delay = RETRY_DELAYS_MIN[current.failures - 1]
-						if (current.at && delay !== undefined) {
-							current.at = new Date(
-								Date.now() + delay * 60_000,
-							).toISOString()
-							current.lastRun = undefined
-						} else if (current.at) removeFrom(job.id)
-					}),
+					settleRun(
+						job.id,
+						outcome,
+						handlers.ranAs?.(job.id),
+						timing,
+					),
 				)
 				.finally(() => running.delete(job.id))
 		}

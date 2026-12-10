@@ -79,3 +79,31 @@ export async function takeInterrupted(): Promise<Inflight[]> {
 	})
 	return taken
 }
+
+/**
+ * What scheduled runs and automation tasks running now did outside, by session. They aren't
+ * resumed after a restart, so this lives in memory: it only tells a run that hit a usage limit
+ * part way whether starting it again (as someone else) could repeat something.
+ */
+const scheduledRuns = new Map<string, Set<string[]>>()
+
+/** Starts recording a scheduled run's outside actions; `stop` when the run ends. */
+export function watchScheduled(session: string) {
+	const actions: string[] = []
+	const watching = scheduledRuns.get(session) ?? new Set<string[]>()
+	watching.add(actions)
+	scheduledRuns.set(session, watching)
+	return {
+		actions,
+		stop: () => {
+			watching.delete(actions)
+			if (!watching.size) scheduledRuns.delete(session)
+		},
+	}
+}
+
+/** Notes what a scheduled run in this session (channel:thread:runner) just did outside it. */
+export function markScheduledAction(session: string, action: string) {
+	// Two runs sharing a session can't be told apart: both count it, which errs on not repeating.
+	for (const actions of scheduledRuns.get(session) ?? []) actions.push(action)
+}

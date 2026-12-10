@@ -6,8 +6,20 @@ the task to stand on its own: what to do, for whom, and what the answer should l
 
   schedule add --at "YYYY-MM-DD HH:MM" --task "<what to do>" [--name "<label>"] [--post thread|channel|dm]
   schedule add --cron "<min> <hour> <day> <month> <weekday>" --task "<what to do>" [--name ...] [--post ...]
-  schedule list
+  schedule list                                   yours, and those shared in channels you're in
   schedule remove <id>
+  schedule update <id> [--task "<new task>"] [--name "<label>"] [--at "YYYY-MM-DD HH:MM" | --cron "<cron>"]
+  schedule pause|resume|history|share|unshare|takeover <id>
+  schedule backup <id> on|off
+  schedule maintainers <id> [--add U123]... [--remove U123]...
+
+share offers a task that posts in a channel to everyone there (they confirm on a private card
+first): members can see it and pause it, the owner and co-maintainers can change it, and members
+can opt in as backup runners that take over when the runner can't run it. add refuses a duplicate
+of a task already shared in that channel unless --allow-duplicate. A new --task for a shared task
+from anyone but its runner waits for the runner's OK on a private card (it runs on their account);
+until then the current task keeps running. A new --at or --cron applies at once (it keeps its
+sharing, co-maintainers and backups, unlike removing and adding it again).
 
 Times are in the person's time zone ($LADDU_TIMEZONE). The minimum recurring interval is one
 minute: use "* * * * *" for every minute or "*/5 * * * *" for every five minutes.
@@ -57,17 +69,50 @@ def main():
     add.add_argument("--task", required=True)
     add.add_argument("--name")
     add.add_argument("--post", choices=["thread", "channel", "dm"], default="thread")
+    add.add_argument("--allow-duplicate", action="store_true")
     commands.add_parser("list")
     remove = commands.add_parser("remove")
     remove.add_argument("id")
+    update = commands.add_parser("update")
+    update.add_argument("id")
+    update.add_argument("--task")
+    update.add_argument("--name")
+    update_when = update.add_mutually_exclusive_group()
+    update_when.add_argument("--at")
+    update_when.add_argument("--cron")
+    for name in ("pause", "resume", "history", "share", "unshare", "takeover"):
+        commands.add_parser(name).add_argument("id")
+    backup = commands.add_parser("backup")
+    backup.add_argument("id")
+    backup.add_argument("state", choices=["on", "off"])
+    maintainers = commands.add_parser("maintainers")
+    maintainers.add_argument("id")
+    maintainers.add_argument("--add", action="append", default=[])
+    maintainers.add_argument("--remove", action="append", default=[])
     args = parser.parse_args()
 
     if args.command == "list":
         call("GET", "/schedule")
     elif args.command == "remove":
         call("DELETE", f"/schedule/{args.id}")
+    elif args.command == "update":
+        body = {"operation": "update"}
+        if args.task is not None:
+            body["task"] = args.task
+        if args.name is not None:
+            body["name"] = args.name
+        if args.at or args.cron:
+            body["at" if args.at else "cron"] = args.at or args.cron
+            body["timezone"] = os.environ.get("LADDU_TIMEZONE", "UTC")
+        call("POST", f"/schedule/{args.id}", body)
+    elif args.command == "backup":
+        call("POST", f"/schedule/{args.id}", {"operation": "backup", "on": args.state == "on"})
+    elif args.command == "maintainers":
+        call("POST", f"/schedule/{args.id}", {"operation": "maintainers", "add": args.add, "remove": args.remove})
+    elif args.command != "add":
+        call("POST", f"/schedule/{args.id}", {"operation": args.command})
     else:
-        body = {"task": args.task, "name": args.name, "post": args.post, "timezone": os.environ.get("LADDU_TIMEZONE", "UTC")}
+        body = {"task": args.task, "name": args.name, "post": args.post, "timezone": os.environ.get("LADDU_TIMEZONE", "UTC"), "allowDuplicate": args.allow_duplicate}
         body["at" if args.at else "cron"] = args.at or args.cron
         call("POST", "/schedule", body)
 
