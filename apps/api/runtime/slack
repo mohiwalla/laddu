@@ -15,7 +15,9 @@ send you this:".
   slack send <channel> "text" [--thread <ts>] [--as auto|user|laddu] [--asked]
   slack upload <channel> <path> [--thread <ts>] | download <file ID> <path>
   slack automate welcome <channel> "Welcome <@{user}>!"
-  slack automate add '<JSON rule>' | list | history | remove|enable|disable <id>
+  slack automate add '<JSON rule>' | list | history [id] | remove|enable|disable <id>
+  slack automate update <id> '<JSON changes>' | share|unshare|takeover <id> | backup <id> on|off
+  slack automate maintainers <id> [--add U123]... [--remove U123]...
   slack form '<JSON form>'
   slack ask '<question>' [--choice 'A' --choice 'B' ...] [--danger 'Deny'] [--multiple | --buttons | --radio] [--no-other]
   slack post "text" [--file <path>]...                    a message in this thread now, as you
@@ -284,10 +286,20 @@ def main():
     welcome.add_argument("text")
     add = automation_commands.add_parser("add")
     add.add_argument("rule")
-    for name in ("list", "history"):
-        automation_commands.add_parser(name)
-    for name in ("remove", "enable", "disable"):
+    automation_commands.add_parser("list")
+    automation_commands.add_parser("history").add_argument("id", nargs="?")
+    for name in ("remove", "enable", "disable", "share", "unshare", "takeover"):
         automation_commands.add_parser(name).add_argument("id")
+    update = automation_commands.add_parser("update")
+    update.add_argument("id")
+    update.add_argument("changes")
+    backup = automation_commands.add_parser("backup")
+    backup.add_argument("id")
+    backup.add_argument("state", choices=["on", "off"])
+    maintainers = automation_commands.add_parser("maintainers")
+    maintainers.add_argument("id")
+    maintainers.add_argument("--add", action="append", default=[])
+    maintainers.add_argument("--remove", action="append", default=[])
     args = parser.parse_args()
 
     if args.command == "status":
@@ -349,8 +361,14 @@ def main():
             body = {"operation": "add", "event": "member_joined_channel", "channel": args.channel, "action": "message", "text": args.text}
         elif args.operation == "add":
             body = {**json_input(args.rule), "operation": "add"}
+        elif args.operation == "update":
+            body = {**json_input(args.changes), "operation": "update", "id": args.id}
+        elif args.operation == "backup":
+            body = {"operation": "backup", "id": args.id, "on": args.state == "on"}
+        elif args.operation == "maintainers":
+            body = {"operation": "maintainers", "id": args.id, "add": args.add, "remove": args.remove}
         else:
-            body = {"operation": args.operation, **({"id": args.id} if hasattr(args, "id") else {})}
+            body = {"operation": args.operation, **({"id": args.id} if getattr(args, "id", None) else {})}
         call("/slack/automate", body)
 
 
