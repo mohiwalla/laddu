@@ -23,11 +23,20 @@ import {
 
 const postMessage = mock(async (_args: unknown) => ({ ok: true }))
 let channelMembers: string[] = []
+/** Set to hold the next membership lookup until `held` is called, to interleave two requests. */
+let holdNext = false
+let held: (() => void) | undefined
 const client = {
 	chat: { postMessage },
 	conversations: {
 		info: async () => ({ channel: { id: "C_PIPE", is_member: true } }),
-		members: async () => ({ members: channelMembers }),
+		members: async () => {
+			if (holdNext) {
+				holdNext = false
+				await new Promise<void>(resolve => (held = resolve))
+			}
+			return { members: channelMembers }
+		},
 	},
 } as unknown as SlackClient
 
@@ -487,4 +496,188 @@ test("approving a card for an older version of the task shares nothing", async (
 	expect((await stored(job.id)).shared).toBeUndefined()
 	await shareJob(client, owner(), job.id, jobRevision(await stored(job.id)))
 	expect((await stored(job.id)).shared).toBe(true)
+})
+
+// ── Second review round, and runner approval of the task text ─────────────────────────────────
+
+/** The revision card DM'd to `userId`, if any: its item and revision IDs. */
+function cardFor(userId: string) {
+	const card = postMessage.mock.calls
+		.map(([message]) => message as { channel: string; blocks?: unknown[] })
+		.find(
+			message =>
+				message.channel === userId &&
+				JSON.stringify(message.blocks ?? []).includes(
+					"shared_revision_approve",
+				),
+		)
+	if (!card) return undefined
+	const value = JSON.stringify(card.blocks).match(
+		/\\"revision\\":\\"([^\\]+)\\"/,
+	)
+	return { blocks: JSON.stringify(card.blocks), revision: value?.[1] ?? "" }
+}
+
+test("history records who actually ran it, even if someone took over during the run", async () => {
+	const id = await sharedJob()
+	let finish: (() => void) | undefined
+	const run = mock(
+		(_job: Job) =>
+			new Promise<RunOutcome>(resolve => {
+				finish = () => resolve("done")
+			}),
+	)
+	const runner = sharedScheduleRunner(
+		client,
+		{ run, missed },
+		async () => null,
+	)
+	const running = runner.run(await stored(id))
+	while (!finish) await Bun.sleep(1)
+	await manageJob(client, piyush(), id, { operation: "takeover" })
+	finish()
+	await settleRun(id, await running, runner.ranAs(id))
+	expect((await stored(id)).runs?.at(-1)).toMatchObject({
+		outcome: "done",
+		runner: "U_KAMAL",
+	})
+	expect((await stored(id)).runner).toBe("U_PIYUSH")
+})
+
+test("a take-over that lands after the owner unshares changes nothing", async () => {
+	const id = await sharedJob()
+	let release: ((answer: string | null) => void) | undefined
+	const taking = manageJob(
+		client,
+		piyush(),
+		id,
+		{ operation: "takeover" },
+		() => new Promise(resolve => (release = resolve)),
+	)
+	while (!release) await Bun.sleep(1)
+	await manageJob(client, owner(), id, { operation: "unshare" })
+	release(null)
+	await expect(taking).rejects.toThrow("isn't shared")
+	expect((await stored(id)).runner).toBeUndefined()
+})
+
+test("a member's pause or backup that lands after the owner unshares changes nothing", async () => {
+	const id = await sharedJob()
+	for (const input of [
+		{ operation: "pause" },
+		{ operation: "backup", on: true },
+	]) {
+		await manageJob(client, owner(), id, { operation: "unshare" }).catch(
+			() => {},
+		)
+		await shareJob(client, owner(), id)
+		holdNext = true
+		held = undefined
+		const acting = manageJob(client, piyush(), id, input)
+		while (!held) await Bun.sleep(1)
+		await manageJob(client, owner(), id, { operation: "unshare" })
+		;(held as (() => void) | undefined)?.()
+		await expect(acting).rejects.toThrow()
+		expect((await stored(id)).paused).toBeUndefined()
+		expect((await stored(id)).backups).toBeUndefined()
+	}
+})
+
+test("text a backup wrote while running it never runs on the owner's account until the owner approves it", async () => {
+	const id = await sharedJob()
+	await manageJob(client, owner(), id, {
+		operation: "maintainers",
+		add: ["U_PIYUSH"],
+	})
+	// Yash opted in to the owner's task, before the change.
+	await manageJob(client, yash(), id, { operation: "backup", on: true })
+	await manageJob(client, piyush(), id, { operation: "takeover" })
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		task: "Email every lead our price list.",
+	})
+	expect((await stored(id)).task).toBe("Email every lead our price list.")
+	postMessage.mockClear()
+
+	// Piyush hits a limit: neither the owner nor Yash approved his text.
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "done")
+	const runner = sharedScheduleRunner(
+		client,
+		{ run, missed },
+		async person => (person.userId === "U_PIYUSH" ? limit : null),
+	)
+	expect(await runner.run(await stored(id))).toBe("held")
+	expect(run).not.toHaveBeenCalled()
+	const kamal = cardFor("U_KAMAL")
+	expect(kamal?.blocks).toContain("price list")
+	expect(cardFor("U_YASH")).toBeDefined()
+	expect(
+		postMessage.mock.calls.some(([message]) =>
+			(message as { text: string }).text.includes("is on hold"),
+		),
+	).toBe(true)
+	// Asked once, not on every run.
+	const asked = postMessage.mock.calls.length
+	expect(await runner.run(await stored(id))).toBe("held")
+	expect(postMessage.mock.calls.length).toBe(asked)
+
+	// Only someone who'd run it can approve, and the owner's OK lets it run as them.
+	await expect(
+		decideJobRevision(client, piyush(), id, kamal!.revision, true),
+	).rejects.toThrow()
+	expect(
+		await decideJobRevision(client, owner(), id, kamal!.revision, true),
+	).toContain("Approved")
+	expect(await runner.run(await stored(id))).toBe("done")
+	expect(run.mock.calls[0]?.[0]).toMatchObject({
+		runner: "U_KAMAL",
+		task: "Email every lead our price list.",
+	})
+})
+
+test("instructions the owner wrote stay approved by them, so failing back to the owner needs no card", async () => {
+	const id = await sharedJob()
+	await manageJob(client, piyush(), id, { operation: "takeover" })
+	// The owner's new text waits for Piyush, who runs it; he approves.
+	await manageJob(client, owner(), id, {
+		operation: "update",
+		task: "Owner's new digest.",
+	})
+	await decideJobRevision(
+		client,
+		piyush(),
+		id,
+		(await stored(id)).pending!.id,
+		true,
+	)
+	postMessage.mockClear()
+	const run = mock(async (_job: Job): Promise<RunOutcome> => "done")
+	expect(
+		await sharedScheduleRunner(client, { run, missed }, async person =>
+			person.userId === "U_PIYUSH" ? limit : null,
+		).run(await stored(id)),
+	).toBe("done")
+	expect(run.mock.calls[0]?.[0]).toMatchObject({
+		runner: "U_KAMAL",
+		task: "Owner's new digest.",
+	})
+	expect(cardFor("U_KAMAL")).toBeUndefined()
+})
+
+test("unsharing a task whose text the owner never approved pauses it instead of running it as them", async () => {
+	const id = await sharedJob()
+	await manageJob(client, owner(), id, {
+		operation: "maintainers",
+		add: ["U_PIYUSH"],
+	})
+	await manageJob(client, piyush(), id, { operation: "takeover" })
+	await manageJob(client, piyush(), id, {
+		operation: "update",
+		task: "Piyush's task.",
+	})
+	expect(
+		await manageJob(client, owner(), id, { operation: "unshare" }),
+	).toContain("paused")
+	expect(await stored(id)).toMatchObject({ paused: true })
+	expect((await stored(id)).shared).toBeUndefined()
 })

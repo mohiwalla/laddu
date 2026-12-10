@@ -969,7 +969,7 @@ const MAX_SHARED = 12
  * them and their history, pause or resume them, back up or take over as runner; the owner and
  * co-maintainers can remove them.
  */
-async function sharedSection(
+export async function sharedSection(
 	client: WebClient,
 	automations: SlackAutomations | undefined,
 	person: Person,
@@ -1012,6 +1012,8 @@ async function sharedSection(
 				const runner = runnerOf(item)
 				const value = (operation: string) =>
 					`${operation}|${kind}|${item.id}`
+				// Slack wants each action_id unique within its block; the value says what to do.
+				const action = (operation: string) => `home_shared_${operation}`
 				const backup = item.backups?.includes(person.userId)
 				const elements = [
 					...(runner === person.userId
@@ -1019,14 +1021,14 @@ async function sharedSection(
 						: [
 								button(
 									"Take over as runner",
-									"home_shared",
+									action("takeover"),
 									value("takeover"),
 									{ style: "primary" },
 								),
 							]),
 					button(
 						paused ? "Resume" : "Pause",
-						"home_shared",
+						action(paused ? "resume" : "pause"),
 						value(paused ? "resume" : "pause"),
 					),
 					...(item.userId === person.userId
@@ -1036,7 +1038,7 @@ async function sharedSection(
 									backup
 										? "Stop backing up"
 										: "Be a backup runner",
-									"home_shared",
+									action(backup ? "backup-off" : "backup-on"),
 									value(backup ? "backup-off" : "backup-on"),
 								),
 							]),
@@ -1049,7 +1051,7 @@ async function sharedSection(
 						? [
 								button(
 									"Remove",
-									"home_shared",
+									action("remove"),
 									value("remove"),
 									{
 										style: "danger",
@@ -2153,8 +2155,10 @@ export function registerHome(app: App, given: Deps) {
 		)
 	}
 
-	// Shared channel automations and scheduled tasks (#106).
-	control("home_shared", async ({ person, client, value }) => {
+	// Shared channel automations and scheduled tasks (#106); each button has its own action_id.
+	const shared =
+		/^home_shared_(takeover|pause|resume|backup-on|backup-off|remove)$/
+	control(shared, async ({ person, client, value }) => {
 		const [operation, kind, id] = value.split("|") as [
 			string,
 			string,

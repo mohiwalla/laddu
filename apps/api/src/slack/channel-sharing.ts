@@ -25,6 +25,21 @@ export type Sharing = {
 	 * so they wait for the runner's OK on a private card, and the current ones keep running.
 	 */
 	pending?: Revision
+	/**
+	 * Who wrote what it runs now and who has approved it. It only ever runs on the account of
+	 * someone listed here; missing means the owner's own instructions, approved by them.
+	 */
+	approval?: Approval
+}
+/** The executable instructions a shared item runs now: who wrote them and who approved them. */
+export type Approval = {
+	/** Changes with every new version of the instructions, so an old card can't approve a new one. */
+	id: string
+	/** Who wrote them; the author's own approval is implied. */
+	by: string
+	approvedBy: string[]
+	/** Who already got a card for this version, so each person is asked once. */
+	asked?: string[]
 }
 /** A held change to what a shared item runs. */
 export type Revision = {
@@ -57,6 +72,88 @@ export const canMaintain = (
 export const runnerPool = (item: Sharing & { userId: string }) => [
 	...new Set([item.userId, ...(item.backups ?? [])]),
 ]
+
+/** Whether this person approved (or wrote) what the item runs now. */
+export const approves = (item: Sharing & { userId: string }, userId: string) =>
+	(item.approval?.approvedBy ?? [item.userId]).includes(userId)
+
+function approvalOf(item: Sharing & { userId: string }): Approval {
+	item.approval ??= {
+		id: crypto.randomUUID(),
+		by: item.userId,
+		approvedBy: [item.userId],
+	}
+	return item.approval
+}
+
+/** Records this person's OK for what it runs now (approving a card, taking over or opting in). */
+export function approve(item: Sharing & { userId: string }, userId: string) {
+	const approval = approvalOf(item)
+	if (!approval.approvedBy.includes(userId)) approval.approvedBy.push(userId)
+}
+
+/** New instructions took effect: only their author and whoever approved them may run them. */
+export function newInstructions(
+	item: Sharing,
+	by: string,
+	approvedBy: string[] = [],
+) {
+	item.approval = {
+		id: crypto.randomUUID(),
+		by,
+		approvedBy: [...new Set([by, ...approvedBy])],
+	}
+}
+
+/**
+ * Of the people who could run it but haven't approved what it runs now, those not asked yet for
+ * this version; records them as asked. Called in the same write that saves the item.
+ */
+export function toAsk(
+	item: Sharing & { userId: string },
+	people: Iterable<string>,
+) {
+	const pool = runnerPool(item)
+	const approval = approvalOf(item)
+	const fresh = [...new Set(people)].filter(
+		userId =>
+			pool.includes(userId) &&
+			!approves(item, userId) &&
+			!approval.asked?.includes(userId),
+	)
+	if (fresh.length) approval.asked = [...(approval.asked ?? []), ...fresh]
+	return fresh
+}
+
+export const UNAPPROVED = "hasn't approved its current instructions"
+
+/**
+ * `check`, plus: they approved what it runs now (when it runs instructions on their account at
+ * all). People who could otherwise run it but haven't approved are collected in `unapproved`.
+ */
+export function withApproval(
+	item: Sharing & { userId: string },
+	check: RunnerCheck,
+	needed: boolean,
+	unapproved: Set<string>,
+): RunnerCheck {
+	return async (person, channel) => {
+		const problem = await check(person, channel)
+		if (problem || !needed || approves(item, person.userId)) return problem
+		unapproved.add(person.userId)
+		return UNAPPROVED
+	}
+}
+
+/** Refuses a member's control once the item isn't shared any more (checked in the write). */
+export const stillShared = (
+	item: Sharing & { userId: string },
+	userId: string,
+	sharedOnly = false,
+) =>
+	item.shared || (!sharedOnly && item.userId === userId)
+		? null
+		: "It isn't shared any more: its owner made it personal again."
 
 /** Who may act on an item: a shared one only through channel membership (owners who leave lose it too); a personal one only its owner. */
 export async function mayReach(
@@ -164,6 +261,7 @@ export function applyFailover(
 	item: Shareable,
 	from: string,
 	to: string | null,
+	needsApproval = true,
 ): "moved" | "stalled" | "stale" | null {
 	// Unshared meanwhile: it's personal and runs as its owner, never as a backup.
 	if (!item.shared) return null
@@ -171,6 +269,8 @@ export function applyFailover(
 	if (runnerOf(item) !== from) return null
 	// The chosen backup withdrew (or was the owner's pool changing) while they were being checked.
 	if (to && !runnerPool(item).includes(to)) return "stale"
+	// The instructions changed while they were being checked, and they haven't approved the new ones.
+	if (to && needsApproval && !approves(item, to)) return "stale"
 	if (to) {
 		item.runner = to === item.userId ? undefined : to
 		delete item.stalled
@@ -204,10 +304,11 @@ export function failoverText(
 	from: string,
 	reason: string,
 	outcome: "moved" | "stalled",
+	waiting: string[] = [],
 ): string {
 	return outcome === "moved"
 		? `:arrows_counterclockwise: Shared ${kind} "${item.name}" in <#${item.channel}> now runs as <@${runnerOf(item)}>, because <@${from}> ${reason}. Anyone in the channel can take over as runner from laddu's Home tab.`
-		: `:double_vertical_bar: Shared ${kind} "${item.name}" in <#${item.channel}> is on hold: <@${from}> ${reason} and no backup runner can take over. Someone in the channel can opt in as a backup or take over as runner from laddu's Home tab.`
+		: `:double_vertical_bar: Shared ${kind} "${item.name}" in <#${item.channel}> is on hold: <@${from}> ${reason} and no backup runner can take over.${waiting.length ? ` ${waiting.map(id => `<@${id}>`).join(" and ")} could, but haven't approved its current instructions (written by <@${item.approval?.by ?? item.userId}>); they got a private card to approve them.` : ""} Someone in the channel can opt in as a backup or take over as runner from laddu's Home tab.`
 }
 
 export function partialText(

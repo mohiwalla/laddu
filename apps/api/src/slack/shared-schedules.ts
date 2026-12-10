@@ -22,21 +22,28 @@ import {
 } from "./api"
 import {
 	applyFailover,
+	approve,
+	approves,
 	canMaintain,
 	failoverText,
 	mayReach,
 	memberCheck,
 	membership,
+	newInstructions,
 	nextRunner,
 	notifyMaintainers,
 	partialText,
 	revisionOf,
 	runnerOf,
+	runnerPool,
 	sameSchedule,
+	stillShared,
+	toAsk,
+	withApproval,
 	type RunnerCheck,
 } from "./channel-sharing"
 import { ShareChanged } from "./channel-share-card"
-import { askRunner } from "./revision-card"
+import { askApproval, askRunner } from "./revision-card"
 
 /** What a schedule does, for binding a confirmation card to the version it showed. */
 export const jobRevision = (job: Job) =>
@@ -135,8 +142,6 @@ function edit<T>(
 	})
 }
 
-const anyone = () => null
-
 /** What sharing this job would do; throws when it can't be shared. */
 export async function jobShareable(
 	client: SlackClient,
@@ -222,16 +227,43 @@ const heldTask = (job: Job, userId: string, task: string | undefined) =>
 	task !== job.task &&
 	runnerOf(job) !== userId
 
-/** The runner approves or denies a held change to the task text (the card in revision-card.ts). */
+/**
+ * The card in revision-card.ts: the runner approves or denies a held change to the task text, or
+ * someone who could run it approves or denies the task it runs now.
+ */
 export async function decideJobRevision(
 	client: SlackClient,
 	person: Person,
 	id: string,
 	revisionId: string,
-	approve: boolean,
+	approved: boolean,
 ): Promise<string> {
 	await reachable(client, person, id)
-	const result = await edit(id, anyone, stored => {
+	const sharedOnly = (stored: Job) => stillShared(stored, person.userId, true)
+	// Someone who could run it approving (or not) what it runs now.
+	const current = await edit(id, sharedOnly, stored => {
+		if (
+			stored.pending?.id === revisionId ||
+			stored.approval?.id !== revisionId
+		)
+			return null
+		if (!runnerPool(stored).includes(person.userId))
+			throw new SlackToolError(
+				"Only its owner and backup runners approve what it runs on their account.",
+				403,
+			)
+		if (approved) {
+			approve(stored, person.userId)
+			// A one-off held for want of a runner gets another try now.
+			if (stored.waitUntil) stored.waitUntil = new Date().toISOString()
+		}
+		return structuredClone(stored)
+	})
+	if (current)
+		return approved
+			? `:white_check_mark: Approved; "${current.name}" can run as you when it's your turn.`
+			: `:no_entry_sign: Denied; "${current.name}" won't run as you with this task.`
+	const result = await edit(id, sharedOnly, stored => {
 		const revision = stored.pending
 		if (!revision || revision.id !== revisionId)
 			throw new SlackToolError(
@@ -244,7 +276,12 @@ export async function decideJobRevision(
 				403,
 			)
 		delete stored.pending
-		if (approve) {
+		if (approved) {
+			if (
+				typeof revision.changes.task === "string" &&
+				revision.changes.task !== stored.task
+			)
+				newInstructions(stored, revision.by, [person.userId])
 			if (typeof revision.changes.task === "string")
 				stored.task = revision.changes.task
 			if (typeof revision.changes.name === "string")
@@ -252,15 +289,15 @@ export async function decideJobRevision(
 		}
 		return { revision, saved: structuredClone(stored) }
 	})
-	const verdict = approve ? "approved" : "denied"
+	const verdict = approved ? "approved" : "denied"
 	if (result.revision.by !== person.userId)
 		await client.chat
 			.postMessage({
 				channel: result.revision.by,
-				text: `<@${person.userId}> ${verdict} your change to shared scheduled task "${result.saved.name}" in <#${result.saved.channel}>${approve ? "; it runs the new task from now on" : "; it keeps its current task"}.`,
+				text: `<@${person.userId}> ${verdict} your change to shared scheduled task "${result.saved.name}" in <#${result.saved.channel}>${approved ? "; it runs the new task from now on" : "; it keeps its current task"}.`,
 			})
 			.catch(() => {})
-	return approve
+	return approved
 		? `:white_check_mark: Approved; "${result.saved.name}" runs the new task from now on.`
 		: `:no_entry_sign: Denied; "${result.saved.name}" keeps its current task.`
 }
@@ -282,13 +319,19 @@ export async function manageJob(
 		canMaintain(stored, person.userId)
 			? null
 			: `Only <@${stored.userId}>${stored.maintainers?.length ? " and its co-maintainers" : ""} can change this shared scheduled task. Anyone in <#${stored.channel}> can pause or resume it, opt in as a backup runner or take over as its runner.`
+	// Rechecked in the write: a member's control stops working once the owner unshares it.
+	const sharedOnly = (stored: Job) => stillShared(stored, person.userId, true)
 	switch (operation) {
 		case "pause":
 		case "resume":
-			await edit(id, anyone, stored => {
-				if (operation === "pause") stored.paused = true
-				else delete stored.paused
-			})
+			await edit(
+				id,
+				stored => stillShared(stored, person.userId),
+				stored => {
+					if (operation === "pause") stored.paused = true
+					else delete stored.paused
+				},
+			)
 			return `${operation === "pause" ? "Paused" : "Resumed"} ${id}.`
 		case "remove":
 			if (job.userId === person.userId)
@@ -321,6 +364,9 @@ export async function manageJob(
 					}
 					return { held: true, saved: structuredClone(stored) }
 				}
+				// The runner's own new task: theirs alone until someone else approves it.
+				if (stored.shared && task !== undefined && task !== stored.task)
+					newInstructions(stored, person.userId)
 				if (task !== undefined) stored.task = task
 				if (name) stored.name = name
 				return { held: false, saved: structuredClone(stored) }
@@ -344,14 +390,19 @@ export async function manageJob(
 						)
 						.join("\n")
 				: "No runs recorded yet."
-		case "unshare":
-			await edit(
+		case "unshare": {
+			const by = await edit(
 				id,
 				stored =>
 					stored.userId === person.userId
 						? null
 						: `Only <@${stored.userId}> can stop sharing it.`,
 				stored => {
+					// Personal again, it runs as its owner: never a task they didn't approve.
+					const review = !approves(stored, stored.userId)
+						? stored.approval?.by
+						: undefined
+					if (review) stored.paused = true
 					for (const key of [
 						"shared",
 						"maintainers",
@@ -359,12 +410,17 @@ export async function manageJob(
 						"runner",
 						"stalled",
 						"pending",
+						"approval",
 						"runs",
 					] as const)
 						delete stored[key]
+					return review
 				},
 			)
-			return `${id} is personal again and runs as its owner.`
+			return by
+				? `${id} is personal again, and paused: its task was written by <@${by}> and you haven't approved it, so it won't run on your account until you check it and resume it.`
+				: `${id} is personal again and runs as its owner.`
+		}
 	}
 	if (!job.shared)
 		throw new SlackToolError(
@@ -410,15 +466,17 @@ export async function manageJob(
 	}
 	if (operation === "backup") {
 		const on = input.on !== false
-		await edit(id, anyone, stored => {
+		await edit(id, sharedOnly, stored => {
 			// A one-off held for want of a runner gets another try now.
 			if (on && stored.waitUntil)
 				stored.waitUntil = new Date().toISOString()
-			if (on && person.userId !== stored.userId)
+			// Opting in to run it is their OK for the task it runs now.
+			if (on && person.userId !== stored.userId) {
 				stored.backups = [
 					...new Set([...(stored.backups ?? []), person.userId]),
 				]
-			else if (!on) {
+				approve(stored, person.userId)
+			} else if (!on) {
 				stored.backups = stored.backups?.filter(
 					user => user !== person.userId,
 				)
@@ -436,11 +494,13 @@ export async function manageJob(
 				`You can't run it right now: you ${problem.replace(/^is /, "are ")}.`,
 				409,
 			)
-		const { before, saved } = await edit(id, anyone, stored => {
+		const { before, saved } = await edit(id, sharedOnly, stored => {
 			const before = runnerOf(stored)
 			stored.runner =
 				person.userId === stored.userId ? undefined : person.userId
 			delete stored.stalled
+			// Taking over is their OK for the task it runs now.
+			approve(stored, person.userId)
 			if (stored.waitUntil) stored.waitUntil = new Date().toISOString()
 			return { before, saved: structuredClone(stored) }
 		})
@@ -479,23 +539,59 @@ export function sharedScheduleRunner(
 		)
 		return found && structuredClone(found)
 	}
-	/** Moves it off `from`; the stored job afterwards, or undefined when it's gone. */
-	const failover = async (job: Job, from: string, reason: string) => {
+	/** Who last actually ran each job, for its history (a take-over during the run doesn't change it). */
+	const ran = new Map<string, string>()
+	/**
+	 * Moves it off `from`, never onto someone who hasn't approved the task it runs now (they get a
+	 * card instead, once); the stored job afterwards, or undefined when it's gone.
+	 */
+	const failover = async (
+		job: Job,
+		from: string,
+		reason: string,
+		unapproved: Set<string>,
+	) => {
 		// Eligibility is checked outside the write; if the pick withdrew meanwhile, decide again.
 		for (let attempt = 0; attempt < 3; attempt++) {
 			const current = await latest(job)
 			if (!current) return undefined
 			const to = current.shared
-				? await nextRunner(current, from, check)
+				? await nextRunner(
+						current,
+						from,
+						withApproval(current, check, true, unapproved),
+					)
 				: null
-			const { outcome, saved } = await editJob(job.id, stored => {
-				if (!stored) return { outcome: null, saved: undefined }
+			const { outcome, saved, ask } = await editJob(job.id, stored => {
+				if (!stored)
+					return {
+						outcome: null,
+						saved: undefined,
+						ask: [] as string[],
+					}
+				const outcome = applyFailover(stored, from, to)
 				return {
-					outcome: applyFailover(stored, from, to),
+					outcome,
+					ask:
+						stored.shared &&
+						outcome !== "moved" &&
+						outcome !== "stale"
+							? toAsk(stored, unapproved)
+							: [],
 					saved: structuredClone(stored),
 				}
 			})
 			if (outcome === "stale") continue
+			if (saved?.approval)
+				for (const userId of ask)
+					await askApproval(
+						client,
+						"schedule",
+						saved,
+						saved.approval,
+						userId,
+						saved.task,
+					)
 			console.info(
 				`[scheduler] ${job.id} runner ${from} ${reason}; ${!saved?.shared ? "not shared any more" : to ? `failover to ${to}` : "no backup"}`,
 			)
@@ -509,6 +605,7 @@ export function sharedScheduleRunner(
 						from,
 						reason,
 						outcome,
+						ask,
 					),
 				)
 			return saved
@@ -521,18 +618,29 @@ export function sharedScheduleRunner(
 		for (let pass = 0; pass <= (job.backups?.length ?? 0) + 2; pass++) {
 			const current = await latest(job)
 			if (!current) return "failed"
-			// Unshared meanwhile: it's personal again and runs as its owner.
-			if (!current.shared) return base.run(current)
+			// Unshared meanwhile: it's personal again and runs as its owner (unless that paused it).
+			if (!current.shared)
+				return current.paused ? "held" : base.run(current)
 			const runner = runnerOf(current)
-			let reason = await check(
-				{ teamId: current.teamId, userId: runner },
-				current.channel,
-			)
+			// It runs only on the account of someone who approved the task it runs now.
+			const unapproved = new Set<string>()
+			let reason = await withApproval(
+				current,
+				check,
+				true,
+				unapproved,
+			)({ teamId: current.teamId, userId: runner }, current.channel)
 			if (!reason) {
 				// It may have changed while they were checked: run only what's stored, as who's stored.
 				const now = await latest(job)
 				if (!now) return "failed"
-				if (!now.shared || runnerOf(now) !== runner) continue
+				if (
+					!now.shared ||
+					runnerOf(now) !== runner ||
+					!approves(now, runner)
+				)
+					continue
+				ran.set(job.id, runner)
 				const outcome = await base.run({ ...now, runner })
 				if (outcome === "partial") {
 					await notifyMaintainers(
@@ -552,11 +660,20 @@ export function sharedScheduleRunner(
 				}
 				reason = "is paused on a usage or sign-in limit"
 			}
-			const saved = await failover(current, runner, reason)
+			const saved = await failover(current, runner, reason, unapproved)
 			if (!saved) return "failed"
 			if (saved.shared && runnerOf(saved) === runner) return "held"
 		}
 		return "held"
 	}
-	return { run, missed: base.missed }
+	return {
+		run,
+		missed: base.missed,
+		/** Who actually ran this job's last run (read once, when it's settled). */
+		ranAs: (id: string) => {
+			const runner = ran.get(id)
+			ran.delete(id)
+			return runner
+		},
+	}
 }

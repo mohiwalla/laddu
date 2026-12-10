@@ -382,6 +382,8 @@ export function settleRun(id: string, outcome: RunOutcome, runner?: string) {
 export function startScheduler(handlers: {
 	run: (job: Job) => Promise<RunOutcome>
 	missed: (job: Job) => Promise<void>
+	/** Who actually ran a shared job's run, for its history; the stored runner may have changed. */
+	ranAs?: (id: string) => string | undefined
 }) {
 	const running = new Set<string>()
 
@@ -413,7 +415,9 @@ export function startScheduler(handlers: {
 			void handlers
 				.run(job)
 				.catch((): RunOutcome => "failed")
-				.then(outcome => settleRun(job.id, outcome))
+				.then(outcome =>
+					settleRun(job.id, outcome, handlers.ranAs?.(job.id)),
+				)
 				.finally(() => running.delete(job.id))
 		}
 	}

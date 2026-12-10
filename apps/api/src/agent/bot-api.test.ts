@@ -1418,3 +1418,40 @@ test("risky bot-api approval survives a simulated restart and executes on Allow"
 	expect(decisions[0]).toContain("Done:")
 	await clearApprovals()
 })
+
+test("a scheduled run reading a task's history isn't counted as doing something outside", async () => {
+	const { addJob } = await import("../scheduler")
+	const { watchScheduled } = await import("../inflight")
+	const job = await addJob({
+		teamId: caller.teamId,
+		userId: caller.userId,
+		name: "Digest",
+		task: "Summarize.",
+		cron: "0 9 * * *",
+		timezone: "UTC",
+		post: "dm",
+		channel: caller.channel,
+		threadTs: caller.threadTs,
+	})
+	if (typeof job === "string") throw new Error(job)
+	const watching = watchScheduled(
+		sessionKey(caller.channel, caller.threadTs, caller.userId),
+	)
+	try {
+		const response = await fetch(`${api.url}/schedule/${job.id}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-laddu-caller": callerCredential({
+					...caller,
+					scheduled: true,
+				}),
+			},
+			body: JSON.stringify({ operation: "history" }),
+		})
+		expect(response.status).toBe(200)
+		expect(watching.actions).toEqual([])
+	} finally {
+		watching.stop()
+	}
+})

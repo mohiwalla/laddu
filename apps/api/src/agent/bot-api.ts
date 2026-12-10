@@ -1059,9 +1059,12 @@ async function guarded(
 ): Promise<Response> {
 	const url = new URL(request.url)
 	const [, resource = "", action] = url.pathname.split("/")
-	const raw = READS_BODY.has(`${resource}/${action}`)
-		? await request.text()
-		: undefined
+	// Schedule operations too: `schedule history <id>` only reads, so it isn't something done outside.
+	const raw =
+		READS_BODY.has(`${resource}/${action}`) ||
+		(resource === "schedule" && request.method === "POST")
+			? await request.text()
+			: undefined
 	let body: Record<string, unknown> | null = null
 	try {
 		const parsed: unknown = raw ? JSON.parse(raw) : null

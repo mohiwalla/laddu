@@ -13,22 +13,28 @@ import {
 } from "./api"
 import {
 	applyFailover,
+	approve,
+	approves,
 	canMaintain,
 	failoverText,
 	mayReach,
 	memberCheck,
 	membership,
+	newInstructions,
 	nextRunner,
 	notifyMaintainers,
 	partialText,
 	revisionOf,
 	runnerOf,
 	runnerPool,
+	stillShared,
+	toAsk,
+	withApproval,
 	type RunnerCheck,
 	type Sharing,
 } from "./channel-sharing"
 import { ShareChanged } from "./channel-share-card"
-import { askRunner } from "./revision-card"
+import { askApproval, askRunner } from "./revision-card"
 import { systemName } from "./system"
 
 export const ruleEvents = [
@@ -343,7 +349,7 @@ export class SlackAutomations {
 			const rule = await this.reachable(person, input.id)
 			return this.edit(
 				rule.id,
-				() => null,
+				found => stillShared(found, person.userId),
 				found => {
 					found.enabled = operation === "enable"
 					return { id: found.id, operation }
@@ -400,8 +406,11 @@ export class SlackAutomations {
 							next,
 						}
 					}
+					const changed = found.shared && executable(found, next)
 					for (const key of EDITABLE) delete found[key]
 					Object.assign(found, next)
+					// The runner's own new instructions: theirs alone until someone else approves them.
+					if (changed) newInstructions(found, person.userId)
 					return { held: false, rule: found, next }
 				},
 			)
@@ -479,23 +488,26 @@ export class SlackAutomations {
 			const on = operation === "takeover" || input.on !== false
 			const result = await this.edit(
 				rule.id,
-				() => null,
+				found => stillShared(found, person.userId, true),
 				found => {
 					const before = runnerOf(found)
+					// Choosing to run it (now, or as a backup) is their OK for what it runs now.
 					if (operation === "takeover") {
 						found.runner =
 							person.userId === found.userId
 								? undefined
 								: person.userId
 						delete found.stalled
-					} else if (on && person.userId !== found.userId)
+						approve(found, person.userId)
+					} else if (on && person.userId !== found.userId) {
 						found.backups = [
 							...new Set([
 								...(found.backups ?? []),
 								person.userId,
 							]),
 						]
-					else if (!on) {
+						approve(found, person.userId)
+					} else if (!on) {
 						found.backups = found.backups?.filter(
 							id => id !== person.userId,
 						)
@@ -522,6 +534,12 @@ export class SlackAutomations {
 						? null
 						: `Only <@${found.userId}> can stop sharing it.`,
 				found => {
+					// Personal again, it runs as its owner: never instructions they didn't approve.
+					const review =
+						found.action === "task" &&
+						!approves(found, found.userId)
+					const by = found.approval?.by
+					if (review) found.enabled = false
 					for (const key of [
 						"shared",
 						"maintainers",
@@ -529,9 +547,15 @@ export class SlackAutomations {
 						"runner",
 						"stalled",
 						"pending",
+						"approval",
 					] as const)
 						delete found[key]
-					return found
+					return review
+						? {
+								...structuredClone(found),
+								note: `Paused: its current instructions were written by <@${by}> and you haven't approved them, so they won't run on your account until you check them and turn it back on.`,
+							}
+						: found
 				},
 			)
 		}
@@ -659,17 +683,42 @@ export class SlackAutomations {
 		if (twin && found.shared) throw duplicateOf(next, twin)
 		return next
 	}
-	/** The runner approves or denies a held change (the card in revision-card.ts). */
+	/**
+	 * The card in revision-card.ts: the runner approves or denies a held change, or someone who could
+	 * run it approves or denies what it runs now.
+	 */
 	async decideRevision(
 		person: Person,
 		id: string,
 		revisionId: string,
-		approve: boolean,
+		approved: boolean,
 	): Promise<string> {
 		await this.reachable(person, id)
+		const current = await this.edit(
+			id,
+			found => stillShared(found, person.userId, true),
+			found => {
+				if (
+					found.pending?.id === revisionId ||
+					found.approval?.id !== revisionId
+				)
+					return null
+				if (!runnerPool(found).includes(person.userId))
+					throw new SlackToolError(
+						"Only its owner and backup runners approve what it runs on their account.",
+						403,
+					)
+				if (approved) approve(found, person.userId)
+				return structuredClone(found)
+			},
+		)
+		if (current)
+			return approved
+				? `:white_check_mark: Approved; "${current.name}" can run as you when it's your turn.`
+				: `:no_entry_sign: Denied; "${current.name}" won't run as you with these instructions.`
 		const result = await this.edit(
 			id,
-			() => null,
+			found => stillShared(found, person.userId, true),
 			(found, state) => {
 				const revision = found.pending
 				if (!revision || revision.id !== revisionId)
@@ -683,23 +732,26 @@ export class SlackAutomations {
 						403,
 					)
 				delete found.pending
-				if (approve) {
+				if (approved) {
 					const next = this.revised(found, revision.changes, state)
+					const changed = executable(found, next)
 					for (const key of EDITABLE) delete found[key]
 					Object.assign(found, next)
+					if (changed)
+						newInstructions(found, revision.by, [person.userId])
 				}
 				return { revision, rule: structuredClone(found) }
 			},
 		)
-		const verdict = approve ? "approved" : "denied"
+		const verdict = approved ? "approved" : "denied"
 		if (result.revision.by !== person.userId)
 			await this.client.chat
 				.postMessage({
 					channel: result.revision.by,
-					text: `<@${person.userId}> ${verdict} your change to shared automation "${result.rule.name}" in <#${result.rule.channel}>${approve ? "; it runs the new instructions from now on" : "; it keeps its current instructions"}.`,
+					text: `<@${person.userId}> ${verdict} your change to shared automation "${result.rule.name}" in <#${result.rule.channel}>${approved ? "; it runs the new instructions from now on" : "; it keeps its current instructions"}.`,
 				})
 				.catch(() => {})
-		return approve
+		return approved
 			? `:white_check_mark: Approved; "${result.rule.name}" runs the new instructions from now on.`
 			: `:no_entry_sign: Denied; "${result.rule.name}" keeps its current instructions.`
 	}
@@ -795,7 +847,9 @@ export class SlackAutomations {
 					}
 				: {}),
 		}
-		await this.change(async state => {
+		const holds = await this.change(async state => {
+			// Shared rules nobody in the channel could run any more: reported once, after the write.
+			const holds: Rule[] = []
 			state.deliveries = state.deliveries.filter(
 				delivery =>
 					delivery.state === "pending" ||
@@ -869,7 +923,14 @@ export class SlackAutomations {
 					} catch {
 						/* Next possible runner. */
 					}
-				if (!reachable) continue
+				if (!reachable) {
+					if (
+						rule.shared &&
+						applyFailover(rule, runnerOf(rule), null) === "stalled"
+					)
+						holds.push(structuredClone(rule))
+					continue
+				}
 				state.deliveries.push({
 					id: crypto.randomUUID(),
 					ruleId: rule.id,
@@ -880,7 +941,20 @@ export class SlackAutomations {
 					createdAt: Date.now(),
 				})
 			}
+			return holds
 		})
+		for (const rule of holds)
+			await notifyMaintainers(
+				this.client,
+				rule,
+				failoverText(
+					"automation",
+					rule,
+					runnerOf(rule),
+					"isn't in the channel any more",
+					"stalled",
+				),
+			)
 	}
 	async start() {
 		await this.change(state => {
@@ -919,10 +993,16 @@ export class SlackAutomations {
 		delivery: Delivery,
 		reason: string,
 		now: number,
+		unapproved = new Set<string>(),
 	) {
 		const from = runnerOf(rule)
-		const to = await nextRunner(rule, from, this.check)
-		const { outcome, saved } = await this.change(state => {
+		const needed = rule.action === "task"
+		const to = await nextRunner(
+			rule,
+			from,
+			withApproval(rule, this.check, needed, unapproved),
+		)
+		const { outcome, saved, ask } = await this.change(state => {
 			const found = state.deliveries.find(
 				candidate => candidate.id === delivery.id,
 			)!
@@ -931,7 +1011,16 @@ export class SlackAutomations {
 			)
 			// Rechecked in this write: unshared (runs as its owner), moved by someone else, or the
 			// chosen backup withdrew while being checked ("stale"): try the delivery again from there.
-			const outcome = stored ? applyFailover(stored, from, to) : null
+			const outcome = stored
+				? applyFailover(stored, from, to, stored.action === "task")
+				: null
+			// People who could run it but never approved what it runs now get a card, once.
+			const ask =
+				stored?.shared &&
+				stored.action === "task" &&
+				outcome !== "moved"
+					? toAsk(stored, unapproved)
+					: []
 			const again =
 				!!stored &&
 				(outcome === "moved" ||
@@ -948,16 +1037,27 @@ export class SlackAutomations {
 			return {
 				outcome: outcome === "stale" ? null : outcome,
 				saved: stored && structuredClone(stored),
+				ask,
 			}
 		})
 		console.info(
 			`[slack rules] ${rule.id} ${delivery.id}: runner ${from} ${reason}; ${to ? `failover to ${to}` : "no backup"}`,
 		)
+		if (saved?.approval)
+			for (const userId of ask)
+				await askApproval(
+					this.client,
+					"automation",
+					saved,
+					saved.approval,
+					userId,
+					saved.text,
+				)
 		if (outcome && saved)
 			await notifyMaintainers(
 				this.client,
 				saved,
-				failoverText("automation", saved, from, reason, outcome),
+				failoverText("automation", saved, from, reason, outcome, ask),
 			)
 	}
 	async tick(now = Date.now()) {
@@ -1007,9 +1107,22 @@ export class SlackAutomations {
 			const runner = runnerOf(rule)
 			const as = { teamId: rule.teamId, userId: runner }
 			if (rule.shared) {
-				const reason = await this.check(as, rule.channel)
+				// It runs only on the account of someone who approved what it runs now.
+				const unapproved = new Set<string>()
+				const reason = await withApproval(
+					rule,
+					this.check,
+					rule.action === "task",
+					unapproved,
+				)(as, rule.channel)
 				if (reason)
-					return await this.failover(rule, delivery, reason, now)
+					return await this.failover(
+						rule,
+						delivery,
+						reason,
+						now,
+						unapproved,
+					)
 				// Unshared, or its runner changed, while they were checked: start this delivery over.
 				await this.chain
 				const stored = (await this.read()).rules.find(
@@ -1150,6 +1263,11 @@ export class SlackAutomations {
 				found.error = problem
 				found.due = now + (delivery.attempts === 1 ? 30_000 : 120_000)
 				if (rule.shared) found.runner = runner
+				// It ran: a later hold is a new one, reported again.
+				const stored = state.rules.find(
+					candidate => candidate.id === rule.id,
+				)
+				if (!problem && stored?.stalled) delete stored.stalled
 			})
 			console.info(
 				`[slack rules] ${rule.id} ${delivery.id}: ${problem ?? "done"}`,

@@ -874,3 +874,192 @@ test("approving a card for an older version of the rule shares nothing", async (
 		shared: true,
 	})
 })
+
+// ── Second review round, and runner approval of the task text ─────────────────────────────────
+
+const everyone = [owner.userId, teammate.userId, backup2.userId]
+/** The revision card DM'd to `userId`, if any. */
+function cardFor(userId: string) {
+	const card = postMessage.mock.calls
+		.map(call => call[0] as { channel: string; blocks?: unknown[] })
+		.find(
+			message =>
+				message.channel === userId &&
+				JSON.stringify(message.blocks ?? []).includes(
+					"shared_revision_approve",
+				),
+		)
+	if (!card) return undefined
+	const value = JSON.stringify(card.blocks).match(
+		/\\"revision\\":\\"([^\\]+)\\"/,
+	)
+	return { blocks: JSON.stringify(card.blocks), revision: value?.[1] ?? "" }
+}
+const holds = () =>
+	postMessage.mock.calls.filter(call =>
+		(call[0] as { text: string }).text.includes("is on hold"),
+	).length
+
+test("member controls that land after the owner unshares change nothing", async () => {
+	for (const operation of ["disable", "backup", "takeover"]) {
+		file = `${root}/${crypto.randomUUID()}.json`
+		let release: ((answer: string | null) => void) | undefined
+		const id = await sharedRule({
+			runnerCheck: async person =>
+				operation === "takeover" && person.userId === teammate.userId
+					? new Promise(resolve => (release = resolve))
+					: null,
+		})
+		let held: (() => void) | undefined
+		if (operation !== "takeover")
+			members.mockImplementationOnce(async () => {
+				await new Promise<void>(resolve => (held = resolve))
+				return { members: everyone }
+			})
+		const acting = rules.manage(teammate, { operation, id, on: true })
+		while (!held && !release) await Bun.sleep(1)
+		await rules.manage(owner, { operation: "unshare", id })
+		held?.()
+		release?.(null)
+		await expect(acting).rejects.toThrow("isn't shared")
+		expect(await stored(id)).toMatchObject({ enabled: true })
+		expect((await stored(id))?.runner).toBeUndefined()
+		expect(
+			((await stored(id)) as { backups?: string[] } | undefined)?.backups,
+		).toBeUndefined()
+	}
+})
+
+test("an event nobody left in the channel could run is dropped but reported as on hold, once", async () => {
+	const id = await sharedRule()
+	inChannel(teammate.userId)
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.receive(owner.teamId, "lead-2", lead(2))
+	expect(await Bun.file(file).text()).not.toContain("lead 1")
+	expect(holds()).toBe(1)
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining("isn't in the channel any more"),
+	})
+	inChannel(...everyone)
+	expect(await rules.manage(teammate, { operation: "list" })).toMatchObject([
+		{ id, stalled: owner.userId },
+	])
+})
+
+test("a delivery that runs clears the hold, so the next hold is reported again", async () => {
+	const paused = new Set([owner.userId])
+	await sharedRule({
+		runnerCheck: async person =>
+			paused.has(person.userId)
+				? "is paused on a usage or sign-in limit"
+				: null,
+	})
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	expect(holds()).toBe(1)
+	paused.clear()
+	await rules.receive(owner.teamId, "lead-2", lead(2))
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId])
+	paused.add(owner.userId)
+	await rules.receive(owner.teamId, "lead-3", lead(3))
+	await rules.tick()
+	expect(holds()).toBe(2)
+})
+
+test("instructions a backup wrote while running it never run on the owner's account until the owner approves them", async () => {
+	const paused = new Set<string>()
+	const id = await sharedRule({
+		runnerCheck: async person =>
+			paused.has(person.userId)
+				? "is paused on a usage or sign-in limit"
+				: null,
+	})
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId],
+	})
+	// Yash opted in to the owner's instructions, before the change.
+	await rules.manage(backup2, { operation: "backup", id, on: true })
+	await rules.manage(teammate, { operation: "takeover", id })
+	await rules.manage(teammate, {
+		operation: "update",
+		id,
+		text: "Email the lead our price list.",
+	})
+	expect((await stored(id))?.text).toBe("Email the lead our price list.")
+	postMessage.mockClear()
+
+	paused.add(teammate.userId)
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	await rules.tick()
+	expect(task).not.toHaveBeenCalled()
+	const kamal = cardFor(owner.userId)
+	expect(kamal?.blocks).toContain("price list")
+	expect(cardFor(backup2.userId)).toBeDefined()
+	expect(holds()).toBeGreaterThan(0)
+	// Asked once, not per event.
+	const asked = postMessage.mock.calls.length
+	await rules.receive(owner.teamId, "lead-2", lead(2))
+	await rules.tick()
+	expect(postMessage.mock.calls.length).toBe(asked)
+
+	await expect(
+		rules.decideRevision(outsider, id, kamal!.revision, true),
+	).rejects.toThrow()
+	expect(
+		await rules.decideRevision(owner, id, kamal!.revision, true),
+	).toContain("Approved")
+	await rules.receive(owner.teamId, "lead-3", lead(3))
+	await rules.tick()
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId])
+	expect(task.mock.calls[0]?.[0]).toMatchObject({
+		task: expect.stringContaining("price list"),
+	})
+})
+
+test("instructions the owner wrote stay approved by them, so failing back needs no card", async () => {
+	const paused = new Set<string>()
+	const id = await sharedRule({
+		runnerCheck: async person =>
+			paused.has(person.userId)
+				? "is paused on a usage or sign-in limit"
+				: null,
+	})
+	await rules.manage(teammate, { operation: "takeover", id })
+	await rules.manage(owner, { operation: "update", id, text: "Owner's." })
+	await rules.decideRevision(
+		teammate,
+		id,
+		(await stored(id))!.pending!.id,
+		true,
+	)
+	postMessage.mockClear()
+	paused.add(teammate.userId)
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId])
+	expect(cardFor(owner.userId)).toBeUndefined()
+})
+
+test("unsharing a rule whose task the owner never approved pauses it instead of running it as them", async () => {
+	const id = await sharedRule()
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId],
+	})
+	await rules.manage(teammate, { operation: "takeover", id })
+	await rules.manage(teammate, { operation: "update", id, text: "Piyush's." })
+	expect(
+		await rules.manage(owner, { operation: "unshare", id }),
+	).toMatchObject({ enabled: false, note: expect.stringContaining("Paused") })
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	expect(task).not.toHaveBeenCalled()
+})

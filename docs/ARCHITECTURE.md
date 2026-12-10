@@ -449,7 +449,7 @@ with a box to correct the request, fed back to the agent / Deny); the item is sh
 The card stores a hash of the item as shown; if it changed since, Approve shares nothing and posts
 a fresh card. Each answer is keyed by its request ID, so a second correction in the same thread
 isn't dropped as a repeat. Sharing adds optional fields (`shared`, `maintainers`, `backups`,
-`runner`, `stalled`, `pending`, plus `waitUntil` on jobs); missing fields mean personal, so
+`runner`, `stalled`, `pending`, `approval`, plus `waitUntil` on jobs); missing fields mean personal, so
 existing rules and jobs need no migration. Every current channel member can list it, read its
 delivery or run history and pause or resume it. Membership is checked live and before ownership,
 so newcomers see it and leavers lose it, the owner included. The owner and named co-maintainers
@@ -457,7 +457,13 @@ can update or remove it and change co-maintainers. A change to what runs on some
 (switching a rule to a task, new task instructions for a rule or schedule) made by anyone other
 than the current runner is held as `pending`: the runner gets a private Approve / Deny card, and
 the current version keeps running until they approve. Filters, message text, reactions and names
-apply straight away. It runs as its runner (the owner unless someone took over) on that
+apply straight away. `approval` records who wrote the task instructions running now and who has
+approved them (missing means the owner's own); the author's approval is implied, the runner's
+own edits are theirs alone, and taking over or opting in as a backup approves the current version.
+Failover never runs them on the account of someone who hasn't approved them: an otherwise eligible
+person who hasn't gets the same Approve / Deny card once per version and counts as ineligible
+until they approve, so with nobody else it goes on hold. Unsharing a rule or task whose
+instructions the owner never approved pauses it. It runs as its runner (the owner unless someone took over) on that
 person's agent, plan and container. Before each delivery or run the runner is rechecked (channel
 member, allowed, no usage or sign-in pause on their engine, the #101 pause signal); if they fail,
 or the run comes back paused, it fails over to the next eligible person in the pool (owner, then
@@ -468,7 +474,10 @@ hasn't changed; an item unshared meanwhile runs as its owner. A run is replayed 
 nothing outside yet: scheduled runs record their outside actions (`watchScheduled` in
 `inflight.ts`), and one that pauses after any of them comes back `partial`, isn't re-run, and the
 maintainers get one DM saying it stopped part way and as whom. With nobody eligible it goes on
-hold, reported once until it runs again. Any member can take over as runner. Adding a rule with
+hold, reported once until it runs again (an event that arrives when nobody who could run it is in
+the channel is dropped, and that's reported the same way). Member controls recheck in the write
+that the item is still shared, and history records who actually ran each run. Any member can take
+over as runner. Adding a rule with
 the same trigger (event, channel, filters) as one already shared in that channel, or a schedule
 with the same channel, cron time zone (or instant) and destination (thread included), is refused
 with a pointer to the shared one unless `allowDuplicate` is set; the share itself rechecks this in
