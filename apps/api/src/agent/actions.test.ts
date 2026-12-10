@@ -508,6 +508,28 @@ describe("outsideAction", () => {
 		).toBe("changed a scheduled task")
 	})
 
+	test("sharing and revoking a share are things done outside", () => {
+		const share = (action: string, body: Record<string, unknown>) =>
+			outsideAction(request({ resource: "share", action, body }))
+		expect(share("revoke", { kind: "key", name: "TREG_API_KEY" })).toBe(
+			"stopped sharing the key TREG_API_KEY",
+		)
+		expect(share("revoke", { name: "lead-research" })).toBe(
+			"stopped sharing the skill lead-research",
+		)
+		expect(share("skill", { name: "lead-research", to: "#sales" })).toBe(
+			"asked to share the skill lead-research with #sales",
+		)
+		expect(share("key", { name: "TREG_API_KEY", to: "everyone" })).toBe(
+			"asked to share the key TREG_API_KEY with everyone",
+		)
+		expect(
+			outsideAction(
+				request({ resource: "share", action: "list", method: "GET" }),
+			),
+		).toBeNull()
+	})
+
 	test("reads and harmless calls aren't", () => {
 		expect(outsideAction(request({ action: "todo" }))).toBeNull()
 		expect(outsideAction(request({ action: "ask" }))).toBeNull()

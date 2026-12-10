@@ -24,6 +24,7 @@ import {
 	hashFiles,
 	layoutSig,
 	materialise,
+	noteLoaded,
 	onTurn,
 	personDir,
 	personDirs,
@@ -31,8 +32,12 @@ import {
 	pruneContent,
 	pruneStaged,
 	readShared,
+	reservedKeyName,
 	restage,
+	secretHashAsync,
+	SharedKeyRevoked,
 	stage,
+	stopTurnsLoading,
 	unmountChannels,
 	validSkillName,
 	type ExportedFile,
@@ -63,6 +68,7 @@ import {
 	type Offer,
 	type PendingShare,
 	type Scope,
+	type ShareKind,
 	type SharedItem,
 	type Store,
 } from "../shares"
@@ -361,7 +367,19 @@ const summarize = (ids: string[], scope: Scope) => {
 	return `${scopeLabel(scope)}: ${ids.length} ${ids.length === 1 ? "person" : "people"} (${named}${more})`
 }
 
+const noun = (kind: ShareKind) => (kind === "key" ? "key" : "skill")
+
 function cardText(pending: PendingShare, current?: SharedItem): string {
+	const version = current
+		? `(an update: v${current.version} → v${current.version + 1})`
+		: "(new)"
+	if (pending.kind === "key")
+		return [
+			`:outbox_tray:  *Share a key?* Here's what I understood:`,
+			`• *Key:* \`${escape(pending.name)}\` ${version}; its value isn't shown here or sent through the chat`,
+			`• *With:* ${summarize(pending.recipients, pending.scope)}`,
+			`• *For:* ${escape(pending.note)}`,
+		].join("\n")
 	const files = pending.files
 		.slice(0, 15)
 		.map(file => `\`${escape(file)}\``)
@@ -372,7 +390,7 @@ function cardText(pending: PendingShare, current?: SharedItem): string {
 			: ""
 	return [
 		`:outbox_tray:  *Share a skill?* Here's what I understood:`,
-		`• *Skill:* \`${escape(pending.name)}\` ${current ? `(an update: v${current.version} → v${current.version + 1})` : "(new)"}`,
+		`• *Skill:* \`${escape(pending.name)}\` ${version}`,
 		`• *Files:* ${files}${moreFiles}`,
 		`• *With:* ${summarize(pending.recipients, pending.scope)}`,
 		...(pending.note ? [`• *Note:* ${escape(pending.note)}`] : []),
@@ -391,7 +409,7 @@ function senderBlocks(pending: PendingShare, current?: SharedItem): Block[] {
 			],
 		},
 		context(
-			`Each person is asked once; if they accept auto-sync, updates you share later reach them on their own. They get a read-only copy, and their own skills with the same name always win. ${pending.ephemeral ? "Only you can see this." : `For <@${pending.userId}> only.`}`,
+			`${pending.kind === "key" ? `:warning:  Their ${systemName()}s can read and use this key until you stop sharing it. ` : ""}Each person is asked once; if they accept auto-sync, updates you share later reach them on their own. They get a read-only copy, and their own ${noun(pending.kind)}s with the same name always win. ${pending.ephemeral ? "Only you can see this." : `For <@${pending.userId}> only.`}`,
 		),
 	]
 }
@@ -495,6 +513,47 @@ async function exportSkill(
 	return parsed.files ?? []
 }
 
+export const KEY_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
+
+/** Shortest piece of a key's value that counts as leaking it into the note. */
+const LEAK_CHARS = 12
+
+/** Whether the note gives away the key: all of its value, or any 12 characters of it in a row. */
+function leaksValue(note: string, base64: string): boolean {
+	const value = new TextDecoder().decode(
+		Uint8Array.from(atob(base64), c => c.charCodeAt(0)),
+	)
+	if (!value || !note) return false
+	if (note.includes(value)) return true
+	for (let at = 0; at + LEAK_CHARS <= value.length; at++)
+		if (note.includes(value.slice(at, at + LEAK_CHARS))) return true
+	return false
+}
+
+/** A key's value, read from their laddu: one file, never logged or posted. */
+async function exportKey(
+	cfg: BotConfig,
+	person: Person,
+	name: string,
+): Promise<ExportedFile[]> {
+	let value: string
+	try {
+		value = await runTool(cfg, person, [
+			"connections",
+			"key",
+			"export",
+			name,
+		])
+	} catch {
+		throw new ShareError(
+			`They have no key called ${name}. Check \`connections\`; to share a key they first add it as theirs.`,
+		)
+	}
+	if (!value.trim()) throw new ShareError(`${name} is empty.`)
+	const bytes = new TextEncoder().encode(value.trim())
+	return [{ path: "value", data: btoa(String.fromCharCode(...bytes)) }]
+}
+
 /**
  * Sets up a share and shows them the card. Returns what laddu is told meanwhile. `fromHome`:
  * they chose it on the Home tab, so the outcome isn't sent back to laddu as a turn.
@@ -503,28 +562,51 @@ export async function prepareShare(
 	client: WebClient,
 	cfg: BotConfig,
 	asker: Asker,
-	input: { name: string; scope: Scope; note?: string },
+	input: { kind?: ShareKind; name: string; scope: Scope; note?: string },
 	fromHome = false,
 ): Promise<string> {
 	const { name, scope } = input
+	const kind = input.kind ?? "skill"
 	const note = (input.note ?? "").trim()
-	if (!validSkillName(name))
+	if (kind === "skill" && !validSkillName(name))
 		throw new ShareError(
 			"A skill's name is its folder in $CODEX_HOME/skills: lowercase letters, digits and hyphens.",
+		)
+	if (kind === "key" && !KEY_NAME.test(name))
+		throw new ShareError(
+			"A key's name is capitals, digits and _, starting with a letter (e.g. TREG_API_KEY).",
+		)
+	if (kind === "key" && reservedKeyName(name))
+		throw new ShareError(
+			`${name} is a reserved name (it would change how ${systemName()} itself runs, like PATH, HOME, LD_* or LADDU_*), so it can't be shared as a key. Save it under another name first.`,
+		)
+	if (kind === "key" && !note)
+		throw new ShareError(
+			"Say what the key is for (--note); everyone it's shared with sees that, not the value.",
 		)
 	if (note.length > MAX_NOTE)
 		throw new ShareError(`Keep the note under ${MAX_NOTE} characters.`)
 	if (scope.type === "everyone" && !isAdmin(cfg, asker.userId))
 		throw new ShareError("Only admins can share with everyone.")
-	const files = await exportSkill(cfg, asker, name)
-	const problem = filesProblem(files)
+	const files =
+		kind === "key"
+			? await exportKey(cfg, asker, name)
+			: await exportSkill(cfg, asker, name)
+	const problem = kind === "skill" && filesProblem(files)
 	if (problem) throw new ShareError(problem)
-	const hash = hashFiles(files)
+	if (kind === "key" && leaksValue(note, files[0]!.data))
+		throw new ShareError(
+			"The note has the key's value in it (or part of it). Everyone it's shared with sees the note, so take that out and say only what the key is for.",
+		)
+	const hash =
+		kind === "key"
+			? await secretHashAsync(files[0]!.data)
+			: hashFiles(files)
 	const store = await shares()
 	const current = store.items.find(
 		item =>
 			item.teamId === asker.teamId &&
-			item.kind === "skill" &&
+			item.kind === kind &&
 			item.name === name &&
 			item.publisher === asker.userId &&
 			sameScope(item.scope, scope),
@@ -542,18 +624,19 @@ export async function prepareShare(
 		threadTs: asker.threadTs,
 		ephemeral: !asker.channel.startsWith("D"),
 		ts: "",
-		kind: "skill",
+		kind,
 		name,
 		scope,
 		qualifier: qualifierFor(scope, by),
 		by,
 		note,
-		files: files.map(file => file.path).sort(),
+		// A key's card lists no files: there's only its value.
+		files: kind === "key" ? [] : files.map(file => file.path).sort(),
 		hash,
 		base: current?.version ?? 0,
 		generation: generationOf(store, {
 			teamId: asker.teamId,
-			kind: "skill",
+			kind,
 			name,
 			scope,
 			publisher: asker.userId,
@@ -571,7 +654,7 @@ export async function prepareShare(
 	await stage(pending.id, files)
 	await postCard(client, pending, current)
 	console.log(
-		`[shares] ${personKey(asker)}: asked to share skill ${name} with ${pending.qualifier}`,
+		`[shares] ${personKey(asker)}: asked to share ${kind} ${name} with ${pending.qualifier}`,
 	)
 	return `Not shared yet: they have a private card with exactly what will be shared and with whom (Approve / Something else… / Deny). Don't retry it or share it another way. End your turn now, replying with just [REACT:hourglass_flowing_sand]: the card is your message. Their decision comes back to you as their next message.`
 }
@@ -586,14 +669,21 @@ function offerBlocks(item: SharedItem, offer: Offer, update: boolean): Block[] {
 		.slice(0, 10)
 		.map(file => `\`${escape(file)}\``)
 		.join(", ")
+	const what = `the ${noun(item.kind)} *${escape(item.name)}*`
 	return [
 		section(
 			[
 				update
-					? `:inbox_tray:  <@${item.publisher}> updated the skill *${escape(item.name)}* they shared ${where(item)} (v${item.version}).`
-					: `:inbox_tray:  <@${item.publisher}> shared the skill *${escape(item.name)}* ${where(item)}.`,
+					? `:inbox_tray:  <@${item.publisher}> updated ${what} they shared ${where(item)} (v${item.version}).`
+					: `:inbox_tray:  <@${item.publisher}> shared ${what} ${where(item)}.`,
 				...(item.note ? [`> ${escape(clip(item.note, 280))}`] : []),
-				`Files: ${files}${item.files.length > 10 ? ` and ${item.files.length - 10} more` : ""}`,
+				...(item.kind === "key"
+					? [
+							`Your ${systemName()} can use it for you; nobody sees its value in Slack.`,
+						]
+					: [
+							`Files: ${files}${item.files.length > 10 ? ` and ${item.files.length - 10} more` : ""}`,
+						]),
 			].join("\n"),
 		),
 		{
@@ -614,7 +704,7 @@ function offerBlocks(item: SharedItem, offer: Offer, update: boolean): Block[] {
 			],
 		},
 		context(
-			`Your ${systemName()} gets a read-only copy as *${escape(qualifiedName(item))}*; a skill of your own with the same name always wins. Change your mind any time on the Home tab.`,
+			`Your ${systemName()} gets a read-only copy as *${escape(qualifiedName(item))}*; a ${noun(item.kind)} of your own with the same name always wins. Change your mind any time on the Home tab.`,
 		),
 	]
 }
@@ -666,7 +756,7 @@ async function deliver(
 			offeredAt: Date.now(),
 		}
 		const posted = await dm(client, person, {
-			text: `${item.publisher} shared the skill ${item.name}`,
+			text: `${item.publisher} shared the ${noun(item.kind)} ${item.name}`,
 			blocks: offerBlocks(item, offer, !isNew),
 		})
 		Object.assign(offer, posted)
@@ -711,6 +801,11 @@ export function syncPerson(
 			const store = await shares()
 			const isMember = await membership(client, store, person, beforeTurn)
 			const active = activeFor(store, person, isMember)
+			// Their running turns can read what's there now and what's laid out next.
+			noteLoaded(person, [
+				...(store.mounts[key]?.items ?? []),
+				...active.map(entry => entry.item.id),
+			])
 			const sig = layoutSig(active)
 			if (
 				store.mounts[key]?.sig === sig &&
@@ -921,7 +1016,7 @@ export async function approve(
 			: holders(store, item.id),
 	)
 	console.log(
-		`[shares] ${personKey(pending)}: shared skill ${item.name} v${item.version} with ${item.qualifier} (${JSON.stringify(counts)})`,
+		`[shares] ${personKey(pending)}: shared ${item.kind} ${item.name} v${item.version} with ${item.qualifier} (${JSON.stringify(counts)})`,
 	)
 	const parts =
 		pending.scope.type === "everyone"
@@ -957,6 +1052,8 @@ export async function unpublish(
 	const offers = store.offers.filter(offer => offer.itemId === item.id)
 	revoke(store, item.id)
 	await saveShares()
+	// A key was in the environment of turns already running for anyone who had it: stop those.
+	if (item.kind === "key") await stopTurnsUsing(client, item)
 	await closeOtherCards(
 		client,
 		item,
@@ -981,10 +1078,56 @@ export async function unpublish(
 				],
 			})
 			.catch(() => {})
+	if (item.kind === "key")
+		await dm(
+			client,
+			{ teamId: item.teamId, userId: item.publisher },
+			{
+				text: `Stopped sharing ${item.name}`,
+				blocks: [
+					section(
+						`:lock:  Stopped sharing the key *${escape(item.name)}* with ${item.scope.type === "person" ? `<@${item.scope.userId}>` : scopeLabel(item.scope)}; it's gone from their ${systemName()} now. Anyone it was shared with could have copied the value, so *rotate it with the provider* too.`,
+					),
+				],
+			},
+		).catch(() => {})
 	console.log(
 		`[shares] ${item.teamId}-${item.publisher}: stopped sharing ${item.kind} ${qualifiedName(item)}${left.length ? `; still removing it from ${left.length}` : ""}`,
 	)
 	return left
+}
+
+/**
+ * Stops every running turn (in a thread, scheduled or an automation) that could read a key that
+ * was just revoked, and tells each person why.
+ */
+async function stopTurnsUsing(client: WebClient, item: SharedItem) {
+	const stopped = new Map<string, { person: Person; count: number }>()
+	for (const person of stopTurnsLoading(
+		item.id,
+		new SharedKeyRevoked(
+			`<@${item.publisher}> stopped sharing the key ${item.name}, so this request was stopped. Ask again to carry on without it.`,
+		),
+	)) {
+		const entry = stopped.get(personKey(person)) ?? { person, count: 0 }
+		entry.count++
+		stopped.set(personKey(person), entry)
+	}
+	for (const { person, count } of stopped.values()) {
+		console.log(
+			`[shares] ${personKey(person)}: stopped ${count} running turn(s) after ${qualifiedName(item)} was revoked`,
+		)
+		await dm(client, person, {
+			text: `Stopped your request: ${item.name} isn't shared with you any more`,
+			blocks: [
+				section(
+					`:lock:  <@${item.publisher}> stopped sharing the key *${escape(item.name)}*, so I stopped what I was working on for you (${count === 1 ? "1 request" : `${count} requests`}) that could have been using it. Ask again to carry on without it.`,
+				),
+			],
+		}).catch(error =>
+			console.warn(`[shares] couldn't tell ${personKey(person)}`, error),
+		)
+	}
 }
 
 /** "Still removing it from …" when a revoke hasn't reached everyone yet. */
@@ -1031,12 +1174,15 @@ export async function handleShareApi(
 			)
 		}
 		if (request.method !== "POST")
-			return reply(405, "Use share skill, share list or share revoke.")
+			return reply(
+				405,
+				"Use share skill, share key, share list or share revoke.",
+			)
 		const input = await request.json().catch(() => null)
 		if (!object(input)) return reply(400, "Give a JSON object.")
 		const text = (key: string) =>
 			typeof input[key] === "string" ? (input[key] as string) : ""
-		if (action === "skill") {
+		if (action === "skill" || action === "key") {
 			if (caller.scheduled)
 				return reply(
 					403,
@@ -1051,6 +1197,7 @@ export async function handleShareApi(
 			return reply(
 				200,
 				await prepareShare(deps.client, deps.config, caller, {
+					kind: action,
 					name: text("name"),
 					scope,
 					note: text("note"),
@@ -1098,10 +1245,13 @@ export async function handleShareApi(
 				)
 			return reply(
 				200,
-				`Stopped sharing ${text("name")}; it's gone from everyone's ${systemName()}.`,
+				`Stopped sharing ${text("name")}; it's gone from everyone's ${systemName()}.${kind === "key" ? " Tell them to rotate it with the provider too: anyone it was shared with could have copied it." : ""}`,
 			)
 		}
-		return reply(404, "Use share skill, share list or share revoke.")
+		return reply(
+			404,
+			"Use share skill, share key, share list or share revoke.",
+		)
 	} catch (error) {
 		if (error instanceof ShareError) return reply(400, error.message)
 		console.warn("[shares] request failed", error)
@@ -1118,25 +1268,39 @@ const MODES: Record<string, string> = {
 }
 
 /** "Shared with you" and "Shared by you", for the Skills tab. */
-export async function sharedSkillsSection(
+export const sharedSkillsSection = (
 	client: WebClient,
 	person: Person,
 	own: string[],
+) => sharedSection(client, person, own, "skill")
+
+/** Keys others shared with them and keys they shared, for Settings (never their values). */
+export const sharedKeysSection = (
+	client: WebClient,
+	person: Person,
+	own: string[],
+) => sharedSection(client, person, own, "key")
+
+async function sharedSection(
+	client: WebClient,
+	person: Person,
+	own: string[],
+	kind: ShareKind,
 ): Promise<Block[]> {
 	const store = await shares()
 	const isMember = await membership(client, store, person)
 	const state = store.people[personKey(person)]
 	const forThem = store.items.filter(
-		item => item.kind === "skill" && eligible(item, person, isMember),
+		item => item.kind === kind && eligible(item, person, isMember),
 	)
 	const byThem = store.items.filter(
 		item =>
-			item.kind === "skill" &&
+			item.kind === kind &&
 			item.teamId === person.teamId &&
 			item.publisher === person.userId,
 	)
 	const { shadowed } = resolveNames(
-		activeFor(store, person, isMember, "skill"),
+		activeFor(store, person, isMember, kind),
 		own,
 	)
 	const hidden = new Set(shadowed.map(entry => entry.item.id))
@@ -1148,13 +1312,17 @@ export async function sharedSkillsSection(
 	if (forThem.length) {
 		blocks.push({
 			type: "header",
-			text: plain(":inbox_tray:  Shared with you"),
+			text: plain(
+				kind === "key"
+					? ":key:  Keys shared with you"
+					: ":inbox_tray:  Shared with you",
+			),
 		})
 		for (const item of forThem.slice(0, 20)) {
 			const sub = subscriptionFor(state, item)
 			const status = !sub
 				? item.scope.type === "everyone"
-					? "off (team skills are switched off)"
+					? "off (switched off below)"
 					: "not added"
 				: sub.mode === "pinned"
 					? `pinned at v${sub.version}${item.version > sub.version ? ` (v${item.version} available)` : ""}`
@@ -1162,7 +1330,10 @@ export async function sharedSkillsSection(
 						? `v${item.version}, ${MODES.auto}`
 						: "unsubscribed"
 			const options = [
-				{ text: plain("View"), value: `view|${item.id}` },
+				// A key's value is never shown in Slack.
+				...(kind === "skill"
+					? [{ text: plain("View"), value: `view|${item.id}` }]
+					: []),
 				...(sub?.mode !== "auto"
 					? [
 							{
@@ -1187,11 +1358,13 @@ export async function sharedSkillsSection(
 				type: "section",
 				text: md(
 					`*${escape(nameOf(item))}*  ·  from <@${item.publisher}> ${item.scope.type === "person" ? "(1:1)" : `in ${scopeLabel(item.scope)}`}  ·  ${status}` +
-						(hidden.has(item.id)
-							? ownNames.has(item.name)
-								? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
-								: `\n:warning:  Another shared *${escape(item.name)}* is used by name; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
-							: "") +
+						(kind === "key" && ownNames.has(item.name)
+							? `\n:warning:  You have your own *${escape(item.name)}*: ${item.scope.type === "channel" ? `this one is used in ${scopeLabel(item.scope)}, yours everywhere else` : "yours is used; this one only when you ask for it"}.`
+							: hidden.has(item.id)
+								? ownNames.has(item.name)
+									? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
+									: `\n:warning:  Another shared *${escape(item.name)}* is used by name; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
+								: "") +
 						(item.note ? `\n${escape(clip(item.note, 160))}` : ""),
 				),
 				accessory: {
@@ -1213,8 +1386,8 @@ export async function sharedSkillsSection(
 				elements: [
 					button(
 						state?.everyoneOff
-							? "Turn on skills admins share with everyone"
-							: "Turn off skills admins share with everyone",
+							? "Turn on what admins share with everyone"
+							: "Turn off what admins share with everyone",
 						"laddu_share_everyone",
 						state?.everyoneOff ? "on" : "off",
 					),
@@ -1224,7 +1397,11 @@ export async function sharedSkillsSection(
 	if (byThem.length) {
 		blocks.push({
 			type: "header",
-			text: plain(":outbox_tray:  Shared by you"),
+			text: plain(
+				kind === "key"
+					? ":outbox_tray:  Keys you've shared"
+					: ":outbox_tray:  Shared by you",
+			),
 		})
 		for (const item of byThem.slice(0, 20)) {
 			const users = Object.values(store.people).filter(
@@ -1240,7 +1417,14 @@ export async function sharedSkillsSection(
 					type: "overflow",
 					action_id: "laddu_share_manage",
 					options: [
-						{ text: plain("View"), value: `view|${item.id}` },
+						...(kind === "skill"
+							? [
+									{
+										text: plain("View"),
+										value: `view|${item.id}`,
+									},
+								]
+							: []),
 						{
 							text: plain("Stop sharing"),
 							value: `revoke|${item.id}`,
@@ -1255,17 +1439,52 @@ export async function sharedSkillsSection(
 
 /** Share… on one of their skills, from the Home tab. */
 export function shareView(name: string, admin: boolean): types.ModalView {
+	return shareForm("skill", admin, name)
+}
+
+/** Share a key… on the Home tab: which of their keys, with whom, and what it's for. */
+export function shareKeyView(names: string[], admin: boolean): types.ModalView {
+	return shareForm("key", admin, undefined, names)
+}
+
+function shareForm(
+	kind: ShareKind,
+	admin: boolean,
+	name?: string,
+	keys: string[] = [],
+): types.ModalView {
 	return {
 		type: "modal",
 		callback_id: "laddu_share_home",
-		private_metadata: name,
-		title: plain("Share a skill"),
+		private_metadata: `${kind}|${name ?? ""}`,
+		title: plain(kind === "key" ? "Share a key" : "Share a skill"),
 		submit: plain("Next"),
 		close: plain("Cancel"),
 		blocks: [
-			section(
-				`Share *${escape(name)}*. Next you'll see exactly what's shared and with whom, before anything is.`,
-			),
+			...(kind === "key"
+				? [
+						section(
+							`People you share a key with can have their ${systemName()} use it, and could copy it, until you stop sharing it. Their own keys with the same name aren't replaced. Next you'll see exactly what's shared and with whom.`,
+						),
+						{
+							type: "input" as const,
+							block_id: "key",
+							label: plain("Key"),
+							element: {
+								type: "static_select" as const,
+								action_id: "value",
+								options: keys.slice(0, 100).map(key => ({
+									text: plain(key),
+									value: key,
+								})),
+							},
+						},
+					]
+				: [
+						section(
+							`Share *${escape(name ?? "")}*. Next you'll see exactly what's shared and with whom, before anything is.`,
+						),
+					]),
 			{
 				type: "input",
 				block_id: "person",
@@ -1310,7 +1529,7 @@ export function shareView(name: string, admin: boolean): types.ModalView {
 			{
 				type: "input",
 				block_id: "note",
-				optional: true,
+				optional: kind === "skill",
 				label: plain("What it's for (or what changed)"),
 				element: {
 					type: "plain_text_input",
@@ -1333,6 +1552,7 @@ type ViewState = {
 					value?: string | null
 					selected_user?: string | null
 					selected_conversation?: string | null
+					selected_option?: { value: string } | null
 					selected_options?: { value: string }[]
 				}
 			>
@@ -1343,7 +1563,9 @@ type ViewState = {
 /** The one target picked in the Home tab's form, as text resolveScope() reads. */
 export function readShareForm(
 	view: ViewState,
-): { to: string; note: string } | { field: string; problem: string } {
+):
+	| { to: string; note: string; key?: string }
+	| { field: string; problem: string } {
 	const values = view.state.values
 	const picked = [
 		values.person?.value?.selected_user ?? "",
@@ -1355,9 +1577,11 @@ export function readShareForm(
 			field: "person",
 			problem: "Pick one: a person, a channel or everyone.",
 		}
+	const key = values.key?.value?.selected_option?.value
 	return {
 		to: picked[0]!,
 		note: values.note?.value?.value?.trim() ?? "",
+		...(key ? { key } : {}),
 	}
 }
 
@@ -1436,7 +1660,7 @@ export function registerShares(
 			message,
 		)
 	const what = (pending: PendingShare) =>
-		`sharing the skill ${pending.name} with ${pending.scope.type === "person" ? "that person" : scopeLabel(pending.scope)}`
+		`sharing the ${noun(pending.kind)} ${pending.name} with ${pending.scope.type === "person" ? "that person" : scopeLabel(pending.scope)}`
 	const responseUrl = (body: unknown) =>
 		(body as { response_url?: string }).response_url
 
@@ -1736,7 +1960,7 @@ export function registerShares(
 			await syncPerson(client, person).catch(() => {})
 			return void (await refreshHome(client, person).catch(() => {}))
 		}
-		if (op === "view") {
+		if (op === "view" && item.kind === "skill") {
 			const sub = subscriptionFor(store.people[personKey(person)], item)
 			const version =
 				item.publisher === person.userId ||
@@ -1793,7 +2017,13 @@ export function registerShares(
 			teamId: body.team?.id ?? body.user.team_id ?? "",
 			userId: body.user.id,
 		}
+		const [kind, skillName] = view.private_metadata.split("|") as [
+			ShareKind,
+			string,
+		]
 		const form = readShareForm(view as unknown as ViewState)
+		const name =
+			kind === "key" ? ("key" in form ? form.key : "") : skillName
 		if ("problem" in form)
 			return ack({
 				response_action: "errors",
@@ -1835,14 +2065,14 @@ export function registerShares(
 				client,
 				deps.config,
 				{ ...person, channel: channel!.id!, threadTs: "" },
-				{ name: view.private_metadata, scope, note: form.note },
+				{ kind, name: name ?? "", scope, note: form.note },
 				true,
 			)
 		} catch (error) {
 			await client.chat
 				.postMessage({
 					channel: channel!.id!,
-					text: `:warning:  Couldn't share ${view.private_metadata}: ${error instanceof ShareError ? error.message : "something went wrong."}`,
+					text: `:warning:  Couldn't share ${name}: ${error instanceof ShareError ? error.message : "something went wrong."}`,
 				})
 				.catch(() => {})
 		}

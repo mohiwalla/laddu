@@ -10,6 +10,9 @@ computer (AWS, GitHub, Azure, gcloud…). Their Home tab lists the same.
                                        never goes through the chat. Ends with your turn; you hear
                                        back when they've added it.
   connections key remove NAME
+  connections key list                 their keys, and keys others shared with them (name, where
+                                       it's from, what it's for, and which one is in the
+                                       environment here)
   connections mcp add NAME --url URL [--bearer KEY] [--header Header=KEY]… [--note "…"]
   connections mcp add NAME --command "cmd arg…" [--env KEY]… [--note "…"]
   connections mcp remove NAME
@@ -19,14 +22,20 @@ print, log, commit or paste it, and never ask for one in chat. NAME is in capita
 an MCP server gets each key as an environment variable of that name, so name a key after the
 variable the server expects. A new MCP server's tools are there from their next message.
 
+Keys others shared with them are read-only files, /opt/laddu/shared/keys/<share>/NAME (one folder
+per share; `connections key list` shows each one's path). Their own key is never replaced. When both exist, $NAME is the
+shared one only in the channel it was shared into, theirs everywhere else; with several shared
+ones and none of theirs, $NAME isn't set: ask them once which to use (`slack ask`) and remember it.
+
 For the bot (not for you to use): connections json, connections key save NAME [--note "…"] (the
-value on stdin), connections sync (rewrites each agent's MCP config).
+value on stdin), connections key export NAME, connections sync (rewrites each agent's MCP config).
 """
 import argparse
 import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -238,10 +247,40 @@ def listing(state):
     }
 
 
+def shared_keys():
+    """Keys others shared with them, from the read-only share mount's index."""
+    index = Path(os.environ.get("LADDU_SHARED_DIR") or "/opt/laddu/shared") / "index.json"
+    try:
+        items = json.loads(index.read_text()).get("items", [])
+    except (OSError, ValueError):
+        return []
+    # What this turn exports as $NAME (`share key-env`, worked out from this turn's channel).
+    share = Path(__file__).resolve().parent / "share"
+    try:
+        lines = subprocess.run([sys.executable, str(share), "key-env"], capture_output=True,
+                               text=True, timeout=30).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        lines = []
+    used = dict(line.split("=", 1) for line in lines if "=" in line)
+    return [{**item, "in_env": used.get(item["name"]) == item["path"]}
+            for item in items if item.get("kind") == "key"]
+
+
+def show_keys(found):
+    lines = ["Their keys (use as \"$(cat ~/.laddu/keys/NAME)\"):"]
+    lines += [f"  {key['name']}" + (f" — {key['note']}" if key["note"] else "") for key in found["keys"]] or ["  none"]
+    shared = shared_keys()
+    if shared:
+        lines.append("Keys shared with them (read-only; use as \"$(cat <path>)\"):")
+        lines += [f"  {item['qualified']}  from {item['scope']}" + (f" — {item['note']}" if item.get("note") else "")
+                  + f"\n    {item['path']}" + ("  ($" + item["name"] + " here)" if item["in_env"] else "")
+                  for item in shared]
+    return lines
+
+
 def show(state):
     found = listing(state)
-    lines = ["Keys (use as \"$(cat ~/.laddu/keys/NAME)\"):"]
-    lines += [f"  {key['name']}" + (f" — {key['note']}" if key["note"] else "") for key in found["keys"]] or ["  none"]
+    lines = show_keys(found)
     lines.append("MCP servers (yours; the built-in ones aren't listed):")
     lines += [f"  {server['name']}: {server['target']}" + (f" (keys: {', '.join(server['keys'])})" if server["keys"] else "")
               + (f" — {server['note']}" if server["note"] else "") for server in found["mcp"]] or ["  none"]
@@ -285,6 +324,8 @@ def main():
     key_save.add_argument("name")
     key_save.add_argument("--note", default="")
     key.add_parser("remove").add_argument("name")
+    key.add_parser("export").add_argument("name")
+    key.add_parser("list")
     mcp = commands.add_parser("mcp").add_subparsers(dest="action", required=True)
     add = mcp.add_parser("add")
     add.add_argument("name")
@@ -305,8 +346,16 @@ def main():
         return print(json.dumps(listing(state)))
     if args.command == "sync":
         return save(state)
+    if args.command == "key" and args.action == "list":
+        return print("\n".join(show_keys(listing(state))))
     if args.command == "key":
         check_key_name(args.name)
+        if args.action == "export":
+            # Only for the bot, to share it once they've approved; never print it otherwise.
+            value = key_value(args.name)
+            if value is None:
+                sys.exit(f"error: no key called {args.name}.")
+            return sys.stdout.write(value)
         if args.action == "request":
             return bot("POST", "/keys/request", {"name": args.name, "note": args.note})
         if args.action == "save":

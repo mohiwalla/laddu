@@ -9,6 +9,7 @@
 # servers (~/.laddu/opencode.json, from `connections`) and keys (~/.laddu/keys, in the
 # environment) are added. The process is named
 # opencode[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
+# Keys shared with them are exported as in scripts/codex-docker.sh (`share key-env`, worked out for each turn).
 exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN -e OPENCODE_CONFIG_CONTENT "$LADDU_CONTAINER" bash -c '
   config="$HOME/.config/opencode" &&
   mkdir -p "$config" "$CODEX_HOME/skills" &&
@@ -25,7 +26,11 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   done &&
   { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
   for key in "$HOME"/.laddu/keys/*; do
-    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
+    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" 2>/dev/null || true ;; esac ;; esac
+  done &&
+  for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
+    name="${pair%%=*}" file="${pair#*=}"
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
   done &&
   if [ -f "$HOME/.laddu/opencode.json" ]; then export OPENCODE_CONFIG="$HOME/.laddu/opencode.json"; fi &&
   cd "$HOME/workspace" &&

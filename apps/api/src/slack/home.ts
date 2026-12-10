@@ -61,7 +61,13 @@ import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
 import { noticeClicked, systemName, type Where } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
-import { isAdmin, shareView, sharedSkillsSection } from "./shares"
+import {
+	isAdmin,
+	shareKeyView,
+	shareView,
+	sharedKeysSection,
+	sharedSkillsSection,
+} from "./shares"
 import { canMaintain, runnerOf } from "./channel-sharing"
 import {
 	jobRevision,
@@ -829,6 +835,9 @@ async function toolsSection(
 				button("Add a key", "home_key_add", "add", {
 					style: "primary",
 				}),
+				...(found.keys.length
+					? [button("Share a key…", "home_key_share", "share")]
+					: []),
 			],
 		},
 		hint(
@@ -1319,6 +1328,22 @@ function buildTab(
 			["Name & picture", () => appearanceSection(person)],
 			["Connections", () => connectionsSection(config, person)],
 			["Keys & tools", () => toolsSection(config, person)],
+			[
+				"Shared keys",
+				async () =>
+					sharedKeysSection(
+						client,
+						person,
+						(
+							JSON.parse(
+								await runTool(config, person, [
+									"connections",
+									"json",
+								]),
+							) as Connections
+						).keys.map(key => key.name),
+					),
+			],
 		],
 	}
 	return Promise.all(builds[tab].map(([name, build]) => safe(name, build)))
@@ -2284,6 +2309,18 @@ export function registerHome(app: App, given: Deps) {
 		const [kind, name] = value.split("|") as [string, string]
 		if (kind !== "key" && kind !== "mcp") return
 		await runTool(config, person, ["connections", kind, "remove", name])
+	})
+	control("home_key_share", async ({ person, client, body }) => {
+		const found = JSON.parse(
+			await runTool(config, person, ["connections", "json"]),
+		) as Connections
+		await client.views.open({
+			trigger_id: body.trigger_id,
+			view: shareKeyView(
+				found.keys.map(key => key.name),
+				isAdmin(config, person.userId),
+			),
+		})
 	})
 	control("home_key_add", async ({ client, body }) => {
 		await client.views.open({

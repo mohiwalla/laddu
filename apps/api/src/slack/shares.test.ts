@@ -11,8 +11,9 @@ import type { BotConfig } from "../config"
 import { paths } from "../config"
 import * as tools from "../agent/tools"
 import * as sharedFiles from "../agent/shared"
-import { beforeTurn, personDir } from "../agent/shared"
+import { beforeTurn, personDir, SharedKeyRevoked } from "../agent/shared"
 import { resetShares, shares } from "../shares"
+import { AGENTS, runTurn } from "../agent/agents"
 import {
 	handleShareApi,
 	reconcileAll,
@@ -21,6 +22,7 @@ import {
 	resetMembers,
 	resolveScope,
 	ShareError,
+	sharedKeysSection,
 	sharedSkillsSection,
 } from "./shares"
 
@@ -88,8 +90,11 @@ function fakeClient(
 				channel: {
 					id: channel,
 					name:
-						{ CSALES: "sales", CTEAM: "team" }[channel] ??
-						channel.toLowerCase(),
+						channel === "CSALES"
+							? "sales"
+							: channel === "CTEAM"
+								? "team"
+								: channel.toLowerCase(),
 				},
 			}),
 			list: async () => ({
@@ -210,14 +215,20 @@ async function api(
 const sharedFile = (userId: string, path: string) =>
 	Bun.file(`${personDir(team, userId)}/${path}`)
 
+const SECRET = "treg-live-0123456789abcdef"
+let keyValue = SECRET
 let runTool: ReturnType<typeof spyOn>
 beforeEach(async () => {
 	skill =
 		"---\nname: lead-research\ndescription: Find leads\n---\nStep one.\n"
+	keyValue = SECRET
 	await resetShares(true)
 	resetMembers()
 	await Bun.$`rm -rf ${paths.dataDir}/shares`.quiet()
-	runTool = spyOn(tools, "runTool").mockImplementation(async () => exported())
+	runTool = spyOn(tools, "runTool").mockImplementation(
+		async (_config, _person, args) =>
+			args[0] === "connections" ? keyValue : exported(),
+	)
 })
 afterEach(() => runTool.mockRestore())
 
@@ -988,6 +999,377 @@ test("skills export refuses a skill whose folder is a link (e.g. to a skill shar
 	await Bun.$`rm -rf ${root}`.quiet()
 })
 
+/** Where Kamal's TREG_API_KEY shared into #sales lands: one folder per share. */
+const SALES_KEY = "keys/channel-csales-ukamal/TREG_API_KEY"
+
+test("a key: note required, value never on a card or in the store; recipients get it read-only; revoke removes it and says to rotate", async () => {
+	const { client, ephemeral, posted } = fakeClient({
+		CSALES: [KAMAL, ASHIMA],
+	})
+	const { actions } = register()
+	const noNote = await api(client, caller(KAMAL), "key", {
+		name: "TREG_API_KEY",
+		to: "#sales",
+	})
+	expect(noNote.status).toBe(400)
+	expect(
+		(
+			await api(client, caller(KAMAL), "key", {
+				name: "lowercase",
+				to: "#sales",
+				note: "x",
+			})
+		).status,
+	).toBe(400)
+
+	const asked = await api(client, caller(KAMAL), "key", {
+		name: "TREG_API_KEY",
+		to: "#sales",
+		note: "Treg, for lead research",
+	})
+	expect(asked.status).toBe(200)
+	const card = JSON.stringify(ephemeral[0]!.blocks)
+	expect(card).toContain("Share a key?")
+	expect(card).toContain("TREG_API_KEY")
+	expect(card).toContain(
+		"can read and use this key until you stop sharing it",
+	)
+	expect(card).not.toContain(SECRET)
+	await actions.laddu_share_approve!(
+		click(client, KAMAL, (await shares()).pending[0]!.id),
+	)
+	const offer = posted.find(message => message.channel === ASHIMA)!
+	expect(JSON.stringify(offer.blocks)).toContain("the key *TREG_API_KEY*")
+	expect(JSON.stringify(offer.blocks)).not.toContain(SECRET)
+	await actions.laddu_share_auto!(
+		click(client, ASHIMA, (await shares()).offers[0]!.id),
+	)
+	expect(await sharedFile(ASHIMA, SALES_KEY).text()).toBe(SECRET)
+	// Keys are never bundled with skills.
+	expect(
+		await sharedFile(
+			ASHIMA,
+			"skills/channel-csales-ukamal/TREG_API_KEY",
+		).exists(),
+	).toBe(false)
+	expect(
+		(await sharedFile(ASHIMA, "index.json").json()).items[0],
+	).toMatchObject({
+		kind: "key",
+		qualified: "sales/TREG_API_KEY",
+		note: "Treg, for lead research",
+		path: `/opt/laddu/shared/${SALES_KEY}`,
+	})
+	expect(await Bun.file(`${paths.dataDir}/shares.json`).text()).not.toContain(
+		SECRET,
+	)
+
+	// Home tab: her own key of the same name stays hers outside #sales.
+	const home = JSON.stringify(
+		await sharedKeysSection(client, { teamId: team, userId: ASHIMA }, [
+			"TREG_API_KEY",
+		]),
+	)
+	expect(home).toContain("Keys shared with you")
+	expect(home).toContain("this one is used in #sales, yours everywhere else")
+	expect(home).not.toContain("view|")
+
+	const before = posted.length
+	const revoked = await api(client, caller(KAMAL), "revoke", {
+		kind: "key",
+		name: "TREG_API_KEY",
+	})
+	expect(revoked.text).toContain("rotate")
+	expect(await sharedFile(ASHIMA, SALES_KEY).exists()).toBe(false)
+	const told = posted
+		.slice(before)
+		.find(message => message.channel === KAMAL)!
+	expect(JSON.stringify(told.blocks)).toContain("rotate it with the provider")
+})
+
+test("which key is $NAME: this channel's shared key beats theirs, theirs wins elsewhere, several shared ones need asking", async () => {
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const shared = `${root}/shared`
+	const key = async (qualifier: string, name: string, channel?: string) => {
+		await Bun.write(`${shared}/keys/${qualifier}/${name}`, qualifier, {
+			createPath: true,
+		})
+		return {
+			kind: "key",
+			name,
+			qualifier,
+			...(channel ? { channel } : {}),
+			path: `${shared}/keys/${qualifier}/${name}`,
+		}
+	}
+	await Bun.write(
+		`${shared}/index.json`,
+		JSON.stringify({
+			items: [
+				await key("sales", "TREG_API_KEY", "CSALES"),
+				await key("team", "ONLY_SHARED"),
+				await key("team", "TWICE"),
+				await key("@kamal", "TWICE"),
+			],
+		}),
+	)
+	await Bun.write(`${root}/home/.laddu/keys/TREG_API_KEY`, "mine", {
+		createPath: true,
+	})
+	const env = (channel: string) =>
+		keyEnv(root, shared, `${team}.${ASHIMA}.${channel}.1.1.0.sig`)
+	const here = await env("CSALES")
+	expect(Object.keys(here).sort()).toEqual(["ONLY_SHARED", "TREG_API_KEY"])
+	expect(await Bun.file(here.TREG_API_KEY!).text()).toBe("sales")
+	// Elsewhere their own TREG_API_KEY stays; TWICE is ambiguous, so it's left unset.
+	expect(Object.keys(await env("COTHER"))).toEqual(["ONLY_SHARED"])
+	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+/** What `share key-env` exports for a turn: NAME → the file its value comes from. */
+async function keyEnv(
+	root: string,
+	shared: string,
+	callerId: string,
+): Promise<Record<string, string>> {
+	const out =
+		await Bun.$`python3 ${import.meta.dir}/../../runtime/share key-env`
+			.env({
+				...Bun.env,
+				HOME: `${root}/home`,
+				LADDU_SHARED_DIR: shared,
+				LADDU_CALLER: callerId,
+			})
+			.text()
+	return Object.fromEntries(
+		out
+			.split("\n")
+			.filter(Boolean)
+			.map(line => [
+				line.slice(0, line.indexOf("=")),
+				line.slice(line.indexOf("=") + 1),
+			]),
+	)
+}
+
+test("a #team key and an Everyone key of the same name stay separate, and each turn gets its channel's", async () => {
+	const { client } = fakeClient({ CTEAM: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	keyValue = "team-channel-value-1234567890"
+	await api(client, caller(KAMAL), "key", {
+		name: "TREG_API_KEY",
+		to: "#team",
+		note: "Treg for #team",
+	})
+	await actions.laddu_share_approve!(
+		click(client, KAMAL, (await shares()).pending[0]!.id),
+	)
+	await actions.laddu_share_auto!(
+		click(client, ASHIMA, (await shares()).offers[0]!.id),
+	)
+	keyValue = "everyone-value-0987654321"
+	await api(client, caller(ADMIN, "D1"), "key", {
+		name: "TREG_API_KEY",
+		to: "everyone",
+		note: "Treg for everyone",
+	})
+	await actions.laddu_share_approve!(
+		click(client, ADMIN, (await shares()).pending[0]!.id),
+	)
+	const index = (await sharedFile(ASHIMA, "index.json").json()).items as {
+		path: string
+		channel?: string
+	}[]
+	expect(index).toHaveLength(2)
+	expect(new Set(index.map(entry => entry.path)).size).toBe(2)
+	const valueAt = (entry: { path: string }) =>
+		sharedFile(ASHIMA, entry.path.replace("/opt/laddu/shared/", "")).text()
+	expect(await valueAt(index.find(entry => entry.channel === "CTEAM")!)).toBe(
+		"team-channel-value-1234567890",
+	)
+	expect(await valueAt(index.find(entry => !entry.channel)!)).toBe(
+		"everyone-value-0987654321",
+	)
+
+	// A turn in #team gets #team's key, and nothing is written for another turn to read.
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	await Bun.$`cp -R ${personDir(team, ASHIMA)} ${root}/shared`.quiet()
+	const index2 = {
+		items: index.map(entry => ({
+			...entry,
+			path: entry.path.replace("/opt/laddu/shared", `${root}/shared`),
+		})),
+	}
+	await Bun.write(`${root}/shared/index.json`, JSON.stringify(index2))
+	const inTeam = await keyEnv(
+		root,
+		`${root}/shared`,
+		`${team}.${ASHIMA}.CTEAM.1.1.0.sig`,
+	)
+	expect(await Bun.file(inTeam.TREG_API_KEY!).text()).toBe(
+		"team-channel-value-1234567890",
+	)
+	expect(
+		await Bun.$`ls -A ${root}/home/.laddu 2>/dev/null`.nothrow().text(),
+	).toBe("")
+	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("the wrappers export shared keys per turn, not from a folder every turn shares", async () => {
+	for (const agent of ["codex", "claude", "agy", "opencode"]) {
+		const script = await Bun.file(
+			`${import.meta.dir}/../../scripts/${agent}-docker.sh`,
+		).text()
+		expect(script).toContain("share key-env")
+		expect(script).not.toContain("shared-env")
+	}
+})
+
+test("a reserved name (PATH, HOME, LD_*, CODEX_HOME, LADDU_*…) can't be shared as a key or exported from one", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	register(client)
+	for (const name of [
+		"PATH",
+		"HOME",
+		"LD_PRELOAD",
+		"CODEX_HOME",
+		"LADDU_API",
+		"SHELL",
+	]) {
+		const response = await api(client, caller(KAMAL), "key", {
+			name,
+			to: "#sales",
+			note: "x",
+		})
+		expect(response.status).toBe(400)
+		expect(response.text).toContain("reserved")
+	}
+	expect((await shares()).pending).toHaveLength(0)
+
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const shared = `${root}/shared`
+	const items = []
+	for (const name of ["PATH", "LD_PRELOAD", "LADDU_CALLER", "TREG_API_KEY"]) {
+		await Bun.write(`${shared}/keys/x/${name}`, "v", { createPath: true })
+		items.push({
+			kind: "key",
+			name,
+			qualifier: "team",
+			path: `${shared}/keys/x/${name}`,
+		})
+	}
+	await Bun.write(`${shared}/index.json`, JSON.stringify({ items }))
+	expect(
+		Object.keys(
+			await keyEnv(root, shared, `${team}.${ASHIMA}.C1.1.1.0.sig`),
+		),
+	).toEqual(["TREG_API_KEY"])
+	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("revoking a key stops every running turn that could read it: in a thread, scheduled or an automation", async () => {
+	const { client, posted } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	const { actions } = register(client)
+	await api(client, caller(KAMAL), "key", {
+		name: "TREG_API_KEY",
+		to: "#sales",
+		note: "Treg",
+	})
+	await actions.laddu_share_approve!(
+		click(client, KAMAL, (await shares()).pending[0]!.id),
+	)
+	await actions.laddu_share_auto!(
+		click(client, ASHIMA, (await shares()).offers[0]!.id),
+	)
+	let started = 0
+	const agent = spyOn(AGENTS.codex, "runTurn").mockImplementation(
+		options =>
+			new Promise((_, reject) => {
+				started++
+				options.signal?.addEventListener("abort", () =>
+					reject(options.signal!.reason),
+				)
+			}),
+	)
+	const turn = (
+		userId: string,
+		extra: Partial<Parameters<typeof runTurn>[0]> = {},
+	) =>
+		runTurn({
+			config: { ...config, agent: "codex" } as BotConfig,
+			user: { teamId: team, userId },
+			input: "hi",
+			...extra,
+		}).then(
+			() => "finished",
+			(error: unknown) => error,
+		)
+	const stop = new AbortController()
+	const settled: unknown[] = []
+	try {
+		const inThread = turn(ASHIMA, { signal: new AbortController().signal })
+		const scheduled = turn(ASHIMA, {
+			slack: {
+				channel: "C9",
+				threadTs: "5.5",
+				timezone: "UTC",
+				scheduled: true,
+			},
+		})
+		const automation = turn(ASHIMA)
+		// Admin isn't in #sales, so never had the key: that turn goes on.
+		void turn(ADMIN, { signal: stop.signal }).then(result =>
+			settled.push(result),
+		)
+		while (started < 4) await Bun.sleep(1)
+		const before = posted.length
+		await api(client, caller(KAMAL), "revoke", {
+			kind: "key",
+			name: "TREG_API_KEY",
+		})
+		for (const result of await Promise.all([
+			inThread,
+			scheduled,
+			automation,
+		]))
+			expect(result).toBeInstanceOf(SharedKeyRevoked)
+		await Bun.sleep(5)
+		expect(settled).toHaveLength(0)
+		const told = posted
+			.slice(before)
+			.find(message => message.channel === ASHIMA)!
+		expect(JSON.stringify(told)).toContain("stopped")
+		expect(JSON.stringify(told)).toContain("TREG_API_KEY")
+		expect(JSON.stringify(told)).toContain("3 requests")
+	} finally {
+		stop.abort()
+		agent.mockRestore()
+	}
+})
+
+test("a key's note can't contain its value, or part of it", async () => {
+	const { client, ephemeral } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	register(client)
+	for (const note of [
+		`use ${SECRET}`,
+		"the one ending 0123456789abcdef",
+		"starts treg-live-012",
+	]) {
+		const response = await api(client, caller(KAMAL), "key", {
+			name: "TREG_API_KEY",
+			to: "#sales",
+			note,
+		})
+		expect(response.status).toBe(400)
+		expect(response.text).not.toContain(SECRET.slice(10))
+	}
+	expect(ephemeral).toHaveLength(0)
+	expect((await shares()).pending).toHaveLength(0)
+	expect(await Bun.file(`${paths.dataDir}/shares.json`).text()).not.toContain(
+		"0123456789ab",
+	)
+})
+
 // ---- one folder per share ---------------------------------------------------------------------
 
 const indexOf = async (userId: string) =>
@@ -1272,4 +1654,105 @@ test("when the folder can't be rewritten before a turn, channel shares are taken
 			"skills/channel-csales-ukamal/lead-research/SKILL.md",
 		).exists(),
 	).toBe(false)
+})
+
+const SHELL_NAMES = [
+	"SHELLOPTS",
+	"BASHOPTS",
+	"BASH",
+	"BASHPID",
+	"BASH_ARGV",
+	"BASH_COMPAT",
+	"IFS",
+	"PS1",
+	"PS3",
+	"PS4",
+	"PROMPT_COMMAND",
+	"ENV",
+	"UID",
+	"EUID",
+	"PPID",
+	"GROUPS",
+	"HISTFILE",
+	"POSIXLY_CORRECT",
+	"GLOBIGNORE",
+]
+
+test("shell control names (SHELLOPTS, BASH_*, IFS, PS1-4, UID…) can't be shared as keys or exported from one", async () => {
+	const { client } = fakeClient({ CSALES: [KAMAL, ASHIMA] })
+	register(client)
+	for (const name of SHELL_NAMES) {
+		const response = await api(client, caller(KAMAL), "key", {
+			name,
+			to: "#sales",
+			note: "x",
+		})
+		expect([name, response.status]).toEqual([name, 400])
+		expect(response.text).toContain("reserved")
+	}
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const shared = `${root}/shared`
+	const items = []
+	for (const name of [...SHELL_NAMES, "TREG_API_KEY"]) {
+		await Bun.write(`${shared}/keys/x/${name}`, "v", { createPath: true })
+		items.push({
+			kind: "key",
+			name,
+			qualifier: "team",
+			path: `${shared}/keys/x/${name}`,
+		})
+	}
+	await Bun.write(`${shared}/index.json`, JSON.stringify({ items }))
+	expect(
+		Object.keys(
+			await keyEnv(root, shared, `${team}.${ASHIMA}.C1.1.1.0.sig`),
+		),
+	).toEqual(["TREG_API_KEY"])
+	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("a key the shell won't take (a read-only name) is skipped; the agent still starts", async () => {
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	await Bun.write(`${root}/home/.laddu/keys/MY_KEY`, "mine", {
+		createPath: true,
+	})
+	await Bun.write(`${root}/home/.laddu/keys/UID`, "1", { createPath: true })
+	await Bun.write(`${root}/TREG_API_KEY`, "shared")
+	await Bun.write(`${root}/SHELLOPTS`, "x")
+	await Bun.write(
+		`${root}/key-env`,
+		`#!/bin/sh\necho TREG_API_KEY=${root}/TREG_API_KEY\necho SHELLOPTS=${root}/SHELLOPTS\n`,
+	)
+	await Bun.$`chmod +x ${root}/key-env`.quiet()
+	for (const agent of ["codex", "claude", "agy", "opencode"]) {
+		const script = await Bun.file(
+			`${import.meta.dir}/../../scripts/${agent}-docker.sh`,
+		).text()
+		const loops = script
+			.split("\n")
+			.reduce<{ lines: string[]; inside: boolean }>(
+				(state, line) => {
+					if (/^\s*for (key|pair) in .*(keys|key-env)/.test(line))
+						state.inside = true
+					if (state.inside) state.lines.push(line)
+					if (state.inside && /^\s*done &&/.test(line))
+						state.inside = false
+					return state
+				},
+				{ lines: [], inside: false },
+			)
+			.lines.join("\n")
+			.replace("/opt/laddu/runtime/bin/share key-env", `${root}/key-env`)
+		expect(loops).toContain("key-env")
+		const out =
+			await Bun.$`bash -c ${`${loops}\necho "launched $MY_KEY $TREG_API_KEY"`}`
+				.env({ ...Bun.env, HOME: `${root}/home` })
+				.nothrow()
+				.quiet()
+		expect([agent, out.stdout.toString().trim()]).toEqual([
+			agent,
+			"launched mine shared",
+		])
+	}
+	await Bun.$`rm -rf ${root}`.quiet()
 })

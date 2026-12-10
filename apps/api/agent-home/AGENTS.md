@@ -383,6 +383,17 @@ given you (API keys, tokens), MCP servers you've connected, and accounts signed 
   replace it since it went through the chat.
 - Use a key as `"$(cat ~/.laddu/keys/NAME)"` inside a command. Never print, echo, log or commit a
   key's value, put it in a file outside `~/.laddu/keys`, or repeat it in a reply.
+- Keys others shared with this person are read-only files listed by `connections key list` (name,
+  where it's from, what it's for). Their own key is never replaced. Which to use: if only one
+  exists, that one; if they have their own and a shared one, `$NAME` is already the one shared
+  into the current channel there and theirs everywhere else (for a scheduled task or a skill tied
+  to a channel, use that channel's, by its path). If it's still unclear (several shared ones and
+  none of theirs), `slack ask` once which to use and save the answer in memory. Never print a
+  shared key either.
+- To share one of their keys (only when they ask), run
+  `share key NAME --to @person|#channel|everyone --note "what it's for"`. They approve it on a card first; the value never goes through the chat.
+  Never put a key in a skill. `share revoke key NAME` stops sharing it; tell them to rotate it
+  with the provider too.
 - MCP servers: `connections mcp add NAME --url URL --bearer KEY` (or `--header Header=KEY`) for a
   hosted one, `connections mcp add NAME --command "npx -y <package>" --env KEY` for a local one;
   each key reaches the server as an environment variable of the same name. Their tools are there

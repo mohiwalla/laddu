@@ -9,7 +9,7 @@ import { listAgyModels, runAgyTurn } from "./agy"
 import { listClaudeModels, runClaudeTurn } from "./claude"
 import { listCodexModels, runCodexTurn } from "./codex"
 import { listOpenCodeModels, runOpenCodeTurn } from "./opencode"
-import { beforeTurn } from "./shared"
+import { beforeTurn, trackTurn } from "./shared"
 import type { BotConfig } from "../config"
 import type { ModelOption, TurnOptions, TurnResult, TurnUser } from "./turn"
 
@@ -62,7 +62,12 @@ export const isAgent = (value: unknown): value is AgentId =>
  * Runs the turn on the agent its config names (configFor() in preferences.ts sets it per person),
  * after bringing what others shared with them in line with what they may have now.
  */
-export async function runTurn(options: TurnOptions): Promise<TurnResult> {
-	await beforeTurn(options.user)
-	return AGENTS[options.config.agent].runTurn(options)
+export function runTurn(options: TurnOptions): Promise<TurnResult> {
+	// Every turn (in a thread, scheduled, an automation) is tracked, so revoking a key it could
+	// read stops it.
+	return trackTurn(options.user, options.signal, async signal => {
+		await beforeTurn(options.user)
+		signal.throwIfAborted()
+		return AGENTS[options.config.agent].runTurn({ ...options, signal })
+	})
 }

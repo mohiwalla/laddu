@@ -744,6 +744,15 @@ export function outsideAction(request: ApiRequest): string | null {
 			if (action === "write")
 				return `changed Azure DevOps: ${text(body?.summary) || `${text(body?.method) || "PATCH"} ${text(body?.path)}`}`
 			return action === "git" && push ? "pushed to Azure Repos" : null
+		case "share": {
+			// Posting a share's card or revoking one: done again on a replay, it would be repeated.
+			if (method !== "POST") return null
+			const what = `the ${action === "key" || text(body?.kind) === "key" ? "key" : "skill"} ${text(body?.name)}`
+			if (action === "revoke") return `stopped sharing ${what}`
+			return action === "skill" || action === "key"
+				? `asked to share ${what} with ${text(body?.to)}`
+				: null
+		}
 		case "codecommit":
 			if (action === "pr") return "opened a CodeCommit pull request"
 			return action === "git" && push ? "pushed to CodeCommit" : null
