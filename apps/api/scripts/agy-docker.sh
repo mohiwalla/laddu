@@ -5,7 +5,7 @@
 # scripts/codex-docker.sh: the persona (AGENTS.md plus AGENTS.local.md) becomes Antigravity's
 # global ~/.gemini/AGENTS.md, laddu's commands go on PATH, and built-in, team and personal skills
 # ($CODEX_HOME/skills, which win on a name clash) are linked one by one into
-# ~/.gemini/config/skills. Their keys (~/.laddu/keys) are in the environment (a GEMINI_API_KEY
+# ~/.gemini/config/skills, then skills others shared with them (/opt/laddu/shared) under names still free. Their keys (~/.laddu/keys) are in the environment (a GEMINI_API_KEY
 # among them, if they'd rather pay per use than sign in), and their own MCP servers are linked
 # from ~/.laddu/agy-mcp.json (written by `connections`) into ~/.gemini/config/mcp_config.json.
 # The process is named agy[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
@@ -27,6 +27,7 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&
+  { /opt/laddu/runtime/bin/share link-skills "$config/config/skills" --flat || true; } &&
   connections sync &&
   ln -sfn "$HOME/.laddu/agy-mcp.json" "$config/config/mcp_config.json" &&
   cd "$HOME/workspace" &&

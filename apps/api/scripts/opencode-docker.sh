@@ -4,7 +4,8 @@
 # zone and OpenCode config (OPENCODE_CONFIG_CONTENT). Like scripts/codex-docker.sh: the persona
 # (AGENTS.md plus AGENTS.local.md) becomes OpenCode's global instructions, laddu's commands go on
 # PATH, built-in and team skills are linked into ~/.agents/skills (which OpenCode reads too), and
-# personal skills stay in $CODEX_HOME/skills, linked in as OpenCode's own; the person's own MCP
+# personal skills stay in $CODEX_HOME/skills, linked in as OpenCode's own, skills others shared with
+# them go in ~/.agents/skills/shared (theirs win on a name clash); the person's own MCP
 # servers (~/.laddu/opencode.json, from `connections`) and keys (~/.laddu/keys, in the
 # environment) are added. The process is named
 # opencode[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
@@ -22,6 +23,7 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
+  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" ;; esac ;; esac
   done &&

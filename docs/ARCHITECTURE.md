@@ -66,7 +66,7 @@ apps/
       agent/learning.ts turn log + background review (memory, personal skills)
       agent/tools.ts   runs runtime/ commands in a user's container
       agent/bot-api.ts API for container commands that need the bot (`schedule`, `ado`, `ms`,
-                       `slack`, `desktop link`, `appearance`), signed per turn
+                       `slack`, `desktop link`, `appearance`, `share`), signed per turn
       agent/desktop.ts laddu's computer, bot side: signed watch/control links, viewer gateway, idle stop
       scheduler.ts     scheduled tasks: store, cron/time-zone maths, 30-second check
       integrations/microsoft.ts one Microsoft sign-in per person: device code, tokens per API
@@ -87,6 +87,11 @@ apps/
       slack/forms.ts    persistent button/modal forms; submissions run as their submitter
       slack/approvals.ts the person's Allow / Don't allow before risky actions as them
       agent/actions.ts which bot API requests need that OK, and which changed something outside
+      shares.ts        the share store (`.data/shares.json`): what's shared with whom, each
+                       recipient's choice (auto-sync, pinned, off), open cards
+      agent/shared.ts  shared items as files: versions on the host, each person's accepted ones
+                       mounted read-only at /opt/laddu/shared
+      slack/shares.ts  sharing in Slack: the sender's and recipients' cards, membership, Home tab
       slack/keys.ts     keys people give laddu through a private Slack form (Home tab, or laddu's
                        `connections key request`), saved in their own container, never in chat
       slack/continuations.ts pending sign-in continuations (15 min TTL, cancelled on Stop) so
@@ -104,7 +109,7 @@ apps/
                        `skills` (the Home tab's view of personal skills), `recall` (search past conversations), `schedule` (scheduled tasks),
                        `ado` (Azure DevOps), `code` (Azure Repos / CodeCommit coding tasks), `connections` (the person's keys,
                        their own MCP servers and accounts signed in on the container; the Home tab lists them),
-                       `ms` (Microsoft 365), `slack` (Slack Free tools and event rules), `desktop` (laddu's computer:
+                       `ms` (Microsoft 365), `share` (sharing skills), `slack` (Slack Free tools and event rules), `desktop` (laddu's computer:
                        starts it, and serves Codex the tools that drive it, over MCP; with
                        `desktop-agent.py`, the person's own computers over SSH), `tailnet`
                        (the container on the person's Tailscale network)
@@ -173,7 +178,8 @@ labels and renamed in place when the name changes):
 
 - Non-root user `laddu`, all Linux capabilities dropped, `no-new-privileges`, no sudo; 3 GB memory
   (2 GB without the desktop), 2 CPUs, 4096 threads (512 without the desktop), 1 GB shared memory for Chromium.
-- No host files except the persona and Codex config, both read-only. A named volume
+- No host files except the persona, Codex config and what others shared with them
+  (`/opt/laddu/shared`), all read-only. A named volume
   (`laddu-home-<team>-<user>`) keeps the user's workspace, Codex sessions and their ChatGPT login
   (`~/.codex/auth.json`); nobody else sees it.
 - Internet access on (Codex needs it to reach OpenAI; users need it for `curl`).
@@ -595,9 +601,64 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   `~/.agents/skills/{laddu,team}`, a Codex skill root; and personal ones Codex writes for each
   person in `$CODEX_HOME/skills` on their volume, which they can view, add, edit and remove on
   the Home tab's Skills tab (through `runtime/skills`). When to write or fix one is in the persona; the
-  background review also looks for procedures worth keeping. To share a personal skill with everyone,
-  copy it into `skills.local/`:
-  `docker cp laddu-<team>-<user>:/home/laddu/.codex/skills/<name> agent-home/skills.local/`.
+  background review also looks for procedures worth keeping. Personal skills are shared from Slack
+  (next section), not by copying them into `skills.local/`.
+- **Sharing.** A person shares one of their skills with a person, a `#channel` or Everyone, by
+  asking laddu (`share skill <name> --to …`, through the bot API) or with Share… on the Home tab.
+  Every share first shows them a private card with exactly what was understood (skill, files,
+  who it reaches): **Approve**, **Something else…** (a box whose text goes back to laddu as their
+  correction) or **Deny**. Anyone can share into a channel they're in or with one person; only
+  admins (`OWNER_SLACK_USER_ID` plus `ADMIN_SLACK_USER_IDS`) with Everyone. Approved, the content is
+  kept on the host per version (`.data/shares/content/`) and recorded in `.data/shares.json`
+  (`shares.ts`). The first share from a publisher (1:1) or a channel asks each recipient once in a
+  DM: **Accept & auto-sync updates** (later shares from that source arrive with a quiet one-line
+  note, **Pin** / **Unsubscribe**), **Accept this version only** (pinned; updates ask again) or
+  **Decline** (that item only). Admin shares to Everyone are on without a card, with a switch on the
+  Home tab. Channel scope follows live membership: `member_joined_channel` offers what was shared
+  there (or adds it, if they'd accepted auto-sync), `member_left_channel` removes it. Each person's
+  accepted items are laid out in `.data/shares/people/<team>-<user>/` (`agent/shared.ts`), built
+  aside and swapped in, and bind-mounted read-only at `/opt/laddu/shared`, so the agent can't change
+  them and a revoke takes them away at once. Each share has its own folder, named from IDs only
+  (`skills/everyone-<publisher>/`, `skills/channel-<id>-<publisher>/`, `skills/person-<publisher>/`;
+  `folderOf`), so a `#team` share and an Everyone share, or two people's same-named shares in one
+  channel, never land on one path; startup reconciliation rewrites any folder still in an older
+  layout. The agent and the Home tab name them `<everyone|channel|@person>/<name>`, adding the
+  publisher (`sales/lead-research (@kamal)`) only when two shares a person sees would read the
+  same (`qualifiedNames`). Before every turn the wrappers run `share link-skills`, which links
+  shared skills in for each agent (by `index.json`'s paths) under names still free: personal,
+  built-in and team skills always win; of shared ones, the current channel's, then 1:1, other
+  channels, Everyone. A shadowed one stays reachable by its path and is flagged on the Home tab
+  (yours, or another shared one, is used by name), which also shows each shared skill's source, scope,
+  version and sync mode (View, Pin, Auto-sync, Unsubscribe) and what the person shared (Stop
+  sharing). Rules that keep this honest:
+  - **Approve rechecks.** Approve checks again, live, that the publisher may still share it (still
+    an admin for Everyone, still in the channel, the person still uses laddu); if not, nothing is
+    shared and laddu is told why. If it would now reach different people than the card said, the
+    card closes and a fresh one is posted with the same files.
+  - **One open card per share.** Each card is bound to the share's generation when it was posted
+    (`generations` in the store: bumped on every publish and revoke, never reset or removed), and
+    Approve publishes only if it's unchanged, checked with nothing awaited before the publish.
+    Approving one closes the other open cards for the same share, and so does a revoke, so an
+    older card, or a click already under way when another card was approved and revoked, can't
+    undo either. A Something else… that loses the race to Approve or Deny says so
+    in the box and shows the text back instead of dropping it.
+  - **Live eligibility.** View and every recipient choice (offer buttons, Pin / Unsubscribe, the
+    Home tab overflow) read channel membership from Slack at the click. Before every turn
+    (`runTurn` in `agent/agents.ts`) each person's folder is rebuilt from the store and membership
+    read from Slack then (not the minute-long cache) for every channel they have something from,
+    so a missed `member_left_channel` doesn't leave files for even one turn. It fails closed: a
+    channel Slack can't answer for is left out of that turn (logged), and if the folder can't be
+    rewritten its channel shares are removed; the turn itself still runs. At startup and on
+    other changes the cached list is used, failing closed the same way.
+  - **Revoke reaches every copy.** The store records which items each person's folder holds
+    (`mounts`); a revoke removes the item from exactly those folders without asking Slack who
+    might have it. One that can't be updated yet is reported as still pending and retried every
+    minute, at startup and before that person's next turn.
+  - **Bad records.** `shares.json` is validated on load: a malformed record is dropped with a log
+    line (a file that isn't JSON is moved aside), and startup empties folders the store no longer
+    knows about.
+  - **Only their own skills.** `skills export` refuses a skill whose folder is a link or resolves
+    outside `$CODEX_HOME/skills` (such as one shared with them), so it can't be republished as theirs.
 - **Duplicate events.** Slack can redeliver an event (e.g. after a socket reconnect); each message
   is answered once (in-memory, 10 minutes).
 - **Failures.** `agent/errors.ts` sorts them: usage limit (message with the reset time; Codex

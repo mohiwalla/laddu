@@ -9,7 +9,9 @@
 # (~/.laddu/mcp.toml, from `connections`), with their keys (~/.laddu/keys) in the environment; and
 # its commands (memory, recall, schedule) into ~/.local/bin, which is on PATH in Codex's login
 # shells. Built-in and team skills (agent-home/skills, skills.local) are linked into
-# ~/.agents/skills, a Codex skill root; personal skills live in $CODEX_HOME/skills. The process is named codex[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
+# ~/.agents/skills, a Codex skill root; personal skills live in $CODEX_HOME/skills; skills others
+# shared with them (read-only, /opt/laddu/shared) are linked into ~/.agents/skills/shared unless they
+# already have one of that name (`share link-skills`). The process is named codex[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
 exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
   rm -f "$CODEX_HOME/AGENTS.md" &&
   { cat /opt/laddu/persona/AGENTS.md
@@ -27,4 +29,5 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
+  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
   RUST_LOG="${RUST_LOG:-error,codex_core::responses_retry=warn}" exec -a "codex[turn=$LADDU_TURN]" codex "$@"' codex "$@"

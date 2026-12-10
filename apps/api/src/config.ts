@@ -103,6 +103,17 @@ export function loadBotConfig() {
 		slackAppToken: required("SLACK_APP_TOKEN"),
 		/** Who runs this bot. Only the default for ALLOWED_SLACK_USERS; it gets no special treatment. */
 		ownerUserId,
+		/**
+		 * Who may share skills and keys with Everyone: the owner plus ADMIN_SLACK_USER_IDS
+		 * (comma-separated member IDs). Anyone can share with a person or a channel they're in.
+		 */
+		adminUserIds: new Set([
+			ownerUserId,
+			...optional("ADMIN_SLACK_USER_IDS", "")
+				.split(",")
+				.map(id => id.trim())
+				.filter(Boolean),
+		]),
 		/** Who can use the bot: "*" for everyone in the workspace, else comma-separated user IDs. */
 		allowedUsers: users(allowed),
 		/** The agent people get until they pick one on the Home tab: "codex", "claude", "agy" or "opencode". */

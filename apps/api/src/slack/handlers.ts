@@ -81,6 +81,7 @@ import {
 import { computerInUse } from "../agent/desktop"
 import { refreshHome, registerHome } from "./home"
 import { askedForKey, registerKeys } from "./keys"
+import { registerShares } from "./shares"
 import {
 	cancelSignInContinuations,
 	hasPendingSignIn,
@@ -1119,6 +1120,9 @@ export function registerHandlers(
 			request: message,
 		})
 	})
+
+	// Shares (`share skill …`): the publisher's decision goes back to laddu like an answer.
+	registerShares(app, { config, isAllowed }, answer)
 
 	// Sign-ins laddu asked for mid-request: carry on once they finish connecting.
 	registerSignInResume(entry => {

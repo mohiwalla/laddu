@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""
+Share one of this person's skills with a person, a channel or everyone. Every share first shows
+them a private card with exactly what will be shared and with whom (Approve / Something else… /
+Deny); nothing is shared until they approve. Each recipient accepts once; after that, updates they
+share again reach them on their own.
+
+  share skill NAME --to TARGET [--note "what it's for / what changed"]
+                       TARGET: @person (Slack ID, <@U…> or email), #channel, or everyone (admins)
+  share list           what they've shared, and what others shared with them
+  share revoke skill NAME [--to TARGET]
+                       stops sharing it; it's removed from everyone's laddu at once
+
+Skills shared with them are read-only, one folder per share under /opt/laddu/shared/skills, and
+named <from>/<name> (<from>: everyone, a channel's name, or @person; plus (@publisher) when two
+people shared the same name there). Their own skills always win on a name clash: the shared one is
+still there, at the path `share list` gives.
+
+For the wrappers (not for you to use): share link-skills DEST [--flat]
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+SHARED = Path(os.environ.get("LADDU_SHARED_DIR") or "/opt/laddu/shared")
+INDEX = SHARED / "index.json"
+
+
+def bot(method, path, body=None):
+    import urllib.error
+    import urllib.request
+    api, caller = os.environ.get("LADDU_API"), os.environ.get("LADDU_CALLER")
+    if not api or not caller:
+        sys.exit("error: this needs a conversation with the person (not available here).")
+    request = urllib.request.Request(f"{api}{path}", method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"x-laddu-caller": caller, "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            print(json.load(response)["text"])
+    except urllib.error.HTTPError as error:
+        try:
+            message = json.load(error)["text"]
+        except Exception:
+            message = f"HTTP {error.code}"
+        sys.exit(f"error: {message}")
+    except urllib.error.URLError as error:
+        sys.exit(f"error: couldn't reach the bot ({error.reason}).")
+
+
+def index():
+    try:
+        return json.loads(INDEX.read_text()).get("items", [])
+    except (OSError, ValueError):
+        return []
+
+
+def current_channel():
+    # LADDU_CALLER is team.user.channel.ts.ts.scheduled.signature.
+    parts = os.environ.get("LADDU_CALLER", "").split(".")
+    return parts[2] if len(parts) == 7 else ""
+
+
+def own_skill_names():
+    notes = Path("/opt/laddu/persona-local")
+    if not notes.is_dir():
+        notes = Path("/opt/laddu/persona")
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    names = set()
+    for folder in (Path("/opt/laddu/persona/skills"), notes / "skills.local", home / "skills"):
+        if folder.is_dir():
+            names |= {entry.name for entry in folder.iterdir() if (entry / "SKILL.md").is_file()}
+    return names
+
+
+def ranked(items, kind):
+    """Shared items of a kind in the order they win a name clash: this channel, 1:1, other channels, Everyone."""
+    channel = current_channel()
+
+    def rank(item):
+        if item.get("channel") and item["channel"] == channel:
+            return 0
+        if item.get("qualifier", "").startswith("@"):
+            return 1
+        return 2 if item.get("channel") else 3
+
+    return sorted((item for item in items if item.get("kind") == kind), key=rank)
+
+
+def link_skills(dest, flat):
+    """Links shared skills one by one into DEST, skipping any name they already have (theirs wins)."""
+    dest = Path(dest)
+    if not flat:
+        # Only ever links this command made.
+        if dest.is_dir() and not dest.is_symlink():
+            for entry in dest.iterdir():
+                if entry.is_symlink():
+                    entry.unlink()
+        dest.mkdir(parents=True, exist_ok=True)
+    taken = own_skill_names() | ({entry.name for entry in dest.iterdir()} if flat and dest.is_dir() else set())
+    for item in ranked(index(), "skill"):
+        source = Path(item.get("path", ""))
+        name = item.get("name", "")
+        if not name or name in taken or not (source / "SKILL.md").is_file():
+            continue
+        taken.add(name)
+        (dest / name).symlink_to(source)
+
+
+def show_list():
+    items = index()
+    own = own_skill_names()
+    lines = []
+    if items:
+        lines.append("Shared with them (read-only):")
+        used = set()
+        for item in ranked(items, "skill"):
+            shadowed = item["name"] in own or item["name"] in used
+            used.add(item["name"])
+            lines.append(
+                f"  skill {item['qualified']}  (from {item['scope']}, v{item['version']}, {item['mode']})"
+                + (f" — {item['note']}" if item.get("note") else "")
+                + (f"\n    not used by name: they have another {item['name']}; read it at {item['path']}/SKILL.md" if shadowed else ""))
+    print("\n".join(lines) if lines else "Nothing shared with them.")
+    bot("GET", "/share/list")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="share", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    skill = commands.add_parser("skill")
+    skill.add_argument("name")
+    skill.add_argument("--to", required=True)
+    skill.add_argument("--note", default="")
+    commands.add_parser("list")
+    revoke = commands.add_parser("revoke")
+    revoke.add_argument("kind", choices=["skill"])
+    revoke.add_argument("name")
+    revoke.add_argument("--to", default="")
+    link = commands.add_parser("link-skills")
+    link.add_argument("dest")
+    link.add_argument("--flat", action="store_true")
+    args = parser.parse_args()
+
+    if args.command == "skill":
+        bot("POST", "/share/skill", {"name": args.name, "to": args.to, "note": args.note})
+    elif args.command == "list":
+        show_list()
+    elif args.command == "revoke":
+        bot("POST", "/share/revoke", {"kind": args.kind, "name": args.name, "to": args.to})
+    elif args.command == "link-skills":
+        link_skills(args.dest, args.flat)
+
+
+if __name__ == "__main__":
+    main()
