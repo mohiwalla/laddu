@@ -6,6 +6,7 @@
  */
 import { paths } from "./config"
 import { readJson, writeJsonPrivate } from "./files"
+import { runnerOf, sameSchedule, type Sharing } from "./slack/channel-sharing"
 
 export type Job = {
 	id: string
@@ -27,7 +28,12 @@ export type Job = {
 	/** UTC minute ("2026-10-16T03:30") of the last run, so a minute never runs twice. */
 	lastRun?: string
 	failures?: number
-}
+	/** Paused from the Home tab or `schedule pause`; missing means it runs. */
+	paused?: boolean
+} & Sharing & {
+		/** Recent runs of a shared schedule, so channel members can see its history. */
+		runs?: { at: string; outcome: RunOutcome; runner: string }[]
+	}
 
 const MAX_JOBS_PER_USER = 20
 const TICK_MS = 30_000
@@ -228,10 +234,34 @@ export function describeWhen(job: Job): string {
 export const listJobs = async (teamId: string, userId: string) =>
 	(await load()).filter(job => job.teamId === teamId && job.userId === userId)
 
+/** Every job in a workspace (shared schedules are found through this). */
+export const teamJobs = async (teamId: string) =>
+	(await load()).filter(job => job.teamId === teamId)
+
+/** Changes one job atomically; `apply` gets null when it no longer exists. */
+export function editJob<T>(
+	id: string,
+	apply: (job: Job | null, all: Job[]) => T,
+): Promise<T> {
+	return change(all => apply(all.find(job => job.id === id) ?? null, all))
+}
+
 export function addJob(
 	job: Omit<Job, "id" | "createdAt">,
+	options: { allowDuplicate?: boolean } = {},
 ): Promise<Job | string> {
 	return change(all => {
+		const twin = options.allowDuplicate
+			? undefined
+			: all.find(
+					other =>
+						other.shared &&
+						other.teamId === job.teamId &&
+						other.userId !== job.userId &&
+						sameSchedule(other, job),
+				)
+		if (twin)
+			return `<#${twin.channel}> already has a shared scheduled task for this: "${twin.name}" (${twin.id}), set up by <@${twin.userId}>. Suggest using it instead of a duplicate: they can see it and pause it on their Home tab, opt in as a backup runner (\`schedule backup ${twin.id} on\`), take over as its runner, or ask <@${twin.userId}> to make them a co-maintainer to change it. Only if they still want a separate one of their own, add it again with --allow-duplicate.`
 		if (
 			all.filter(
 				other =>
@@ -284,7 +314,7 @@ export function startScheduler(handlers: {
 		const now = new Date()
 		const minute = now.toISOString().slice(0, 16)
 		for (const job of await load()) {
-			if (running.has(job.id)) continue
+			if (running.has(job.id) || job.paused) continue
 			let due = false
 			if (job.cron)
 				due =
@@ -323,6 +353,15 @@ export function startScheduler(handlers: {
 					change(all => {
 						const current = find(all, job.id)
 						if (!current) return
+						if (current.shared)
+							current.runs = [
+								...(current.runs ?? []),
+								{
+									at: new Date().toISOString(),
+									outcome,
+									runner: runnerOf(current),
+								},
+							].slice(-10)
 						if (outcome === "done") {
 							current.failures = 0
 							if (current.at) removeFrom(job.id)

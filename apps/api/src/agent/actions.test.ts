@@ -496,6 +496,15 @@ describe("outsideAction", () => {
 		expect(outsideAction(request({ resource: "schedule" }))).toBe(
 			"added a scheduled task",
 		)
+		expect(
+			outsideAction(
+				request({
+					resource: "schedule",
+					action: "ab12cd34",
+					body: { operation: "takeover" },
+				}),
+			),
+		).toBe("changed a scheduled task")
 	})
 
 	test("reads and harmless calls aren't", () => {

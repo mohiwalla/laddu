@@ -730,7 +730,12 @@ export function outsideAction(request: ApiRequest): string | null {
 	const push = method === "POST" && request.path.endsWith("/git-receive-pack")
 	switch (resource) {
 		case "schedule":
-			if (method === "POST") return "added a scheduled task"
+			if (method === "POST" && text(body?.operation) === "history")
+				return null
+			if (method === "POST")
+				return action
+					? "changed a scheduled task"
+					: "added a scheduled task"
 			if (method === "DELETE") return "removed a scheduled task"
 			return null
 		case "ado":

@@ -34,6 +34,7 @@ beforeEach(() => {
 	apiCall.mockImplementation(async () => ({ ok: true }))
 	postMessage.mockClear()
 	task.mockClear()
+	task.mockImplementation(async () => "done")
 	members.mockImplementation(async () => ({ members: [owner.userId] }))
 })
 const welcome = {
@@ -381,4 +382,287 @@ test("paused task automations record failure without spamming owner DMs on every
 		channel: owner.userId,
 		text: expect.stringContaining('Automation "Lead triage" failed'),
 	})
+})
+
+// ── Shared channel automations (#106) ─────────────────────────────────────────────────────────
+
+const teammate = { teamId: "T123", userId: "U_PIYUSH" }
+const backup2 = { teamId: "T123", userId: "U_YASH" }
+const outsider = { teamId: "T123", userId: "U_OUTSIDE" }
+const inChannel = (...ids: string[]) =>
+	members.mockImplementation(async () => ({ members: ids }))
+const triage = {
+	...welcome,
+	name: "Lead triage",
+	event: "message",
+	topLevelOnly: true,
+	action: "task",
+	text: "Research the lead.",
+}
+const lead = (n: number) => ({
+	type: "message",
+	channel: "C123",
+	user: "U_NEW",
+	ts: `500.00${n}`,
+	text: `lead ${n}`,
+})
+async function sharedRule(
+	options: {
+		runnerCheck?: (p: { userId: string }) => Promise<string | null>
+	} = {},
+) {
+	rules = new SlackAutomations(client, "U_LADDU", {
+		file,
+		task,
+		...(options.runnerCheck
+			? { runnerCheck: person => options.runnerCheck!(person) }
+			: {}),
+	})
+	inChannel(owner.userId, teammate.userId, backup2.userId)
+	const rule = (await rules.manage(owner, triage)) as { id: string }
+	await rules.share(owner, rule.id)
+	return rule.id
+}
+const ranAs = () =>
+	task.mock.calls.map(call => (call[0] as { userId: string }).userId)
+
+test("sharing has to be confirmed on the card, not by calling the tool directly", async () => {
+	inChannel(owner.userId)
+	const rule = (await rules.manage(owner, triage)) as { id: string }
+	await expect(
+		rules.manage(owner, { operation: "share", id: rule.id }),
+	).rejects.toThrow("confirmation")
+	expect(await rules.shareable(owner, rule.id)).toMatchObject({
+		id: rule.id,
+	})
+	await expect(rules.shareable(teammate, rule.id)).rejects.toThrow(
+		"not found",
+	)
+})
+
+test("channel members see a shared rule and its history and can pause it, but only maintainers change it", async () => {
+	const id = await sharedRule()
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	expect(await rules.manage(teammate, { operation: "list" })).toMatchObject([
+		{ id, shared: true },
+	])
+	expect(
+		await rules.manage(teammate, { operation: "history", id }),
+	).toMatchObject([{ state: "done", runner: owner.userId }])
+
+	await rules.manage(teammate, { operation: "disable", id })
+	await rules.receive(owner.teamId, "lead-2", lead(2))
+	await rules.tick()
+	expect(task).toHaveBeenCalledTimes(1)
+	await rules.manage(teammate, { operation: "enable", id })
+
+	await expect(
+		rules.manage(teammate, { operation: "update", id, text: "Hijack." }),
+	).rejects.toThrow("Only <@U_OWNER>")
+	await expect(
+		rules.manage(teammate, { operation: "remove", id }),
+	).rejects.toThrow("Only <@U_OWNER>")
+	await expect(
+		rules.manage(teammate, {
+			operation: "maintainers",
+			id,
+			add: [teammate.userId],
+		}),
+	).rejects.toThrow("Only <@U_OWNER>")
+
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [teammate.userId],
+	})
+	expect(
+		await rules.manage(teammate, {
+			operation: "update",
+			id,
+			text: "Research the lead and draft a reply.",
+		}),
+	).toMatchObject({
+		text: "Research the lead and draft a reply.",
+		topLevelOnly: true,
+	})
+	await expect(
+		rules.manage(teammate, { operation: "unshare", id }),
+	).rejects.toThrow("Only <@U_OWNER>")
+	await rules.manage(teammate, { operation: "remove", id })
+	expect(await rules.manage(owner, { operation: "list" })).toEqual([])
+})
+
+test("people outside the channel, and people who leave it, lose a shared rule", async () => {
+	const id = await sharedRule()
+	inChannel(owner.userId, teammate.userId)
+	expect(await rules.manage(outsider, { operation: "list" })).toEqual([])
+	await expect(
+		rules.manage(outsider, { operation: "disable", id }),
+	).rejects.toThrow("not found")
+	expect(await rules.manage(teammate, { operation: "list" })).toHaveLength(1)
+	inChannel(owner.userId)
+	expect(await rules.manage(teammate, { operation: "list" })).toEqual([])
+	await expect(
+		rules.manage(teammate, { operation: "takeover", id }),
+	).rejects.toThrow("not found")
+	// Personal rules of others stay invisible even to channel members.
+	inChannel(owner.userId, teammate.userId)
+	await rules.manage(owner, { operation: "unshare", id })
+	expect(await rules.manage(teammate, { operation: "list" })).toEqual([])
+})
+
+test("a paused runner fails over to backups in opt-in order and maintainers hear once", async () => {
+	const paused = new Set([owner.userId])
+	const id = await sharedRule({
+		runnerCheck: async person =>
+			paused.has(person.userId)
+				? "is paused on a usage or sign-in limit"
+				: null,
+	})
+	await rules.manage(owner, {
+		operation: "maintainers",
+		id,
+		add: [backup2.userId],
+	})
+	await rules.manage(backup2, { operation: "backup", id, on: true })
+	await rules.manage(teammate, { operation: "backup", id, on: true })
+	paused.add(backup2.userId)
+	for (let n = 1; n <= 3; n++) {
+		await rules.receive(owner.teamId, `lead-${n}`, lead(n))
+		await rules.tick()
+		await rules.tick()
+	}
+	// Owner paused → skip Yash (paused too) → Piyush, who opted in second.
+	expect(ranAs()).toEqual([teammate.userId, teammate.userId, teammate.userId])
+	const dms = postMessage.mock.calls.map(
+		call => call[0] as { channel: string; text: string },
+	)
+	expect(dms.map(dm => dm.channel).sort()).toEqual(
+		[owner.userId, backup2.userId].sort(),
+	)
+	expect(dms[0]?.text).toContain("now runs as <@U_PIYUSH>")
+	expect(dms.every(dm => dm.channel !== "C123")).toBe(true)
+	expect(await rules.manage(owner, { operation: "list" })).toMatchObject([
+		{ id, runner: teammate.userId },
+	])
+})
+
+test("a run that comes back paused re-runs the same delivery as the next backup", async () => {
+	const id = await sharedRule()
+	await rules.manage(teammate, { operation: "backup", id, on: true })
+	task.mockResolvedValueOnce("paused")
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	await rules.tick()
+	expect(ranAs()).toEqual([owner.userId, teammate.userId])
+	// The same delivery, not a new one.
+	expect((task.mock.calls[0]?.[0] as { id: string }).id).toBe(
+		(task.mock.calls[1]?.[0] as { id: string }).id,
+	)
+	expect(
+		await rules.manage(owner, { operation: "history", id }),
+	).toMatchObject([{ state: "done", runner: teammate.userId }])
+	expect(postMessage).toHaveBeenCalledTimes(1)
+})
+
+test("a runner who leaves the channel hands over to a backup still in it", async () => {
+	const id = await sharedRule()
+	await rules.manage(teammate, { operation: "backup", id, on: true })
+	inChannel(teammate.userId)
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	await rules.tick()
+	expect(ranAs()).toEqual([teammate.userId])
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining("isn't in the channel any more"),
+	})
+})
+
+test("with no eligible backup it goes on hold and says so once, not per event", async () => {
+	const id = await sharedRule({
+		runnerCheck: async () => "is paused on a usage or sign-in limit",
+	})
+	for (let n = 1; n <= 3; n++) {
+		await rules.receive(owner.teamId, `lead-${n}`, lead(n))
+		await rules.tick()
+	}
+	expect(task).not.toHaveBeenCalled()
+	expect(postMessage).toHaveBeenCalledTimes(1)
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining("is on hold"),
+	})
+	expect(
+		await rules.manage(owner, { operation: "history", id }),
+	).toMatchObject([
+		{ state: "failed", error: expect.stringContaining("On hold") },
+		{ state: "failed" },
+		{ state: "failed" },
+	])
+})
+
+test("any member can take over as runner and the owner is told", async () => {
+	const id = await sharedRule()
+	await rules.manage(teammate, { operation: "takeover", id })
+	expect(postMessage.mock.calls[0]?.[0]).toMatchObject({
+		channel: owner.userId,
+		text: expect.stringContaining("<@U_PIYUSH> took over as runner"),
+	})
+	await rules.receive(owner.teamId, "lead-1", lead(1))
+	await rules.tick()
+	expect(ranAs()).toEqual([teammate.userId])
+	expect(task.mock.calls[0]?.[0]).toMatchObject({
+		task: expect.stringContaining(
+			"shared channel automation in <#C123>, set up by <@U_OWNER>",
+		),
+	})
+	// The owner can take it back.
+	await rules.manage(owner, { operation: "takeover", id })
+	const [back] = (await rules.manage(owner, { operation: "list" })) as {
+		runner?: string
+	}[]
+	expect(back?.runner).toBeUndefined()
+})
+
+test("a second rule for the same trigger points at the shared one instead of duplicating", async () => {
+	const id = await sharedRule()
+	const attempt = rules.manage(teammate, {
+		...triage,
+		text: "Research every new lead.",
+	})
+	await expect(attempt).rejects.toThrow(`already has a shared automation`)
+	await expect(attempt).rejects.toThrow(id)
+	// A different filter is a different rule.
+	await rules.manage(teammate, { ...triage, contains: "urgent" })
+	// They can still insist on their own after hearing about it.
+	expect(
+		await rules.manage(teammate, { ...triage, allowDuplicate: true }),
+	).toMatchObject({ userId: teammate.userId })
+	// And a personal twin can't be shared into the same channel a second time.
+	const twin = (await rules.manage(owner, { operation: "list" })) as {
+		id: string
+	}[]
+	const personal = (
+		(await rules.manage(teammate, { operation: "list" })) as {
+			id: string
+			userId: string
+			contains?: string
+			shared?: boolean
+		}[]
+	).find(rule => rule.userId === teammate.userId && !rule.contains)!
+	expect(twin).toHaveLength(1)
+	await expect(rules.shareable(teammate, personal.id)).rejects.toThrow(
+		"already has a shared automation",
+	)
+})
+
+test("shared rules still count against the owner's limit of 20", async () => {
+	inChannel(owner.userId)
+	for (let n = 0; n < 20; n++)
+		await rules.manage(owner, { ...triage, contains: `k${n}` })
+	await expect(
+		rules.manage(owner, { ...triage, contains: "one more" }),
+	).rejects.toThrow("Limit is 20")
 })

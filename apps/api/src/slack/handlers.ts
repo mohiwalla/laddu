@@ -3,6 +3,9 @@
  */
 import type { App } from "@slack/bolt"
 import { ruleEvents, type SlackAutomations } from "./automations"
+import { registerShareCard } from "./channel-share-card"
+import { runnerOf } from "./channel-sharing"
+import { shareJob } from "./shared-schedules"
 import type { SlackForms } from "./forms"
 import type { BotConfig } from "../config"
 import { runTurn } from "../agent/agents"
@@ -1066,6 +1069,20 @@ export function registerHandlers(
 		})
 	registerQuestions(app, answer)
 	registerApprovals(app, answer)
+	// Sharing an automation or scheduled task to its channel: their decision on the private card.
+	registerShareCard(
+		app,
+		async (kind, person, id) => {
+			if (kind === "schedule") {
+				const job = await shareJob(app.client, person, id)
+				return `scheduled task "${job.name}" is now shared in <#${job.channel}>.`
+			}
+			if (!features) throw new Error("Automations aren't configured.")
+			const rule = await features.automations.share(person, id)
+			return `automation "${rule.name}" is now shared in <#${rule.channel}>.`
+		},
+		answer,
+	)
 
 	// Keys they add when asked (`connections key request`): carry on like an answer.
 	registerKeys(app, { config, isAllowed }, (request, message) => {
@@ -1460,7 +1477,8 @@ export function scheduledRunner(
 ) {
 	const sleep = options.sleep ?? (ms => Bun.sleep(ms))
 	const run = async (job: Job): Promise<RunOutcome> => {
-		const user = { teamId: job.teamId, userId: job.userId }
+		// A shared task runs as its runner (shared-schedules.ts picks them), on their plan.
+		const user = { teamId: job.teamId, userId: runnerOf(job) }
 		const label = `_:alarm_clock: ${job.name}_`
 		const target = await jobTarget(client, job)
 		const where =
@@ -1471,7 +1489,7 @@ export function scheduledRunner(
 					: "in the thread where it was set up"
 		const requester = await userName(client, job.userId)
 		const input = [
-			`Scheduled task "${job.name}", set up by ${requester} (<@${job.userId}>) on ${job.createdAt.slice(0, 10)}; ${describeWhen(job)}.`,
+			`Scheduled task "${job.name}", set up by ${requester} (<@${job.userId}>) on ${job.createdAt.slice(0, 10)}; ${describeWhen(job)}.${job.shared ? ` It's shared with everyone in <#${job.channel}>; you're running it for the channel as <@${user.userId}>.` : ""}`,
 			"",
 			`Task: ${job.task}`,
 			"",
@@ -1494,9 +1512,11 @@ export function scheduledRunner(
 			const dmTarget =
 				job.post === "dm"
 					? target
-					: await jobTarget(client, { ...job, post: "dm" }).catch(
-							() => null,
-						)
+					: await jobTarget(client, {
+							...job,
+							userId: user.userId,
+							post: "dm",
+						}).catch(() => null)
 			if (dmTarget)
 				await postTo(
 					client,

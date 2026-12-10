@@ -3180,3 +3180,78 @@ test("OpenCode free_limit shows the multi-provider connect picker and resumes af
 		for (const spy of extraSpies) spy.mockRestore()
 	}
 })
+
+test("a shared scheduled task runs on its runner's account, and their pause is theirs", async () => {
+	const owner = { teamId: "T_SHARED_RUN", userId: "U_SHARED_OWNER" }
+	const runner = `U_SHARED_RUNNER_${crypto.randomUUID().slice(0, 8)}`
+	const postMessage = mock(async (_args: unknown) => ({ ok: true }))
+	const open = mock(async ({ users }: { users: string }) => ({
+		channel: { id: `D_${users}` },
+	}))
+	const client = {
+		chat: { postMessage },
+		conversations: { open },
+		users: { info: async () => ({ user: { real_name: "Owner" } }) },
+	} as unknown as App["client"]
+	const runSpy = spyOn(agents, "runTurn").mockResolvedValueOnce({
+		threadId: "shared-1",
+		text: "Pipeline digest.",
+		files: [],
+		skipped: [],
+	})
+	const uploadSpy = spyOn(attachments, "uploadFiles").mockResolvedValue(
+		undefined,
+	)
+	const learnSpy = spyOn(learning, "afterTurn").mockResolvedValue(undefined)
+	const job = {
+		id: "shared-job",
+		...owner,
+		name: "Pipeline digest",
+		task: "Summarize leads",
+		cron: "0 9 * * 1-5",
+		timezone: "UTC",
+		post: "channel" as const,
+		channel: "C_PIPE",
+		threadTs: "1.001",
+		createdAt: "2026-12-10T00:00:00Z",
+		shared: true,
+		runner,
+	}
+	try {
+		const scheduled = scheduledRunner(client, {
+			agent: "codex",
+		} as BotConfig)
+		expect(await scheduled.run(job)).toBe("done")
+		const turn = runSpy.mock.calls[0]?.[0] as {
+			user: { userId: string }
+			input: string
+		}
+		expect(turn.user.userId).toBe(runner)
+		expect(turn.input).toContain("set up by Owner (<@U_SHARED_OWNER>)")
+		expect(turn.input).toContain(
+			`you're running it for the channel as <@${runner}>`,
+		)
+
+		// The runner hits their limit: the pause DM goes to the runner, not the owner.
+		runSpy.mockRejectedValueOnce(
+			new AgyLimitError("⚠ Individual quota reached. Resets in 45m."),
+		)
+		const configSpy = spyOn(preferences, "configFor").mockImplementation(
+			async config => ({ ...config, agent: "agy" }),
+		)
+		try {
+			expect(await scheduled.run(job)).toBe("paused")
+		} finally {
+			configSpy.mockRestore()
+		}
+		expect(open).toHaveBeenCalledWith({ users: runner })
+		expect(
+			usagePause({ teamId: owner.teamId, userId: runner }, "agy"),
+		).toContain("quota")
+		expect(usagePause(owner, "agy")).toBeNull()
+	} finally {
+		runSpy.mockRestore()
+		uploadSpy.mockRestore()
+		learnSpy.mockRestore()
+	}
+})

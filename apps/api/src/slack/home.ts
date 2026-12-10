@@ -57,6 +57,8 @@ import { cancelSignInContinuations, resumeAfterSignIn } from "./continuations"
 import { noticeClicked, systemName, type Where } from "./system"
 import * as slackSignIn from "./user-tokens"
 import { keyView, readKeyForm, saveKey } from "./keys"
+import { canMaintain, runnerOf } from "./channel-sharing"
+import { manageJob, runnerCheck, visibleSharedJobs } from "./shared-schedules"
 
 type WebClient = App["client"]
 type Block = types.KnownBlock
@@ -834,7 +836,10 @@ function jobWhen(job: Job): string {
 }
 
 async function scheduledSection(person: Person): Promise<Block[]> {
-	const jobs = await listJobs(person.teamId, person.userId)
+	// Shared ones are listed with the channel's, under "Shared in your channels".
+	const jobs = (await listJobs(person.teamId, person.userId)).filter(
+		job => !job.shared,
+	)
 	return [
 		header(":alarm_clock:  Scheduled"),
 		...(jobs.length
@@ -860,6 +865,11 @@ async function scheduledSection(person: Person): Promise<Block[]> {
 
 type Rule = {
 	id: string
+	userId: string
+	shared?: boolean
+	maintainers?: string[]
+	backups?: string[]
+	runner?: string
 	name: string
 	event: string
 	channel: string
@@ -914,9 +924,11 @@ async function automationsSection(
 	person: Person,
 ): Promise<Block[]> {
 	if (!automations) return []
-	const rules = (await automations.manage(person, {
-		operation: "list",
-	})) as unknown as Rule[]
+	const rules = (
+		(await automations.manage(person, {
+			operation: "list",
+		})) as unknown as Rule[]
+	).filter(rule => !rule.shared && rule.userId === person.userId)
 	return [
 		header(":repeat:  Automations"),
 		...(rules.length
@@ -946,6 +958,129 @@ async function automationsSection(
 						`No automations. Ask ${systemName()}, e.g. _“when someone joins #general, welcome them”_.`,
 					),
 				]),
+	]
+}
+
+/** Most shared items drawn on the page (two blocks each; Slack caps a Home tab at 100). */
+const MAX_SHARED = 12
+
+/**
+ * Automations and scheduled tasks shared to channels they're in (#106): anyone there can see
+ * them and their history, pause or resume them, back up or take over as runner; the owner and
+ * co-maintainers can remove them.
+ */
+async function sharedSection(
+	client: WebClient,
+	automations: SlackAutomations | undefined,
+	person: Person,
+): Promise<Block[]> {
+	const rules = automations
+		? (
+				(await automations.manage(person, {
+					operation: "list",
+				})) as unknown as Rule[]
+			).filter(rule => rule.shared)
+		: []
+	const jobs = await visibleSharedJobs(client, person)
+	const items = [
+		...rules.map(rule => ({
+			kind: "rule" as const,
+			item: rule,
+			channel: rule.channel,
+			paused: !rule.enabled,
+			what: describeRule(rule),
+		})),
+		...jobs.map(job => ({
+			kind: "job" as const,
+			item: job,
+			channel: job.channel,
+			paused: !!job.paused,
+			what: `${jobWhen(job)}  ·  posts in <#${job.channel}>`,
+		})),
+	]
+	if (!items.length) return []
+	const people = (ids: string[] | undefined) =>
+		(ids ?? []).map(id => `<@${id}>`).join(" ")
+	return [
+		header(":busts_in_silhouette:  Shared in your channels"),
+		hint(
+			"Everyone in the channel sees these. Anyone there can pause them, back up the runner or take over; the owner and co-maintainers can change them.",
+		),
+		...items
+			.slice(0, MAX_SHARED)
+			.flatMap(({ kind, item, channel, paused, what }) => {
+				const runner = runnerOf(item)
+				const value = (operation: string) =>
+					`${operation}|${kind}|${item.id}`
+				const backup = item.backups?.includes(person.userId)
+				const elements = [
+					...(runner === person.userId
+						? []
+						: [
+								button(
+									"Take over as runner",
+									"home_shared",
+									value("takeover"),
+									{ style: "primary" },
+								),
+							]),
+					button(
+						paused ? "Resume" : "Pause",
+						"home_shared",
+						value(paused ? "resume" : "pause"),
+					),
+					...(item.userId === person.userId
+						? []
+						: [
+								button(
+									backup
+										? "Stop backing up"
+										: "Be a backup runner",
+									"home_shared",
+									value(backup ? "backup-off" : "backup-on"),
+								),
+							]),
+					button(
+						"History",
+						"home_shared_history",
+						`${kind}|${item.id}`,
+					),
+					...(canMaintain(item, person.userId)
+						? [
+								button(
+									"Remove",
+									"home_shared",
+									value("remove"),
+									{
+										style: "danger",
+										confirm: {
+											title: "Remove for everyone?",
+											text: `*${escape(item.name)}* stops for everyone in <#${channel}>.`,
+											yes: "Remove",
+										},
+									},
+								),
+							]
+						: []),
+				]
+				return [
+					row(
+						[
+							`*${escape(item.name)}*  ·  <#${channel}>`,
+							`${paused ? ":double_vertical_bar:  _Paused_  ·  " : ""}${what}`,
+							`Runs as <@${runner}>${item.backups?.length ? `  ·  backups ${people(item.backups)}` : ""}  ·  owner <@${item.userId}>${item.maintainers?.length ? `, co-maintainers ${people(item.maintainers)}` : ""}`,
+						].join("\n"),
+					),
+					{ type: "actions", elements } as Block,
+				]
+			}),
+		...(items.length > MAX_SHARED
+			? [
+					hint(
+						`And ${items.length - MAX_SHARED} more; ask ${systemName()} to list them.`,
+					),
+				]
+			: []),
 	]
 }
 
@@ -1141,6 +1276,7 @@ function buildTab(
 			],
 			["Scheduled", () => scheduledSection(person)],
 			["Automations", () => automationsSection(automations, person)],
+			["Shared", () => sharedSection(client, automations, person)],
 		],
 		skills: [["Skills", () => skillsSection(config, person)]],
 		memory: [["Memory", () => memorySection(config, person)]],
@@ -2016,6 +2152,92 @@ export function registerHome(app: App, given: Deps) {
 			console.warn("[home] couldn't publish", error),
 		)
 	}
+
+	// Shared channel automations and scheduled tasks (#106).
+	control("home_shared", async ({ person, client, value }) => {
+		const [operation, kind, id] = value.split("|") as [
+			string,
+			string,
+			string,
+		]
+		try {
+			if (kind === "rule") {
+				const ruleOperation =
+					{
+						pause: "disable",
+						resume: "enable",
+						"backup-on": "backup",
+						"backup-off": "backup",
+					}[operation] ?? operation
+				await automations?.manage(person, {
+					operation: ruleOperation,
+					id,
+					...(operation.startsWith("backup")
+						? { on: operation === "backup-on" }
+						: {}),
+				})
+			} else
+				await manageJob(
+					client,
+					person,
+					id,
+					{
+						operation: operation.startsWith("backup")
+							? "backup"
+							: operation,
+						...(operation.startsWith("backup")
+							? { on: operation === "backup-on" }
+							: {}),
+					},
+					runnerCheck(client, config, isAllowed),
+				)
+		} catch (error) {
+			return `:warning:  ${error instanceof Error ? error.message : "That didn't work."}`
+		}
+		return operation === "takeover"
+			? ":white_check_mark:  It runs as you now, on your own plan."
+			: undefined
+	})
+	control("home_shared_history", async ({ person, client, value, body }) => {
+		const [kind, id] = value.split("|") as [string, string]
+		await popup(client, body.trigger_id, "History", async () => {
+			let lines: string[]
+			if (kind === "rule") {
+				const deliveries = ((await automations?.manage(person, {
+					operation: "history",
+					id,
+				})) ?? []) as {
+					state: string
+					createdAt: number
+					error?: string
+					runner?: string
+				}[]
+				lines = deliveries
+					.slice(-15)
+					.reverse()
+					.map(
+						delivery =>
+							`${slackTime(new Date(delivery.createdAt))}  ·  ${delivery.state}${delivery.runner ? `  ·  as <@${delivery.runner}>` : ""}${delivery.error ? `\n_${escape(clip(delivery.error, 200))}_` : ""}`,
+					)
+			} else {
+				const text = await manageJob(client, person, id, {
+					operation: "history",
+				})
+				lines =
+					text === "No runs recorded yet."
+						? []
+						: text.split("\n").reverse()
+			}
+			return {
+				type: "modal",
+				title: plain("History"),
+				close: plain("Close"),
+				blocks: lines.length
+					? lines.map(line => row(line))
+					: [hint("Nothing has run yet.")],
+			}
+		})
+	})
 
 	control("home_connection_remove", async ({ person, value }) => {
 		const [kind, name] = value.split("|") as [string, string]
