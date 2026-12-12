@@ -629,7 +629,8 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   shared skills in for each agent (by `index.json`'s paths) under names still free: personal,
   built-in and team skills take priority by default. Shared skills follow the current channel,
   then 1:1, other channels and Everyone. In Home → Skills, **Compare** shows file-level changes
-  against the accepted version. **Use shared** selects that share by ID across conversations
+  against the offered or pinned version after a live membership check. A preview leaves the
+  subscription and files alone. After acceptance, **Use shared** selects that share by ID across conversations
   until **Use default again**, unsubscribe or revoke. The original files stay untouched.
   Auto-sync notices and Home report additions, changes and removals without showing file contents.
   A shadowed skill stays reachable by its path and is flagged on the Home tab
@@ -677,7 +678,7 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   `runtime/share`) can't be shared, since they'd change how the agent runs rather than give it a
   credential. The wrappers' export loops skip any assignment the shell refuses (a read-only name)
   instead of aborting the launch. Recipients get the file
-  read-only at `/opt/laddu/shared/keys/<share>/NAME`, one folder per share
+  read-only at `/opt/laddu/shared/keys/<share>/<version>/NAME`, one folder per share
   (`everyone-<publisher>`, `channel-<id>-<publisher>`, `person-<publisher>`), so a `#team` key and
   an Everyone key of the same name never share a path. Never inside a skill; their own
   `~/.laddu/keys/NAME` is never touched. Each wrapper runs `share key-env` for every turn: it
@@ -688,6 +689,9 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   fallback. `share choose-key NAME` sends a private picker for the active subscriptions. The
   selected share ID is saved for that user, workspace, channel or DM and key name. A choice
   expires with the share or subscription. The picker rechecks membership and versions on click.
+  Each resumed request carries only its chosen name, share ID and version through every subturn.
+  The wrapper refuses a missing or changed version even if another thread chooses a different
+  default before this one runs. A recipient can reset the preference with one remaining key.
   `connections key list` shows each key's source, purpose and active selection. Stopping a share removes it from every container at once, stops every running
   turn that could read it, whatever started it (a message, a scheduled task, an automation:
   `runTurn` tracks each turn with the shares laid out in its folder while it runs, `trackTurn` and

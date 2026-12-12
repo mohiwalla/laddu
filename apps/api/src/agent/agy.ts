@@ -81,16 +81,33 @@ const models = new Map<string, { list: Promise<ModelOption[]>; at: number }>()
 const resolvedModels = new Map<string, ModelOption[]>()
 
 /** Checks quickly inside the container whether an OAuth token or GEMINI_API_KEY is stored. */
-async function storedCredentials(container: string): Promise<{
+async function storedCredentials(
+	container: string,
+	signal?: AbortSignal,
+): Promise<{
 	oauth: boolean
 	key: boolean
 	email: string | null
 }> {
-	const out =
-		await Bun.$`docker exec ${container} sh -c ${'oauth=0; [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && oauth=1; key=0; [ -s "$HOME/.laddu/keys/GEMINI_API_KEY" ] && key=1; email=""; if [ -f "$HOME/.gemini/google_accounts.json" ]; then email="$(jq -r ".active // empty" "$HOME/.gemini/google_accounts.json" 2>/dev/null || true)"; fi; printf "%s %s %s\n" "$oauth" "$key" "$email"'}`
-			.quiet()
-			.nothrow()
-			.text()
+	const proc = Bun.spawn(
+		[
+			"docker",
+			"exec",
+			container,
+			"sh",
+			"-c",
+			'oauth=0; [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && oauth=1; key=0; [ -s "$HOME/.laddu/keys/GEMINI_API_KEY" ] && key=1; email=""; if [ -f "$HOME/.gemini/google_accounts.json" ]; then email="$(jq -r ".active // empty" "$HOME/.gemini/google_accounts.json" 2>/dev/null || true)"; fi; printf "%s %s %s\n" "$oauth" "$key" "$email"',
+		],
+		{
+			stdout: "pipe",
+			stderr: "ignore",
+			signal: signal ?? AbortSignal.timeout(20_000),
+		},
+	)
+	const [out] = await Promise.all([
+		new Response(proc.stdout).text(),
+		proc.exited,
+	])
 	const [oauth, hasKey, ...rest] = out.trim().split(" ")
 	const email = rest.join(" ").trim() || null
 	return { oauth: oauth === "1", key: hasKey === "1", email }
@@ -100,21 +117,26 @@ async function storedCredentials(container: string): Promise<{
 export function agyAccount(
 	config: BotConfig,
 	user: TurnUser,
+	signal?: AbortSignal,
 ): Promise<AgyAccount | null> {
 	const cached = accounts.get(key(user))
-	if (cached && Date.now() - cached.at < ACCOUNT_MS) return cached.account
+	if (!signal && cached && Date.now() - cached.at < ACCOUNT_MS)
+		return cached.account
 	const account = (async (): Promise<AgyAccount | null> => {
 		const container = await ensureContainer(
 			config,
 			user.teamId,
 			user.userId,
 		)
-		const stored = await storedCredentials(container)
+		signal?.throwIfAborted()
+		const stored = await storedCredentials(container, signal)
+		signal?.throwIfAborted()
 		if (!stored.oauth && !stored.key) return null
 		if (stored.oauth) {
 			const turnId = `ask-${crypto.randomUUID().slice(0, 8)}`
 			try {
 				const session = await probeAcpSession({
+					signal,
 					command: [AGY_DOCKER_WRAPPER, ...ACP_ARGS],
 					env: childEnv({
 						LADDU_CONTAINER: container,
@@ -139,6 +161,8 @@ export function agyAccount(
 		}
 		return stored.key ? { method: "key", email: null } : null
 	})()
+	// A retry probe is cancellable and must not affect another caller's cached account.
+	if (signal) return account
 	accounts.set(key(user), { account, at: Date.now() })
 	account.catch(() => accounts.delete(key(user)))
 	return account

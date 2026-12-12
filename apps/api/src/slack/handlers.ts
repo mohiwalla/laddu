@@ -379,6 +379,7 @@ async function handle(
 	// laddu is already working on something of theirs here: this message goes into that turn.
 	if (
 		!retry &&
+		!trigger.keyChoice &&
 		steering.has(key) &&
 		(await steerInto(client, config, botUserId, trigger, key))
 	) {
@@ -421,7 +422,15 @@ async function handle(
 		try {
 			if (retry && !isCurrentRetryRequest(retryRequest))
 				return await retry.explain(staleRetry)
-			if (retry && !(await engineAvailable(config, user, retry.engine)))
+			if (
+				retry &&
+				!(await engineAvailable(
+					config,
+					user,
+					retry.engine,
+					agent.signal,
+				))
+			)
 				return await retry.explain(
 					"That engine is unavailable. Send a new message to try again.",
 				)
@@ -559,19 +568,20 @@ async function handle(
 				seen: newerTs(session?.lastSeenTs, trigger.ts),
 				lines: [],
 			}
-			const onSteerable = retry
-				? undefined
-				: (steer: Steer | null) => {
-						if (steer)
-							steering.set(key, {
-								steer,
-								steered,
-								promote,
-								isQuiet: () => quiet,
-							})
-						else if (steering.get(key)?.steered === steered)
-							steering.delete(key)
-					}
+			const onSteerable =
+				retry || trigger.keyChoice
+					? undefined
+					: (steer: Steer | null) => {
+							if (steer)
+								steering.set(key, {
+									steer,
+									steered,
+									promote,
+									isQuiet: () => quiet,
+								})
+							else if (steering.get(key)?.steered === steered)
+								steering.delete(key)
+						}
 			const timezone = await userTimezone(client, trigger.userId)
 			let result: TurnResult
 			for (let attempt = 1; ; attempt++) {
@@ -608,6 +618,9 @@ async function handle(
 							channel: trigger.channel,
 							threadTs,
 							timezone,
+							...(trigger.keyChoice
+								? { keyChoice: trigger.keyChoice }
+								: {}),
 						},
 						onStep,
 						onTodos: todos => reply!.todos(todos),
@@ -708,6 +721,9 @@ async function handle(
 								channel: trigger.channel,
 								threadTs,
 								timezone,
+								...(trigger.keyChoice
+									? { keyChoice: trigger.keyChoice }
+									: {}),
 							},
 							onStep,
 							onTodos: todos => reply!.todos(todos),
@@ -978,6 +994,7 @@ async function handle(
 					agentName,
 					failure.message,
 					sourceVersion,
+					agent.signal,
 				).catch(failed =>
 					console.warn(
 						`[${key}] couldn't offer an engine retry`,
@@ -1150,6 +1167,7 @@ export function registerHandlers(
 	const answer = (
 		question: Parameters<Parameters<typeof registerQuestions>[1]>[0] & {
 			answerId?: string
+			keyChoice?: Trigger["keyChoice"]
 		},
 		request: string,
 	) =>
@@ -1162,6 +1180,7 @@ export function registerHandlers(
 			isDm: question.channel.startsWith("D"),
 			via: "answer",
 			request,
+			...(question.keyChoice ? { keyChoice: question.keyChoice } : {}),
 			...(question.answerId ? { answerId: question.answerId } : {}),
 		})
 	registerQuestions(app, answer)

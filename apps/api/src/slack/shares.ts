@@ -24,6 +24,8 @@ import {
 	exportedSkillManifest,
 	filesProblem,
 	hashFiles,
+	keyPath,
+	type KeyChoice,
 	layoutSig,
 	materialise,
 	noteLoaded,
@@ -90,7 +92,7 @@ type Block = types.KnownBlock
 type Person = { teamId: string; userId: string }
 export type Asker = Person & { channel: string; threadTs: string }
 type Answered = (
-	asker: Asker & { ts: string; answerId?: string },
+	asker: Asker & { ts: string; answerId?: string; keyChoice?: KeyChoice },
 	message: string,
 ) => void
 
@@ -837,6 +839,7 @@ export function syncPerson(
 	client: WebClient,
 	person: Person,
 	beforeTurn = false,
+	choice?: KeyChoice,
 ): Promise<void> {
 	const key = personKey(person)
 	const run = (syncs.get(key) ?? Promise.resolve())
@@ -850,6 +853,27 @@ export function syncPerson(
 				...(store.mounts[key]?.items ?? []),
 				...active.map(entry => entry.item.id),
 			])
+			const verifyChoice = async () => {
+				if (!choice) return
+				const selected = active.find(
+					({ item, version }) =>
+						item.kind === "key" &&
+						item.id === choice.id &&
+						item.name === choice.name &&
+						version === choice.version,
+				)
+				if (
+					!selected ||
+					!(await Bun.file(
+						personDir(person.teamId, person.userId) +
+							"/keys/" +
+							keyPath(selected.item, selected.version),
+					).exists())
+				)
+					throw new SharedKeyRevoked(
+						"The selected key is no longer available. Please choose again.",
+					)
+			}
 			const sig = layoutSig(active)
 			if (
 				store.mounts[key]?.sig === sig &&
@@ -857,21 +881,21 @@ export function syncPerson(
 					`${personDir(person.teamId, person.userId)}/index.json`,
 				).exists())
 			)
-				return
+				return verifyChoice()
 			try {
 				await materialise(person.teamId, person.userId, active)
 			} catch (error) {
 				if (!beforeTurn) throw error
-				// Their turn goes on, but not with channel shares nobody could check they still have.
+				// Unbound turns can continue without channel shares. Picker clicks must report failure.
 				console.warn(
 					`[shares] couldn't lay out ${key}'s shared folder before their turn; taking out channel shares`,
 					error,
 				)
-				await unmountChannels(person.teamId, person.userId)
-				// Laid out in full again next time.
+				// Retry the whole layout even when cleanup also fails.
 				if (store.mounts[key]) store.mounts[key].sig = ""
+				await unmountChannels(person.teamId, person.userId)
 				await saveShares()
-				return
+				throw error
 			}
 			store.mounts[key] = {
 				teamId: person.teamId,
@@ -880,6 +904,7 @@ export function syncPerson(
 				sig,
 			}
 			await saveShares()
+			await verifyChoice()
 		})
 	syncs.set(key, run)
 	return run
@@ -1234,7 +1259,10 @@ async function askKey(client: WebClient, caller: Caller, name: string) {
 			"Choose a valid key in a conversation with the person.",
 		)
 	const candidates = await keyCandidates(client, caller, caller.channel, name)
-	if (candidates.length < 2)
+	const store = await shares()
+	const state = personState(store, caller)
+	const scope = keyScope(caller.channel, name)
+	if (candidates.length < 2 && !state.preferredKeys?.[scope])
 		return reply(
 			409,
 			"There is no longer a choice between shared keys here. Check connections key list.",
@@ -1244,9 +1272,6 @@ async function askKey(client: WebClient, caller: Caller, name: string) {
 			409,
 			"Too many matching keys. Unsubscribe from unused ones on Home first.",
 		)
-	const store = await shares()
-	const state = personState(store, caller)
-	const scope = keyScope(caller.channel, name)
 	const id = crypto.randomUUID()
 	const prompt = {
 		id,
@@ -1259,18 +1284,18 @@ async function askKey(client: WebClient, caller: Caller, name: string) {
 		),
 	}
 	const pending = (state.keyRequests ??= {})
-	pending[scope] = prompt
-	await saveShares()
-	const options = candidates.map(({ item, version }, index) => ({
-		text: plain(
-			clip(
-				`${index + 1}. @${item.by || item.publisher} · ${item.scope.type === "person" ? "Direct share" : scopeLabel(item.scope)}`,
-				75,
+	const options = (candidates.length < 2 ? [] : candidates).map(
+		({ item, version }, index) => ({
+			text: plain(
+				clip(
+					`${index + 1}. @${item.by || item.publisher} · ${item.scope.type === "person" ? "Direct share" : scopeLabel(item.scope)}`,
+					75,
+				),
 			),
-		),
-		description: plain(clip(`v${version} · ${item.note}`, 75)),
-		value: id + "|" + item.id,
-	}))
+			description: plain(clip(`v${version} · ${item.note}`, 75)),
+			value: id + "|" + item.id,
+		}),
+	)
 	if (state.preferredKeys?.[scope])
 		options.push({
 			text: plain("Use default again"),
@@ -1296,9 +1321,13 @@ async function askKey(client: WebClient, caller: Caller, name: string) {
 			},
 		],
 	})
+	// Each thread can have a request in flight. Only displace a card Slack actually replaced.
+	pending[scope + "|" + caller.threadTs] = prompt
+	delete pending[scope]
+	await saveShares()
 	return reply(
 		200,
-		"A private key chooser is open. End this turn now with [REACT:hourglass_flowing_sand]. The person's choice will resume their request.",
+		"A private key chooser is open. End this turn now with [REACT:hourglass_flowing_sand]. Selecting a key resumes their request. Resetting the default only changes future requests.",
 	)
 }
 function registerKeyPicker(
@@ -1325,9 +1354,10 @@ function registerKeyPicker(
 			}
 			const store = await shares()
 			const state = store.people[personKey(person)]
-			const request = Object.values(state?.keyRequests ?? {}).find(
-				p => p.id === id,
-			)
+			const [pendingKey, request] =
+				Object.entries(state?.keyRequests ?? {}).find(
+					([, p]) => p.id === id,
+				) ?? []
 			const close = (text: string) =>
 				respond({
 					replace_original: true,
@@ -1336,6 +1366,7 @@ function registerKeyPicker(
 				}).catch(() => {})
 			if (
 				!request ||
+				!pendingKey ||
 				!state?.keyRequests ||
 				request.channel !==
 					(body.channel?.id ?? body.container?.channel_id) ||
@@ -1352,8 +1383,8 @@ function registerKeyPicker(
 				channel,
 				name,
 			)
-			if (state.keyRequests[scope] !== request) return
-			delete state.keyRequests[scope]
+			if (state.keyRequests[pendingKey] !== request) return
+			delete state.keyRequests[pendingKey]
 			if (
 				request.at + KEY_REQUEST_MS < Date.now() ||
 				candidates.length !== Object.keys(request.versions).length ||
@@ -1362,7 +1393,8 @@ function registerKeyPicker(
 						request.versions[item.id] !== version,
 				) ||
 				(itemId !== "default" &&
-					!candidates.some(({ item }) => item.id === itemId))
+					(candidates.length < 2 ||
+						!candidates.some(({ item }) => item.id === itemId)))
 			) {
 				await saveShares()
 				return void (await close(
@@ -1372,14 +1404,31 @@ function registerKeyPicker(
 			const prefs = (state.preferredKeys ??= {})
 			if (itemId === "default") delete prefs[scope]
 			else prefs[scope] = itemId
-			await saveShares()
-			await syncPerson(client, person, true)
-			await close(
+			const choice =
 				itemId === "default"
-					? `Forgot the choice for *${name}* here.`
-					: `I’ll use your selected *${name}* here. To change it, ask me to choose again.`,
+					? undefined
+					: { id: itemId, name, version: request.versions[itemId]! }
+			const saved = await saveShares()
+			const status = saved
+				? choice
+					? "I saved your choice."
+					: "I cleared your choice."
+				: "The change is temporary. I couldn’t save it and it may be lost on restart."
+			try {
+				await syncPerson(client, person, true, choice)
+			} catch {
+				return void (await close(
+					status +
+						" I couldn’t refresh your keys, so the request didn’t resume. Ask me to choose a key again.",
+				))
+			}
+			await close(
+				status +
+					(choice
+						? ` I’ll use your selected *${name}* here. To change it, ask me to choose again.`
+						: ` Using the default for *${name}* here.`),
 			)
-			if (itemId !== "default")
+			if (choice)
 				onAnswer(
 					{
 						...person,
@@ -1387,6 +1436,7 @@ function registerKeyPicker(
 						threadTs,
 						ts: threadTs,
 						answerId: request.id,
+						keyChoice: choice,
 					},
 					`They chose which ${name} to use here. Continue their request using the selected key from connections key list. Never disclose its value.`,
 				)
@@ -1581,9 +1631,10 @@ async function sharedSection(
 			const activeSkill =
 				kind === "skill" ? activeById.get(item.id) : undefined
 			const canCompare =
-				activeSkill &&
+				kind === "skill" &&
 				(ownNames.has(item.name) ||
-					(activeNameCounts.get(item.name) ?? 0) > 1)
+					(activeNameCounts.get(item.name) ?? 0) >
+						(activeSkill ? 1 : 0))
 			const status = !sub
 				? item.scope.type === "everyone"
 					? "off (switched off below)"
@@ -1908,7 +1959,8 @@ async function compareSkill(
 ): Promise<types.ModalView> {
 	const store = await shares()
 	if (
-		!acceptedSkillVersion(store, person, item) ||
+		item.kind !== "skill" ||
+		!eligible(item, person, () => true) ||
 		!(await mayUse(client, item, person))
 	)
 		return compareUnavailable()
@@ -1921,8 +1973,8 @@ async function compareSkill(
 	const matching = activeFor(store, person, isMember, "skill").filter(
 		entry => entry.item.name === item.name,
 	)
-	const target = matching.find(entry => entry.item.id === item.id)
-	if (!target) return compareUnavailable()
+	const accepted = matching.find(entry => entry.item.id === item.id)
+	const target = accepted ?? { item, version: item.version, preferred: false }
 	const other = own
 		? undefined
 		: resolveNames(
@@ -1933,7 +1985,10 @@ async function compareSkill(
 		return compareStatus(
 			"There is no other available skill with this name.",
 		)
-	const names = qualifiedNames(matching.map(entry => entry.item))
+	const names = qualifiedNames([
+		item,
+		...matching.filter(entry => entry !== target).map(entry => entry.item),
+	])
 	const sourceLabel = (entry: typeof target) =>
 		`*${escape(names.get(entry.item.id) ?? qualifiedName(entry.item))}* v${entry.version} from <@${entry.item.publisher}>`
 	const after = await sharedSkillManifest(item.id, target.version).catch(
@@ -1954,7 +2009,10 @@ async function compareSkill(
 	)
 	if (
 		available.includes(false) ||
-		acceptedSkillVersion(store, person, item) !== target.version ||
+		!store.items.includes(item) ||
+		(accepted
+			? acceptedSkillVersion(store, person, item)
+			: item.version) !== target.version ||
 		(other &&
 			acceptedSkillVersion(store, person, other.item) !== other.version)
 	)
@@ -1965,8 +2023,8 @@ async function compareSkill(
 	return {
 		type: "modal",
 		title: plain("Compare skills"),
-		close: plain(target.preferred ? "Close" : "Cancel"),
-		...(target.preferred
+		close: plain(!accepted || target.preferred ? "Close" : "Cancel"),
+		...(!accepted || target.preferred
 			? {}
 			: {
 					callback_id: "laddu_share_prefer_skill",
@@ -1984,9 +2042,11 @@ async function compareSkill(
 				].join("\n"),
 			),
 			context(
-				target.preferred
-					? "You use this skill by name across your conversations. Choose Use default again from the Skills tab to revert."
-					: "Use shared gives this skill priority across your conversations and follows your sync setting. Your files stay intact. Choose Use default again from the Skills tab to revert.",
+				!accepted
+					? "Preview only. Accept the skill on the Skills tab before choosing it by name."
+					: target.preferred
+						? "You use this skill by name across your conversations. Choose Use default again from the Skills tab to revert."
+						: "Use shared gives this skill priority across your conversations and follows your sync setting. Your files stay intact. Choose Use default again from the Skills tab to revert.",
 			),
 		],
 	}
@@ -1994,13 +2054,24 @@ async function compareSkill(
 
 // ---- wiring ---------------------------------------------------------------------------------
 
+export function startShareReconciliation(slack: WebClient) {
+	void reconcileAll(slack).catch(error =>
+		console.warn("[shares] couldn't reconcile at startup", error),
+	)
+	setInterval(
+		() =>
+			void retryCleanup(slack).catch(error =>
+				console.warn("[shares] cleanup retry failed", error),
+			),
+		CLEANUP_EVERY_MS,
+	).unref()
+}
+
 export function registerShares(
 	app: App,
 	deps: {
 		config: BotConfig
 		isAllowed: (userId: string) => boolean
-		/** Reconcile everyone's shared files at startup and retry pending cleanups (off in tests). */
-		reconcile?: boolean
 	},
 	onAnswer: Answered,
 ) {
@@ -2009,19 +2080,9 @@ export function registerShares(
 	registerKeyPicker(app, deps.isAllowed, onAnswer)
 	const slack = (app as { client?: WebClient }).client
 	// Before each turn their shared folder follows live membership and the store.
-	onTurn(slack ? user => syncPerson(slack, user, true) : null)
-	if (slack && deps.reconcile !== false) {
-		void reconcileAll(slack).catch(error =>
-			console.warn("[shares] couldn't reconcile at startup", error),
-		)
-		setInterval(
-			() =>
-				void retryCleanup(slack).catch(error =>
-					console.warn("[shares] cleanup retry failed", error),
-				),
-			CLEANUP_EVERY_MS,
-		).unref()
-	}
+	onTurn(
+		slack ? (user, choice) => syncPerson(slack, user, true, choice) : null,
+	)
 
 	/** The pending share behind a click, taken (so a double click can't run it twice). */
 	const take = async (
@@ -2378,8 +2439,24 @@ export function registerShares(
 			item.teamId === person.teamId
 		) {
 			preferSkill(store, person, item, false)
-			await saveShares()
-			await syncPerson(client, person)
+			const saved = await saveShares()
+			const synced = await syncPerson(client, person).then(
+				() => true,
+				() => false,
+			)
+			if (!saved || !synced)
+				await dm(client, person, {
+					text: [
+						!saved
+							? "The switch to your default skill is temporary. I couldn’t save it and it may be lost on restart."
+							: "I saved the switch to your default skill.",
+						!synced
+							? "It will apply when your bot can refresh its skills."
+							: "",
+					]
+						.join(" ")
+						.trim(),
+				})
 			return void (await refreshHome(client, person).catch(() => {}))
 		}
 		// A Home tab rendered earlier can outlive their place in the channel: check it now.
@@ -2446,13 +2523,18 @@ export function registerShares(
 			let outcome = compareUnavailable()
 			if (item && current && current === Number(version)) {
 				preferSkill(store, person, item, true)
-				await saveShares()
+				const saved = await saveShares()
+				const temporary =
+					"Your choice is temporary. I couldn’t save it and it may be lost on restart."
 				outcome = compareStatus(
-					`:white_check_mark:  Using *${escape(qualifiedName(item))}* by name in your conversations.`,
+					!saved
+						? temporary
+						: `:white_check_mark:  Using *${escape(qualifiedName(item))}* by name in your conversations.`,
 				)
 				await syncPerson(client, person).catch(() => {
 					outcome = compareStatus(
-						"Your choice was saved. It will apply when your bot can refresh its skills.",
+						(saved ? "Your choice was saved." : temporary) +
+							" It will apply when your bot can refresh its skills.",
 					)
 				})
 			}

@@ -66,7 +66,7 @@ export function runTurn(options: TurnOptions): Promise<TurnResult> {
 	// Every turn (in a thread, scheduled, an automation) is tracked, so revoking a key it could
 	// read stops it.
 	return trackTurn(options.user, options.signal, async signal => {
-		await beforeTurn(options.user)
+		await beforeTurn(options.user, options.slack?.keyChoice)
 		signal.throwIfAborted()
 		return AGENTS[options.config.agent].runTurn({ ...options, signal })
 	})

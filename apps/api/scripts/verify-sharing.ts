@@ -114,6 +114,20 @@ try {
 		(await codexSkills()).join() === "Personal",
 		"Codex defaults to the personal skill",
 	)
+	for (const dir of ["skills", "skills.local"]) {
+		await Bun.write(
+			root + "/persona/" + dir + "/example/SKILL.md",
+			skill(dir === "skills" ? "Built-in" : "Team"),
+			{ createPath: true },
+		)
+	}
+	const originals = await codexSkills()
+	check(
+		["Personal", "Built-in", "Team"].every(name =>
+			originals.includes(name),
+		),
+		"Codex sees collisions in all three skill roots",
+	)
 	await index(true)
 	check(
 		(await codexSkills()).join() === "Shared",
@@ -148,6 +162,11 @@ try {
 	)
 	await index(false)
 	check(
+		(await codexSkills()).sort().join() === originals.sort().join(),
+		"Use default restores built-in and team skills",
+	)
+	await Bun.$`rm -rf ${root + "/persona/skills"} ${root + "/persona/skills.local"}`.quiet()
+	check(
 		(await codexSkills()).join() === "Personal",
 		"Use default restores the personal skill",
 	)
@@ -156,6 +175,29 @@ try {
 			skill("Personal"),
 		"all four wrappers left the personal file intact",
 	)
+	await Bun.$`docker exec ${container} bash -c ${'mkdir -p "$HOME/.laddu/keys" && echo personal > "$HOME/.laddu/keys/QA_KEY"'}`.quiet()
+	for (const engine of ["codex", "claude", "agy", "opencode"]) {
+		const result =
+			await Bun.$`timeout 10 ${wrapper(engine)} --version < /dev/null`
+				.env({
+					...env,
+					LADDU_KEY_CHOICE: JSON.stringify({
+						name: "QA_KEY",
+						id: "revoked",
+						version: 1,
+					}),
+				})
+				.quiet()
+				.nothrow()
+		check(
+			result.exitCode === 1 &&
+				result.stderr
+					.toString()
+					.includes("selected shared key is unavailable"),
+			engine +
+				" refuses a revoked selection even with a personal fallback",
+		)
+	}
 } finally {
 	await Bun.$`docker rm -f ${container}`.quiet().nothrow()
 	await Bun.$`rm -rf ${root}`.quiet()

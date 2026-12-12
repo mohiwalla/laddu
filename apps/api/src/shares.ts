@@ -472,6 +472,7 @@ export function publish(
 		if (changed) bump(store, existing)
 		Object.assign(existing, {
 			...draft,
+			skillChanges: changed ? draft.skillChanges : existing.skillChanges,
 			// A note says what it's for; an update without one keeps it.
 			note: draft.note || existing.note,
 			...(changed
@@ -766,13 +767,17 @@ export async function shares(): Promise<Store> {
 	return loading
 }
 
-export function saveShares(): Promise<void> {
+export function saveShares(): Promise<boolean> {
 	const store = cache
-	if (!store) return Promise.resolve()
+	if (!store) return Promise.resolve(false)
 	prune(store)
 	const next = writeChain
 		.then(() => writeJsonPrivate(file(), store))
-		.catch(error => console.warn("[shares] couldn't save", error))
+		.then(() => true)
+		.catch(error => {
+			console.warn("[shares] couldn't save", error)
+			return false
+		})
 	writeChain = next
 	return next
 }

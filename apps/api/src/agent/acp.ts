@@ -377,8 +377,13 @@ export async function runAcpTurn(
  * without running a prompt. Throws AuthRequiredError if the agent refuses the session for auth.
  */
 export async function probeAcpSession(
-	agent: Pick<AcpProcess, "command" | "env" | "cwd" | "authMethod" | "stop">,
+	agent: Pick<
+		AcpProcess,
+		"command" | "env" | "cwd" | "authMethod" | "stop"
+	> & { signal?: AbortSignal },
 ): Promise<AcpSessionInfo> {
+	const signal = agent.signal ?? AbortSignal.timeout(30_000)
+	signal.throwIfAborted()
 	const proc = Bun.spawn(agent.command, {
 		env: agent.env,
 		stdin: "pipe",
@@ -417,6 +422,8 @@ export async function probeAcpSession(
 			),
 		)
 	const call = <T>(request: Promise<T>) => Promise.race([request, exited])
+	const cancel = () => proc.kill()
+	signal.addEventListener("abort", cancel, { once: true })
 	const peer = connection.agent
 	try {
 		const init = await call(
@@ -455,6 +462,7 @@ export async function probeAcpSession(
 			images: init.agentCapabilities?.promptCapabilities?.image === true,
 		}
 	} finally {
+		signal.removeEventListener("abort", cancel)
 		connection.close()
 		proc.kill()
 		await agent.stop().catch(() => {})

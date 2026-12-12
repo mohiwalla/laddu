@@ -11,6 +11,7 @@ import {
 	makeDirInContainer,
 	writeIntoContainer,
 } from "./containers"
+import type { KeyChoice } from "./shared"
 import type { Step, Todos } from "./steps"
 
 /** The Slack user a turn runs for; picks their container. */
@@ -78,6 +79,7 @@ export type TurnOptions = {
 		threadTs: string
 		timezone: string
 		scheduled?: boolean
+		keyChoice?: KeyChoice
 	}
 	onStep?: (step: Step) => void
 	/** The agent's to-do list, each time it changes. */
@@ -114,6 +116,9 @@ export function turnEnv(
 						scheduled: slack.scheduled ?? false,
 					}),
 					LADDU_TIMEZONE: slack.timezone,
+					...(slack.keyChoice
+						? { LADDU_KEY_CHOICE: JSON.stringify(slack.keyChoice) }
+						: {}),
 					...(api ? { LADDU_API: api } : {}),
 				}
 			: {}),

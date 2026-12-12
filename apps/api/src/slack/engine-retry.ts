@@ -16,10 +16,12 @@ type Engine = keyof typeof ACCOUNT_NAMES
 type Person = Pick<Trigger, "teamId" | "userId">
 
 const connected = {
-	codex: (config: BotConfig, person: Person) => codexAccount(config, person),
-	claude: (config: BotConfig, person: Person) =>
-		claudeAccount(config, person),
-	agy: (config: BotConfig, person: Person) => agyAccount(config, person),
+	codex: (config: BotConfig, person: Person, signal: AbortSignal) =>
+		codexAccount(config, person, signal),
+	claude: (config: BotConfig, person: Person, signal: AbortSignal) =>
+		claudeAccount(config, person, signal),
+	agy: (config: BotConfig, person: Person, signal: AbortSignal) =>
+		agyAccount(config, person, signal),
 }
 const ENGINES: Engine[] = ["codex", "claude", "agy"]
 const TTL_MS = 15 * 60_000
@@ -27,6 +29,7 @@ const TTL_MS = 15 * 60_000
 type Request = {
 	key: string
 	trigger: Trigger
+	claimed?: boolean
 	offer?: {
 		id: string
 		engines: Engine[]
@@ -68,7 +71,7 @@ export const isCurrentRetryRequest = (request: Request) =>
 	latest.get(request.key) === request
 
 export function finishEngineRetryRequest(request: Request) {
-	if (isCurrentRetryRequest(request) && !request.offer)
+	if (isCurrentRetryRequest(request) && !request.offer && !request.claimed)
 		latest.delete(request.key)
 }
 
@@ -76,11 +79,23 @@ export async function engineAvailable(
 	config: BotConfig,
 	person: Person,
 	engine: Engine,
+	stop: AbortSignal,
 ): Promise<boolean> {
-	return (
-		!usagePause(person, engine) &&
-		Boolean(await connected[engine](config, person).catch(() => null))
-	)
+	if (stop.aborted || usagePause(person, engine)) return false
+	const signal = AbortSignal.any([stop, AbortSignal.timeout(4000)])
+	const aborted = Promise.withResolvers<boolean>()
+	const cancel = () => aborted.resolve(false)
+	signal.addEventListener("abort", cancel, { once: true })
+	try {
+		return await Promise.race([
+			connected[engine](config, person, signal).then(Boolean),
+			aborted.promise,
+		])
+	} catch {
+		return false
+	} finally {
+		signal.removeEventListener("abort", cancel)
+	}
 }
 
 /** Private to the requester, in the conversation where the original message was handled. */
@@ -91,6 +106,7 @@ export async function offerEngineRetry(
 	failedEngine: BotConfig["agent"],
 	failureMessage: string,
 	sourceVersion: string,
+	signal: AbortSignal,
 ) {
 	if (!isCurrentRetryRequest(request) || failedEngine === "opencode") return
 	const { trigger } = request
@@ -98,13 +114,14 @@ export async function offerEngineRetry(
 		await Promise.all(
 			ENGINES.filter(engine => engine !== failedEngine).map(
 				async engine =>
-					(await engineAvailable(config, trigger, engine))
+					(await engineAvailable(config, trigger, engine, signal))
 						? engine
 						: null,
 			),
 		)
 	).filter(engine => engine !== null)
-	if (!engines.length || !isCurrentRetryRequest(request)) return
+	if (signal.aborted || !engines.length || !isCurrentRetryRequest(request))
+		return
 	const id = crypto.randomUUID()
 	request.offer = {
 		id,
@@ -169,7 +186,8 @@ export function registerEngineRetry(
 					!offer.engines.includes(engine)
 				)
 					return
-				// Consume before awaiting anything, including the account recheck.
+				// The original handler may still be finishing while this retry queues.
+				request.claimed = true
 				request.offer = undefined
 				const replace = async (text: string) => {
 					await respond({
@@ -192,6 +210,7 @@ export function registerEngineRetry(
 						},
 					})
 				} finally {
+					request.claimed = false
 					finishEngineRetryRequest(request)
 				}
 			},

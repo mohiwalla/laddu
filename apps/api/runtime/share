@@ -21,7 +21,7 @@ named <from>/<name> (<from>: everyone, a channel's name, or @person; plus (@publ
 people shared the same name there). Their own skills win unless they chose Use shared on Home: the shared one is
 still there, at the path `share list` gives.
 
-Keys shared with them: /opt/laddu/shared/keys/<share>/NAME (one folder per share), listed with
+Keys shared with them: /opt/laddu/shared/keys/<share>/<version>/NAME (one folder per share), listed with
 where each is from by `connections key list`. Reserved names (PATH, HOME, LD_*, LADDU_*, …) can't
 be shared as keys.
 
@@ -73,13 +73,17 @@ def current_channel():
     return parts[2] if len(parts) == 7 else ""
 
 
-def own_skill_names():
+def own_skill_roots():
     notes = Path("/opt/laddu/persona-local")
     if not notes.is_dir():
         notes = Path("/opt/laddu/persona")
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    return Path("/opt/laddu/persona/skills"), notes / "skills.local", home / "skills"
+
+
+def own_skill_names():
     names = set()
-    for folder in (Path("/opt/laddu/persona/skills"), notes / "skills.local", home / "skills"):
+    for folder in own_skill_roots():
         if folder.is_dir():
             names |= {entry.name for entry in folder.iterdir() if (entry / "SKILL.md").is_file()}
     return names
@@ -124,11 +128,11 @@ def link_skills(dest, flat, codex=False):
             if link.exists() or link.is_symlink():
                 continue
             if codex:
-                # Codex scans CODEX_HOME as well as ~/.agents/skills. Disable the
-                # original in the generated config for this run, leaving it editable.
-                personal = Path(os.environ["CODEX_HOME"]) / "skills" / name / "SKILL.md"
-                if personal.is_file():
-                    print("\n[[skills.config]]\npath = " + json.dumps(str(personal)) + "\nenabled = false")
+                # Disable only the originals in this run. The shared SKILL.md stays enabled.
+                for folder in own_skill_roots():
+                    original = folder / name / "SKILL.md"
+                    if original.is_file() and original.resolve() != (source / "SKILL.md").resolve():
+                        print("\n[[skills.config]]\npath = " + json.dumps(str(original.resolve())) + "\nenabled = false")
         elif name in taken:
             continue
         taken.add(name)
@@ -176,6 +180,19 @@ def key_env():
         name, path = item.get("name", ""), item.get("path", "")
         if item.get("kind") == "key" and exportable(name) and "=" not in path and Path(path).is_file():
             by_name.setdefault(name, []).append(item)
+    # A later click in another thread may already have changed the saved preference.
+    # Check the exact accepted version and fail the wrapper before it starts an agent.
+    binding = os.environ.get("LADDU_KEY_CHOICE")
+    if binding:
+        choice = json.loads(binding)
+        name = choice["name"]
+        items = by_name.pop(name, [])
+        local = [item for item in items if item.get("channel") == channel]
+        matches = [item for item in (local or items)
+                   if item.get("id") == choice["id"] and item.get("version") == choice["version"]]
+        if not channel or len(matches) != 1:
+            sys.exit("The selected shared key is unavailable. Choose again.")
+        print(f"{name}={matches[0]['path']}")
     for name, items in sorted(by_name.items()):
         here = [item for item in items if item.get("channel") and item["channel"] == channel]
         selected = [item for item in (here or items) if channel and channel in item.get("preferredIn", [])]

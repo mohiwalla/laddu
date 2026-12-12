@@ -100,13 +100,14 @@ function setup(options: { tookStep?: boolean; externalAction?: boolean } = {}) {
 	})
 	const saveSession = spyOn(sessions, "saveSession").mockResolvedValue()
 	const markStarted = spyOn(inflight, "markStarted").mockResolvedValue()
+	const alternative = spyOn(agy, "agyAccount").mockResolvedValue(null)
 	const spies = [
 		connected,
 		getSession,
 		saveSession,
 		markStarted,
 		spyOn(account, "codexAccount").mockResolvedValue(null),
-		spyOn(agy, "agyAccount").mockResolvedValue(null),
+		alternative,
 		spyOn(agents.AGENTS.claude, "listModels").mockResolvedValue([]),
 		spyOn(inflight, "markRunning").mockResolvedValue(),
 		spyOn(inflight, "recordedNoActions").mockResolvedValue(
@@ -201,6 +202,7 @@ function setup(options: { tookStep?: boolean; externalAction?: boolean } = {}) {
 		click,
 		seen,
 		connected,
+		alternative,
 		postEphemeral,
 		postMessage,
 		saveSession,
@@ -314,5 +316,80 @@ test.each([
 		expect(fixture.seen.every(turn => turn.engine === "codex")).toBe(true)
 	} finally {
 		fixture.restore()
+	}
+})
+
+test("a retry claimed while the first handler is still posting keeps its place in the queue", async () => {
+	const f = setup()
+	try {
+		let queued: Promise<void> | undefined
+		f.postEphemeral.mockImplementationOnce(async card => {
+			queued = f.click(firstButton(card)).settled
+			await Bun.sleep(0)
+			expect(f.markStarted).toHaveBeenCalledTimes(2)
+			return { ok: true }
+		})
+		await f.mention()
+		await queued
+		expect(f.seen.map(t => t.engine)).toEqual(["codex", "claude"])
+	} finally {
+		f.restore()
+	}
+})
+
+test.each(["offer", "click"])(
+	"Stop releases the session during a hung retry account check at %s",
+	async phase => {
+		const f = setup()
+		const started = Promise.withResolvers<AbortSignal>()
+		try {
+			if (phase === "click") await f.mention()
+			f.connected.mockImplementationOnce((_config, _user, signal) => {
+				started.resolve(signal!)
+				return new Promise(() => {})
+			})
+			const running =
+				phase === "offer"
+					? f.mention()
+					: f.click(firstButton(f.postEphemeral.mock.calls[0]?.[0]))
+							.settled
+			const signal = await started.promise
+			await f.stop()
+			await running
+			expect(signal.aborted).toBe(true)
+			await f.mention(f.later)
+			expect(f.seen.map(t => t.engine)).toEqual(["codex", "codex"])
+			if (phase === "offer")
+				expect(f.postEphemeral).not.toHaveBeenCalled()
+		} finally {
+			f.restore()
+		}
+	},
+	1500,
+)
+
+test("a stalled alternative times out independently of connected engines", async () => {
+	const f = setup()
+	const deadline = spyOn(AbortSignal, "timeout").mockImplementation(() => {
+		const controller = new AbortController()
+		setTimeout(() => controller.abort(), 25)
+		return controller.signal
+	})
+	try {
+		f.connected.mockImplementationOnce(() => new Promise(() => {}))
+		f.alternative.mockResolvedValue({
+			method: "plan",
+			email: null,
+		})
+		await f.mention()
+		const actions = f.postEphemeral.mock.calls[0]?.[0].blocks.find(
+			b => b.type === "actions",
+		)
+		expect(actions?.elements?.map(b => b.action_id)).toEqual([
+			"retry_engine_agy",
+		])
+	} finally {
+		deadline.mockRestore()
+		f.restore()
 	}
 })

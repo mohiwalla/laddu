@@ -10,7 +10,7 @@
 # MCP configuration with the keys selected for this turn.
 # The process is named agy[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
 # Keys shared with them are exported as in scripts/codex-docker.sh (`share key-env`, worked out for each turn).
-exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
+exec docker exec -i -e LADDU_CALLER -e LADDU_KEY_CHOICE -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
   config="$HOME/.gemini" &&
   mkdir -p "$config/config/skills" "$config/antigravity-cli" "$CODEX_HOME/skills" "$HOME/.laddu" &&
   { cat /opt/laddu/persona/AGENTS.md
@@ -32,12 +32,14 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
       agy_keys+=(--key "$name")
     fi
   done &&
-  for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
+  shared_keys=$(/opt/laddu/runtime/bin/share key-env) &&
+  for pair in $shared_keys; do
     name="${pair%%=*}" file="${pair#*=}"
     [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
     if [ -n "$file" ] && value=$(cat "$file") && export "$name=$value" 2>/dev/null; then
       agy_keys+=(--key "$name")
     else
+      if [ -n "$file" ] && [ -n "$LADDU_KEY_CHOICE" ]; then exit 1; fi
       unset "$name" 2>/dev/null || true
     fi
   done &&

@@ -2,6 +2,7 @@
  * Turns Slack messages around a mention into a plain-text transcript for Codex.
  */
 import type { App } from "@slack/bolt"
+import type { KeyChoice } from "../agent/shared"
 import type { Session } from "../sessions"
 import { commandName, systemName } from "./system"
 import { forget, userToken } from "./user-tokens"
@@ -113,6 +114,7 @@ export type Trigger = {
 	untagged?: "alone" | "group"
 	/** For `answer`: the ID of what was answered, when several answers can come to one thread. */
 	answerId?: string
+	keyChoice?: KeyChoice
 	/**
 	 * For `command`/`shortcut`: what they typed. For `reaction`: the emoji's name. For `answer`:
 	 * their answer to a question laddu asked with `slack ask`.

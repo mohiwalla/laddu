@@ -15,6 +15,7 @@ import {
 	resumeInterrupted,
 	scheduledRunner,
 } from "./slack/handlers"
+import { startShareReconciliation } from "./slack/shares"
 import { loadKeys } from "./slack/keys"
 import { loadQuestions } from "./slack/questions"
 import { startBotApi } from "./agent/bot-api"
@@ -82,6 +83,7 @@ if (config.desktop || slackSignIn || picturesWork()) {
 if (config.desktop) startDesktopReaper(config)
 recognizeOwnMessages(auth.bot_id!, auth.user_id!)
 registerHandlers(app, config, auth.user_id!, slack)
+startShareReconciliation(app.client)
 // A previous bot process may have left Codex runs going in containers (they hold thread locks).
 await stopOrphanedRuns(auth.team_id!)
 await Promise.all([loadKeys(), loadQuestions(), loadApprovals()])

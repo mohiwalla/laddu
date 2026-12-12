@@ -11,7 +11,7 @@
  *                                                     one folder per share, so a #team share and an
  *                                                     Everyone share (or two people's shares of one
  *                                                     name in a channel) never land on one path
- *   /opt/laddu/shared/keys/<share>/<NAME>             a shared key's value (never bundled with a skill)
+ *   /opt/laddu/shared/keys/<share>/<version>/<NAME>             a shared key's value (never bundled with a skill)
  */
 import { paths } from "../config"
 import { writePrivate } from "../files"
@@ -233,8 +233,12 @@ export function compareSkillFiles(
 	}
 }
 
+/** Metadata only. Each resumed request keeps the version its recipient selected. */
+export type KeyChoice = { name: string; id: string; version: number }
+
 /** One entry of index.json, which the container's `share` command reads. */
 export type IndexEntry = {
+	id: string
 	preferred?: boolean
 	preferredIn?: string[]
 	kind: string
@@ -378,11 +382,17 @@ export const reservedKeyName = (name: string) =>
 	RESERVED_KEYS.has(name) ||
 	RESERVED_PREFIXES.some(prefix => name.startsWith(prefix))
 
+// A later sync can replace the keys directory between key-env and the wrapper's read.
+// A rotated or republished key must never occupy the path of a previously selected version.
+export const keyPath = (item: SharedItem, version: number) =>
+	`${folderOf(item)}/${slug(item.id)}-v${version}/${item.name}`
+
 export function indexEntry(
 	{ item, version, mode, preferred, preferredIn }: Active,
 	qualified = qualifiedName(item),
 ): IndexEntry {
 	return {
+		id: item.id,
 		kind: item.kind,
 		name: item.name,
 		qualified,
@@ -398,7 +408,10 @@ export function indexEntry(
 		version,
 		mode,
 		note: item.note,
-		path: `${SHARED_MOUNT}/${item.kind}s/${folderOf(item)}/${item.name}`,
+		path:
+			item.kind === "key"
+				? `${SHARED_MOUNT}/keys/${keyPath(item, version)}`
+				: `${SHARED_MOUNT}/skills/${folderOf(item)}/${item.name}`,
 	}
 }
 
@@ -433,7 +446,10 @@ export const layoutSig = (active: Active[]) =>
 		.digest("hex")
 		.slice(0, 16)
 
-type TurnHook = (user: { teamId: string; userId: string }) => Promise<void>
+type TurnHook = (
+	user: { teamId: string; userId: string },
+	choice?: KeyChoice,
+) => Promise<void>
 let turnHook: TurnHook | null = null
 
 /** Set by slack/shares.ts: brings someone's shared folder up to date before their turn. */
@@ -441,11 +457,21 @@ export const onTurn = (hook: TurnHook | null) => {
 	turnHook = hook
 }
 
-/** Runs before every turn (agents.ts); a failure is logged and the turn goes on. */
-export async function beforeTurn(user: {
-	teamId: string
-	userId: string
-}): Promise<void> {
+/** Runs before every turn (agents.ts); a bound key must still be available. */
+export async function beforeTurn(
+	user: {
+		teamId: string
+		userId: string
+	},
+	choice?: KeyChoice,
+): Promise<void> {
+	if (choice) {
+		if (!turnHook)
+			throw new SharedKeyRevoked(
+				"The selected key could not be checked. Please choose again.",
+			)
+		return turnHook(user, choice)
+	}
 	await turnHook?.(user).catch(error =>
 		console.warn(
 			`[shares] couldn't refresh ${user.teamId}-${user.userId}'s shared folder`,
@@ -495,7 +521,7 @@ export function materialise(
 						const value = Bun.file(`${source}/value`)
 						if (!(await value.exists())) continue
 						await Bun.write(
-							`${temp}/${folderOf(item)}/${item.name}`,
+							`${temp}/${keyPath(item, version)}`,
 							value,
 							{ createPath: true },
 						)

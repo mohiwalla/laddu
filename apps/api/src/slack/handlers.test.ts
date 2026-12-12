@@ -8,6 +8,7 @@ import * as context from "./context"
 import * as attachments from "./attachments"
 import * as replies from "./reply"
 import * as questions from "./questions"
+import * as sharing from "./shares"
 import * as learning from "../agent/learning"
 import {
 	AgyLimitError,
@@ -2315,130 +2316,148 @@ test("skips a normal message trigger when buildTurnInput produces an empty turn"
 	}
 })
 
-test("via answer trigger with ts <= session.lastSeenTs still runs with trigger.request and does not rewind lastSeenTs", async () => {
-	serialized.mockImplementation(async (_key, task) => task())
-	const extraSpies: { mockRestore(): void }[] = []
-	let finished!: () => void
-	const done = new Promise<void>(resolve => {
-		finished = resolve
-	})
-	const reply = {
-		ts: "17.001",
-		streaming: true,
-		step: mock(() => {}),
-		todos: mock(() => {}),
-		latestTodos: () => undefined,
-		finish: mock(async () => {}),
-		fail: mock(async () => {}),
-		cancel: mock(async () => {}),
-		discard: mock(async () => {}),
-	}
-	const threadTs = `1793800000.${String(++sequence).padStart(6, "0")}`
-	const olderCardTs = `1793800001.${String(sequence).padStart(6, "0")}`
-	const newerSeenTs = `1793800005.${String(sequence).padStart(6, "0")}`
-	let capturedInput = ""
-	const run = spyOn(agents, "runTurn").mockImplementation(async options => {
-		capturedInput = options.input
-		return {
-			threadId: "t-answer",
-			text: "Proceeding with option B.",
-			files: [],
-			skipped: [],
+test.each(["question", "key picker"])(
+	"a %s answer older than lastSeenTs runs with its context and does not rewind the session",
+	async source => {
+		serialized.mockImplementation(async (_key, task) => task())
+		const extraSpies: { mockRestore(): void }[] = []
+		let finished!: () => void
+		const done = new Promise<void>(resolve => {
+			finished = resolve
+		})
+		const reply = {
+			ts: "17.001",
+			streaming: true,
+			step: mock(() => {}),
+			todos: mock(() => {}),
+			latestTodos: () => undefined,
+			finish: mock(async () => {}),
+			fail: mock(async () => {}),
+			cancel: mock(async () => {}),
+			discard: mock(async () => {}),
 		}
-	})
-	const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
-	let onAnswer!: Parameters<typeof questions.registerQuestions>[1]
-	extraSpies.push(
-		run,
-		save,
-		spyOn(questions, "registerQuestions").mockImplementation(
-			(_app, handler) => {
-				onAnswer = handler
+		const threadTs = `1793800000.${String(++sequence).padStart(6, "0")}`
+		const olderCardTs = `1793800001.${String(sequence).padStart(6, "0")}`
+		const newerSeenTs = `1793800005.${String(sequence).padStart(6, "0")}`
+		let capturedInput = ""
+		const run = spyOn(agents, "runTurn").mockImplementation(
+			async options => {
+				capturedInput = options.input
+				return {
+					threadId: "t-answer",
+					text: "Proceeding with option B.",
+					files: [],
+					skipped: [],
+				}
 			},
-		),
-		spyOn(sessions, "getSession").mockResolvedValue({
-			agent: "codex",
-			threadId: "t-answer",
-			lastSeenTs: newerSeenTs,
-		}),
-		spyOn(inflight, "markDone").mockImplementation(async () => {
-			finished()
-		}),
-		spyOn(replies, "openReply").mockResolvedValue(reply),
-		spyOn(context, "userTimezone").mockResolvedValue("UTC"),
-		spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
-		spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
-		spyOn(learning, "afterTurn").mockResolvedValue(undefined),
-	)
-	try {
-		const client = {
-			apiCall: mock(async () => ({ ok: true })),
-			reactions: { add: mock(async () => ({ ok: true })) },
-			users: {
-				info: mock(async ({ user }: { user: string }) => ({
-					user: { real_name: user, tz: "UTC" },
-				})),
-			},
-			conversations: {
-				info: mock(async () => ({
-					channel: { id: "C_ANSWER", name: "general" },
-				})),
-				replies: mock(async () => ({
-					messages: [
-						{
-							ts: olderCardTs,
-							user: botUserId,
-							text: "Which option should I use?",
-						},
-					],
-				})),
-			},
-		}
-		const app = {
-			client,
-			event: () => {},
-			message: () => {},
-			action: () => {},
-			command: () => {},
-			shortcut: () => {},
-			view: () => {},
-		} as unknown as App
-		registerHandlers(
-			app,
-			{ allowedUsers: "*", agent: "codex" } as BotConfig,
-			botUserId,
 		)
-		onAnswer(
-			{
+		const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
+		let onAnswer!: Parameters<typeof questions.registerQuestions>[1]
+		let onShare!: Parameters<typeof sharing.registerShares>[2]
+		extraSpies.push(
+			run,
+			save,
+			spyOn(sharing, "registerShares").mockImplementation(
+				(_app, _deps, handler) => {
+					onShare = handler
+				},
+			),
+			spyOn(questions, "registerQuestions").mockImplementation(
+				(_app, handler) => {
+					onAnswer = handler
+				},
+			),
+			spyOn(sessions, "getSession").mockResolvedValue({
+				agent: "codex",
+				threadId: "t-answer",
+				lastSeenTs: newerSeenTs,
+			}),
+			spyOn(inflight, "markDone").mockImplementation(async () => {
+				finished()
+			}),
+			spyOn(replies, "openReply").mockResolvedValue(reply),
+			spyOn(context, "userTimezone").mockResolvedValue("UTC"),
+			spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
+			spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+			spyOn(learning, "afterTurn").mockResolvedValue(undefined),
+		)
+		try {
+			const client = {
+				apiCall: mock(async () => ({ ok: true })),
+				reactions: { add: mock(async () => ({ ok: true })) },
+				users: {
+					info: mock(async ({ user }: { user: string }) => ({
+						user: { real_name: user, tz: "UTC" },
+					})),
+				},
+				conversations: {
+					info: mock(async () => ({
+						channel: { id: "C_ANSWER", name: "general" },
+					})),
+					replies: mock(async () => ({
+						messages: [
+							{
+								ts: olderCardTs,
+								user: botUserId,
+								text: "Which option should I use?",
+							},
+						],
+					})),
+				},
+			}
+			const app = {
+				client,
+				event: () => {},
+				message: () => {},
+				action: () => {},
+				command: () => {},
+				shortcut: () => {},
+				view: () => {},
+			} as unknown as App
+			registerHandlers(
+				app,
+				{ allowedUsers: "*", agent: "codex" } as BotConfig,
+				botUserId,
+			)
+			const question = {
 				teamId: "T_TEAM",
 				userId,
 				channel: "C_ANSWER",
 				threadTs,
 				ts: olderCardTs,
-			},
-			'They answered "Proceed with option B".',
-		)
-		await done
-		expect(run).toHaveBeenCalledTimes(1)
-		expect(capturedInput).toContain(
-			'They answered "Proceed with option B".',
-		)
-		expect(save).toHaveBeenCalledWith(
-			`C_ANSWER:${threadTs}:${userId}`,
-			expect.objectContaining({
-				agent: "codex",
-				threadId: "t-answer",
-				lastSeenTs: newerSeenTs,
-			}),
-		)
-		expect(reply.finish).toHaveBeenCalledWith(
-			"Proceeding with option B.",
-			"Codex",
-		)
-	} finally {
-		for (const spy of extraSpies) spy.mockRestore()
-	}
-})
+			}
+			const keyChoice = { name: "SAMPLE_KEY", id: "selected", version: 3 }
+			const message = 'They answered "Proceed with option B".'
+			if (source === "question") onAnswer(question, message)
+			else
+				onShare({ ...question, answerId: "unique", keyChoice }, message)
+			await done
+			expect(run).toHaveBeenCalledTimes(1)
+			expect(run.mock.calls[0]![0].slack?.keyChoice).toEqual(
+				source === "question" ? undefined : keyChoice,
+			)
+			if (source !== "question")
+				expect(run.mock.calls[0]![0].onSteerable).toBeUndefined()
+			expect(capturedInput).toContain(
+				'They answered "Proceed with option B".',
+			)
+			expect(save).toHaveBeenCalledWith(
+				`C_ANSWER:${threadTs}:${userId}`,
+				expect.objectContaining({
+					agent: "codex",
+					threadId: "t-answer",
+					lastSeenTs: newerSeenTs,
+				}),
+			)
+			expect(reply.finish).toHaveBeenCalledWith(
+				"Proceeding with option B.",
+				"Codex",
+			)
+		} finally {
+			for (const spy of extraSpies) spy.mockRestore()
+		}
+	},
+)
 
 test.each([
 	["codex", "codex"],

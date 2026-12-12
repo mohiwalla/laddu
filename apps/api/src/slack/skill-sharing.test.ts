@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import type { App } from "@slack/bolt"
+import * as files from "../files"
 import * as tools from "../agent/tools"
 import type { ExportedFile } from "../agent/shared"
 import { paths, type BotConfig } from "../config"
@@ -104,7 +105,7 @@ function registeredSlack(initial: ExportedFile[]) {
 			},
 			event: () => {},
 		} as unknown as App,
-		{ config, isAllowed: () => true, reconcile: false },
+		{ config, isAllowed: () => true },
 		() => {},
 	)
 	const payload = (userId: string) => ({
@@ -196,17 +197,39 @@ test("auto-sync lets recipients see added, changed and removed files without con
 	}
 })
 
-test("Compare requires an accepted share, uses its pinned version and rechecks live membership on submit", async () => {
+test("Compare previews an offer before acceptance, uses pinned versions and rechecks live membership", async () => {
 	const slack = registeredSlack([
 		file("SKILL.md", "Private shared content"),
 		file("reference.md", "Private reference"),
 	])
 	try {
 		const { id } = await slack.update()
+		expect(
+			JSON.stringify(
+				await sharedSkillsSection(slack.client, recipient, [name]),
+			),
+		).toContain("compare|" + id)
 		await slack.manage(`compare|${id}`)
+		expect(JSON.stringify(slack.previews.at(-1))).toContain("reference.md")
+		expect(JSON.stringify(slack.previews.at(-1))).not.toContain("Private")
+		expect(
+			(await shares()).mounts[personKey(recipient)]?.items ?? [],
+		).not.toContain(id)
 		expect(JSON.stringify(slack.previews.at(-1))).not.toContain(
 			"Use shared",
 		)
+		await slack.submit(id + "|1")
+		expect(
+			(await shares()).people[personKey(recipient)]?.preferredSkills?.[
+				name
+			],
+		).toBeUndefined()
+		slack.membership.delete(recipient.userId)
+		await slack.manage("compare|" + id)
+		expect(JSON.stringify(slack.previews.at(-1))).toContain(
+			"no longer available",
+		)
+		slack.membership.add(recipient.userId)
 		await slack.accept("pinned")
 		await slack.update([
 			file("SKILL.md", "New instructions"),
@@ -242,6 +265,34 @@ test("Compare requires an accepted share, uses its pinned version and rechecks l
 		expect(slack.tool.mock.calls.map(call => call[2][1])).not.toContain(
 			"save",
 		)
+	} finally {
+		slack.tool.mockRestore()
+	}
+})
+
+test("skill selection and reset both report temporary changes if the store cannot be written", async () => {
+	const slack = registeredSlack([file("SKILL.md", "Example")])
+	try {
+		const { id } = await slack.update()
+		await slack.accept("auto")
+		const write = spyOn(files, "writeJsonPrivate").mockRejectedValue(
+			new Error("disk full"),
+		)
+		try {
+			await slack.submit(id + "|1")
+			expect(JSON.stringify(slack.previews.at(-1))).toContain("temporary")
+			await slack.manage("default|" + id)
+			expect(slack.posted.at(-1)?.text).toContain("temporary")
+		} finally {
+			write.mockRestore()
+		}
+		await slack.submit(id + "|1")
+		await resetShares()
+		expect(
+			(await shares()).people[personKey(recipient)]?.preferredSkills?.[
+				name
+			],
+		).toBe(id)
 	} finally {
 		slack.tool.mockRestore()
 	}
