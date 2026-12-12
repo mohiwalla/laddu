@@ -9,6 +9,8 @@ import {
 import type { App } from "@slack/bolt"
 import type { BotConfig } from "../config"
 import { paths } from "../config"
+import * as files from "../files"
+import { turnEnv } from "../agent/turn"
 import * as tools from "../agent/tools"
 import * as sharedFiles from "../agent/shared"
 import { beforeTurn, personDir, SharedKeyRevoked } from "../agent/shared"
@@ -156,7 +158,6 @@ function register(client?: App["client"]) {
 			config,
 			isAllowed: user =>
 				config.allowedUsers !== "*" && config.allowedUsers.has(user),
-			reconcile: false,
 		},
 		(asker, message) => answers.push({ asker, message }),
 	)
@@ -990,7 +991,17 @@ test("skills export refuses a skill whose folder is a link (e.g. to a skill shar
 			})
 			.quiet()
 			.nothrow()
-	expect((await run("mine")).exitCode).toBe(0)
+	await Bun.write(
+		`${root}/skills/mine/SKILL.md.bak-2026-11-04`,
+		"old version",
+	)
+	const result = await run("mine")
+	expect(result.exitCode).toBe(0)
+	expect(
+		JSON.parse(result.stdout.toString()).files.map(
+			(f: { path: string }) => f.path,
+		),
+	).toEqual(["SKILL.md"])
 	for (const name of ["lead", "rel"]) {
 		const result = await run(name)
 		expect(result.exitCode).not.toBe(0)
@@ -998,9 +1009,6 @@ test("skills export refuses a skill whose folder is a link (e.g. to a skill shar
 	}
 	await Bun.$`rm -rf ${root}`.quiet()
 })
-
-/** Where Kamal's TREG_API_KEY shared into #sales lands: one folder per share. */
-const SALES_KEY = "keys/channel-csales-ukamal/TREG_API_KEY"
 
 test("a key: note required, value never on a card or in the store; recipients get it read-only; revoke removes it and says to rotate", async () => {
 	const { client, ephemeral, posted } = fakeClient({
@@ -1044,6 +1052,8 @@ test("a key: note required, value never on a card or in the store; recipients ge
 	await actions.laddu_share_auto!(
 		click(client, ASHIMA, (await shares()).offers[0]!.id),
 	)
+	const SALES_KEY =
+		"keys/" + sharedFiles.keyPath((await shares()).items[0]!, 1)
 	expect(await sharedFile(ASHIMA, SALES_KEY).text()).toBe(SECRET)
 	// Keys are never bundled with skills.
 	expect(
@@ -1131,6 +1141,7 @@ async function keyEnv(
 	root: string,
 	shared: string,
 	callerId: string,
+	choice = "",
 ): Promise<Record<string, string>> {
 	const out =
 		await Bun.$`python3 ${import.meta.dir}/../../runtime/share key-env`
@@ -1139,6 +1150,7 @@ async function keyEnv(
 				HOME: `${root}/home`,
 				LADDU_SHARED_DIR: shared,
 				LADDU_CALLER: callerId,
+				LADDU_KEY_CHOICE: choice,
 			})
 			.text()
 	return Object.fromEntries(
@@ -1732,7 +1744,7 @@ test("a key the shell won't take (a read-only name) is skipped; the agent still 
 			.split("\n")
 			.reduce<{ lines: string[]; inside: boolean }>(
 				(state, line) => {
-					if (/^\s*for (key|pair) in .*(keys|key-env)/.test(line))
+					if (/^\s*(for key in .*keys|shared_keys=)/.test(line))
 						state.inside = true
 					if (state.inside) state.lines.push(line)
 					if (state.inside && /^\s*done &&/.test(line))
@@ -1755,4 +1767,291 @@ test("a key the shell won't take (a read-only name) is skipped; the agent still 
 		])
 	}
 	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("a private key choice survives a restart and is scoped to its channel and recipient", async () => {
+	const members = { CSALES: [KAMAL, ADMIN, ASHIMA] }
+	const { client, ephemeral } = fakeClient(members)
+	const { actions, answers } = register(client)
+	const name = "LEAD_API_KEY"
+	for (const publisher of [KAMAL, ADMIN]) {
+		keyValue = SECRET + publisher
+		expect(
+			(
+				await api(client, caller(publisher), "key", {
+					name,
+					to: "#sales",
+					note: "Research",
+				})
+			).status,
+		).toBe(200)
+		await actions.laddu_share_approve!(
+			click(client, publisher, (await shares()).pending[0]!.id),
+		)
+		const offer = (await shares()).offers.find(o => o.userId === ASHIMA)
+		if (offer)
+			await actions.laddu_share_auto!(click(client, ASHIMA, offer.id))
+	}
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const path = `${root}/shared`
+	const lookup = async (channel: string) => {
+		const index = await sharedFile(ASHIMA, "index.json").json()
+		index.items = index.items.map((entry: { path: string }) => ({
+			...entry,
+			path: entry.path.replace(
+				"/opt/laddu/shared",
+				personDir(team, ASHIMA),
+			),
+		}))
+		await Bun.write(path + "/index.json", JSON.stringify(index), {
+			createPath: true,
+		})
+		return (
+			await keyEnv(root, path, `${team}.${ASHIMA}.${channel}.1.1.0.sig`)
+		)[name]
+	}
+	const ask = async () => {
+		expect(
+			(await api(client, caller(ASHIMA), "choose-key", { name })).status,
+		).toBe(200)
+		const prompt = ephemeral.at(-1)!
+		expect(prompt.user).toBe(ASHIMA)
+		expect(JSON.stringify(prompt)).not.toContain(SECRET)
+		return prompt.blocks[0].accessory.options[1].value
+	}
+	const pick = (value: string, user = ASHIMA, channel = "CSALES") =>
+		actions.laddu_choose_key!({
+			...click(client, user, "", { channel: { id: channel } }),
+			respond: async () => {},
+			action: { selected_option: { value } },
+		})
+	try {
+		await Bun.write(root + "/home/.laddu/keys/" + name, "mine", {
+			createPath: true,
+		})
+		expect(await lookup("CSALES")).toBe("")
+		expect(await lookup("COTHER")).toBeUndefined()
+		const stale = await ask()
+		const current = await ask()
+		await resetShares()
+		await pick(stale)
+		await pick(current, KAMAL)
+		await pick(current, ASHIMA, "COTHER")
+		expect(await lookup("CSALES")).toBe("")
+		const prior = answers.length
+		await Promise.all([pick(current), pick(current)])
+		expect(answers).toHaveLength(prior + 1)
+		await resetShares()
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+		expect(await Bun.file((await lookup("CSALES"))!).text()).toBe(
+			SECRET + ADMIN,
+		)
+		expect(await lookup("COTHER")).toBeUndefined()
+		const latest = await ask()
+		members.CSALES = [KAMAL, ADMIN]
+		await pick(latest)
+		expect(answers).toHaveLength(prior + 1)
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+		expect(await lookup("CSALES")).toBeUndefined()
+		members.CSALES.push(ASHIMA)
+		await api(client, caller(ADMIN), "revoke", { kind: "key", name })
+		expect(
+			Object.values(
+				(await shares()).people[team + "-" + ASHIMA]?.preferredKeys ??
+					{},
+			),
+		).toHaveLength(0)
+		expect(JSON.stringify(await shares())).not.toContain(SECRET)
+	} finally {
+		await Bun.$`rm -rf ${root}`.quiet()
+	}
+})
+
+async function directKeyPicker() {
+	const { client, ephemeral } = fakeClient({})
+	const { actions, answers } = register(client)
+	const name = "CHOICE_KEY"
+	for (const publisher of [KAMAL, ADMIN]) {
+		keyValue = SECRET + publisher
+		expect(
+			(
+				await api(client, caller(publisher), "key", {
+					name,
+					to: "@ashima",
+					note: "Research",
+				})
+			).status,
+		).toBe(200)
+		await actions.laddu_share_approve!(
+			click(client, publisher, (await shares()).pending[0]!.id),
+		)
+		await actions.laddu_share_auto!(
+			click(
+				client,
+				ASHIMA,
+				(await shares()).offers.find(o => o.userId === ASHIMA)!.id,
+			),
+		)
+	}
+	const ask = async (threadTs = "1.1") => {
+		const response = await api(
+			client,
+			{ ...caller(ASHIMA), threadTs },
+			"choose-key",
+			{ name },
+		)
+		expect(response.status).toBe(200)
+		return ephemeral
+			.at(-1)!
+			.blocks[0].accessory.options.map(
+				(o: { value: string }) => o.value,
+			) as string[]
+	}
+	const pick = async (value: string) => {
+		let message = ""
+		await actions.laddu_choose_key!({
+			...click(client, ASHIMA, "", { channel: { id: "CSALES" } }),
+			respond: async ({ text }: { text: string }) => {
+				message = text
+			},
+			action: { selected_option: { value } },
+		})
+		return message
+	}
+	answers.length = 0
+	return { ask, pick, client, answers, name }
+}
+
+test("two threads can choose different keys and each resumed request keeps its version", async () => {
+	const { ask, pick, answers, client, name } = await directKeyPicker()
+	const first = await ask("1.1")
+	const second = await ask("2.2")
+	await pick(first[0]!)
+	await pick(second[1]!)
+	expect(answers).toHaveLength(2)
+	const [a, b] = answers.map(
+		answer =>
+			answer.asker as {
+				threadTs: string
+				keyChoice: sharedFiles.KeyChoice
+			},
+	)
+	const person = { teamId: team, userId: ASHIMA }
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const resolve = async (choice?: sharedFiles.KeyChoice) => {
+		const index = await sharedFile(ASHIMA, "index.json").json()
+		for (const entry of index.items)
+			entry.path = entry.path.replace(
+				"/opt/laddu/shared",
+				personDir(team, ASHIMA),
+			)
+		await Bun.write(root + "/index.json", JSON.stringify(index))
+		const env = turnEnv("test", person, {
+			channel: "CSALES",
+			threadTs: "1.1",
+			timezone: "UTC",
+			keyChoice: choice,
+		})
+		expect(JSON.stringify(env)).not.toContain(SECRET)
+		return (
+			await keyEnv(root, root, env.LADDU_CALLER!, env.LADDU_KEY_CHOICE)
+		)[name]
+	}
+	try {
+		await Bun.write(root + "/home/.laddu/keys/" + name, "personal", {
+			createPath: true,
+		})
+		expect(a!.threadTs).toBe("1.1")
+		expect(b!.threadTs).toBe("2.2")
+		await beforeTurn(person, a!.keyChoice)
+		expect(await Bun.file((await resolve(a!.keyChoice))!).text()).toBe(
+			SECRET + KAMAL,
+		)
+		expect(await Bun.file((await resolve(b!.keyChoice))!).text()).toBe(
+			SECRET + ADMIN,
+		)
+		expect(await resolve()).toBe(await resolve(b!.keyChoice))
+		const stale = { ...a!.keyChoice, version: 2 }
+		await expect(beforeTurn(person, stale)).rejects.toThrow(
+			SharedKeyRevoked,
+		)
+		await expect(resolve(stale)).rejects.toThrow()
+		await api(client, caller(KAMAL), "revoke", { kind: "key", name })
+		await expect(beforeTurn(person, a!.keyChoice)).rejects.toThrow(
+			SharedKeyRevoked,
+		)
+		await expect(resolve(a!.keyChoice)).rejects.toThrow()
+		const options = await ask()
+		expect(options).toHaveLength(1)
+		expect(options[0]).toEndWith("|default")
+		expect(await pick(options[0]!)).toContain("cleared")
+		expect(await resolve()).toBeUndefined()
+		expect(answers).toHaveLength(2)
+	} finally {
+		await Bun.$`rm -rf ${root}`.quiet()
+	}
+})
+
+test("a failed picker replacement leaves the prior card usable", async () => {
+	const { ask, pick, answers, client, name } = await directKeyPicker()
+	const first = await ask()
+	const failure = spyOn(client.chat, "postEphemeral").mockRejectedValueOnce(
+		new Error("Slack rejected replacement"),
+	)
+	try {
+		expect(
+			(await api(client, caller(ASHIMA), "choose-key", { name })).status,
+		).toBe(502)
+	} finally {
+		failure.mockRestore()
+	}
+	await pick(first[0]!)
+	expect(answers).toHaveLength(1)
+})
+
+test.each([true, false])(
+	"failed key materialisation closes the card without resuming, including cleanup failure %s",
+	async cleanupFails => {
+		const { ask, pick, answers } = await directKeyPicker()
+		const [first] = await ask()
+		const fail = spyOn(sharedFiles, "materialise").mockRejectedValueOnce(
+			new Error("disk full"),
+		)
+		const cleanup = cleanupFails
+			? spyOn(sharedFiles, "unmountChannels").mockRejectedValueOnce(
+					new Error("busy"),
+				)
+			: undefined
+		try {
+			const text = await pick(first!)
+			expect(text).toContain("saved")
+			expect(text).toContain("didn’t resume")
+			expect(text).toContain("again")
+			expect(answers).toHaveLength(0)
+		} finally {
+			fail.mockRestore()
+			cleanup?.mockRestore()
+		}
+	},
+)
+
+test("a failed key preference write is reported and later writes still work", async () => {
+	const { ask, pick } = await directKeyPicker()
+	const first = await ask()
+	const write = spyOn(files, "writeJsonPrivate").mockRejectedValue(
+		new Error("disk full"),
+	)
+	try {
+		expect(await pick(first[0]!)).toContain("temporary")
+	} finally {
+		write.mockRestore()
+	}
+	const next = await ask()
+	expect(await pick(next[1]!)).toContain("saved")
+	await resetShares()
+	expect(
+		(await shares()).people[team + "-" + ASHIMA]?.preferredKeys?.[
+			"CSALES|CHOICE_KEY"
+		],
+	).toBe(next[1]!.split("|")[1]!)
 })

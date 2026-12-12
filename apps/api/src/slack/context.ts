@@ -2,6 +2,7 @@
  * Turns Slack messages around a mention into a plain-text transcript for Codex.
  */
 import type { App } from "@slack/bolt"
+import type { KeyChoice } from "../agent/shared"
 import type { Session } from "../sessions"
 import { commandName, systemName } from "./system"
 import { forget, userToken } from "./user-tokens"
@@ -35,6 +36,7 @@ type SlackMessage = {
 	user?: string
 	bot_id?: string
 	text?: string
+	edited?: { ts?: string }
 	subtype?: string
 	files?: SlackFile[]
 	/** Set on thread parents. */
@@ -112,6 +114,7 @@ export type Trigger = {
 	untagged?: "alone" | "group"
 	/** For `answer`: the ID of what was answered, when several answers can come to one thread. */
 	answerId?: string
+	keyChoice?: KeyChoice
 	/**
 	 * For `command`/`shortcut`: what they typed. For `reaction`: the emoji's name. For `answer`:
 	 * their answer to a question laddu asked with `slack ask`.
@@ -805,6 +808,8 @@ export type TurnInput = {
 	linked: string[]
 	/** True for a plain message trigger with no unseen messages left (already seen or deleted). */
 	empty?: boolean
+	/** The version of the triggering Slack message, for a later explicit retry. */
+	sourceVersion?: string
 }
 
 /**
@@ -826,6 +831,7 @@ export async function buildTurnInput(options: {
 		session,
 		contextMessages,
 	)
+	const source = seen.find(message => message.ts === trigger.ts)
 	const people = new Set<string>([trigger.userId])
 	const lines = await Promise.all(
 		messages.map(message =>
@@ -970,5 +976,17 @@ export async function buildTurnInput(options: {
 			.filter(conversation => "messages" in conversation)
 			.map(conversation => linkKey(conversation.link)),
 		empty: !trigger.via && !request && messages.length === 0,
+		sourceVersion: source
+			? new Bun.CryptoHasher("sha256")
+					.update(
+						JSON.stringify([
+							source.user,
+							source.text,
+							source.edited?.ts,
+							source.files?.map(file => file.id),
+						]),
+					)
+					.digest("hex")
+			: undefined,
 	}
 }

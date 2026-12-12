@@ -29,26 +29,34 @@ const accounts = new Map<
 export function codexAccount(
 	config: BotConfig,
 	user: TurnUser,
+	signal?: AbortSignal,
 ): Promise<Account | null> {
 	const cached = accounts.get(key(user))
-	if (cached && Date.now() - cached.at < ACCOUNT_MS) return cached.account
-	const account = askCodex(config, user, async server => {
-		const read = await server.request<{
-			account: {
-				type: string
-				email?: string | null
-				planType?: string
-			} | null
-		}>("account/read", {})
-		if (read.account?.type === "apiKey")
-			return { email: null, plan: "apiKey" }
-		return read.account?.type === "chatgpt"
-			? {
-					email: read.account.email ?? null,
-					plan: read.account.planType ?? "unknown",
-				}
-			: null
-	})
+	if (!signal && cached && Date.now() - cached.at < ACCOUNT_MS)
+		return cached.account
+	const account = askCodex(
+		config,
+		user,
+		async server => {
+			const read = await server.request<{
+				account: {
+					type: string
+					email?: string | null
+					planType?: string
+				} | null
+			}>("account/read", {})
+			if (read.account?.type === "apiKey")
+				return { email: null, plan: "apiKey" }
+			return read.account?.type === "chatgpt"
+				? {
+						email: read.account.email ?? null,
+						plan: read.account.planType ?? "unknown",
+					}
+				: null
+		},
+		signal,
+	)
+	if (signal) return account
 	accounts.set(key(user), { account, at: Date.now() })
 	account.catch(() => accounts.delete(key(user)))
 	return account

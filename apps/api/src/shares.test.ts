@@ -62,6 +62,15 @@ test("sharing the same content again is a no-op; changed content bumps the versi
 	const second = share(store, "lead-research", channel, "h2")
 	expect(second).toMatchObject({ isNew: false, changed: true })
 	expect(second.item.version).toBe(2)
+	const changes = { added: [], removed: [], changed: ["SKILL.md"] }
+	second.item.skillChanges = changes
+	const { id, version, publishedAt, updatedAt, ...draft } = second.item
+	const duplicate = publish(store, {
+		...draft,
+		skillChanges: { added: [], removed: [], changed: [] },
+	})
+	expect(duplicate.changed).toBe(false)
+	expect(duplicate.item.skillChanges).toEqual(changes)
 	// The same skill shared elsewhere is its own item.
 	expect(share(store, "lead-research", { type: "everyone" }).isNew).toBe(true)
 	expect(store.items).toHaveLength(2)

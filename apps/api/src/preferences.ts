@@ -120,8 +120,9 @@ export function effective(
 export async function configFor(
 	config: BotConfig,
 	person: Person,
+	override?: AgentId,
 ): Promise<BotConfig> {
-	const picked = await preferences(person)
+	const picked = override ? { agent: override } : await preferences(person)
 	const agent = agentFor(config, picked)
 	const hasModelPicks =
 		picked.agent !== undefined ||

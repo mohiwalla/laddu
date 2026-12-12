@@ -15,7 +15,7 @@
 # ~/.agents/skills, a Codex skill root; personal skills live in $CODEX_HOME/skills; skills others
 # shared with them (read-only, /opt/laddu/shared) are linked into ~/.agents/skills/shared unless they
 # already have one of that name (`share link-skills`). The process is named codex[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
-exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
+exec docker exec -i -e LADDU_CALLER -e LADDU_KEY_CHOICE -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
   rm -f "$CODEX_HOME/AGENTS.md" &&
   { cat /opt/laddu/persona/AGENTS.md
     notes=/opt/laddu/persona-local; [ -d "$notes" ] || notes=/opt/laddu/persona
@@ -26,9 +26,16 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" 2>/dev/null || true ;; esac ;; esac
   done &&
-  for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
+  shared_keys=$(/opt/laddu/runtime/bin/share key-env) &&
+  for pair in $shared_keys; do
     name="${pair%%=*}" file="${pair#*=}"
-    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
+    [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+    if [ -z "$file" ]; then
+      unset "$name" 2>/dev/null || true
+    elif ! value=$(cat "$file") || ! export "$name=$value" 2>/dev/null; then
+      if [ -n "$LADDU_KEY_CHOICE" ]; then exit 1; fi
+      unset "$name" 2>/dev/null || true
+    fi
   done &&
   mkdir -p "$HOME/.local/bin" && ln -sfn /opt/laddu/runtime/bin/* "$HOME/.local/bin/" &&
   mkdir -p "$HOME/.agents/skills" &&
@@ -36,5 +43,5 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
-  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
+  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" --codex >> "$CODEX_HOME/config.toml" || true; } &&
   RUST_LOG="${RUST_LOG:-error,codex_core::responses_retry=warn}" exec -a "codex[turn=$LADDU_TURN]" codex "$@"' codex "$@"

@@ -111,6 +111,9 @@ def main(args):
                 file = Path(current) / name
                 if name.startswith(".") or file.is_symlink() or not file.is_file():
                     continue
+                # An old copy may contain private text even after the author edits it out.
+                if re.fullmatch(r"SKILL\.md\.bak(?:[-.].*)?", name) or name.endswith("~"):
+                    continue
                 data = file.read_bytes()
                 total += len(data)
                 if len(files) >= MAX_FILES or total > MAX_BYTES:

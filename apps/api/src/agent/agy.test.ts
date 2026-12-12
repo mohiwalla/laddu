@@ -189,22 +189,47 @@ test("Antigravity quota-reached reply text throws AgyLimitError instead of posti
 	expect(agyLimitErrorFrom(new Error("random network error"))).toBeNull()
 })
 
-test("connections sync writes 0600 agy-mcp.json with resolved headers and env", async () => {
+test("Antigravity gets a private MCP config with only this turn's selected keys", async () => {
 	const home = `/tmp/laddu-agy-conn-${crypto.randomUUID()}`
 	const connections = Bun.fileURLToPath(
 		new URL("../../runtime/connections", import.meta.url),
 	)
-	const run = (args: string[], stdin?: string) =>
+	const run = (
+		args: string[],
+		stdin?: string,
+		keys?: { API_TOKEN?: string; HEADER_KEY?: string },
+	) =>
 		Bun.spawn([connections, ...args], {
-			env: { ...Bun.env, HOME: home },
+			env: {
+				...Bun.env,
+				HOME: home,
+				PATH: `${home}:${Bun.env.PATH}`,
+				API_TOKEN: "",
+				HEADER_KEY: "",
+				LADDU_CALLER: "ambient-only",
+				...keys,
+			},
 			stdin: stdin ? new Response(stdin) : "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
 		})
 	try {
-		await Bun.$`mkdir -p ${home}`.quiet()
+		const configDir = `${home}/.gemini/config`
+		const appData = `${home}/.gemini/antigravity-cli`
+		await Bun.$`mkdir -p ${configDir} ${appData}`.quiet()
+		const agy = `${home}/agy`
+		await Bun.write(
+			agy,
+			`#!/bin/sh
+set -eu
+test "$2" = --gemini-dir
+test "$(readlink "$3/antigravity-cli")" = "$HOME/.gemini/antigravity-cli"
+cat "$3/config/mcp_config.json"
+`,
+		)
+		await Bun.$`chmod +x ${agy}`.quiet()
 		expect(
-			await run(["key", "save", "API_TOKEN"], "secret-token\n").exited,
+			await run(["key", "save", "API_TOKEN"], "personal-token\n").exited,
 		).toBe(0)
 		expect(
 			await run([
@@ -215,6 +240,10 @@ test("connections sync writes 0600 agy-mcp.json with resolved headers and env", 
 				"https://mcp.example.com",
 				"--bearer",
 				"API_TOKEN",
+				"--header",
+				"X-API-Key=HEADER_KEY",
+				"--header",
+				"X-Unrelated=LADDU_CALLER",
 			]).exited,
 		).toBe(0)
 		expect(
@@ -228,50 +257,50 @@ test("connections sync writes 0600 agy-mcp.json with resolved headers and env", 
 				"API_TOKEN",
 			]).exited,
 		).toBe(0)
-		const agyMcp = (await Bun.file(
-			`${home}/.laddu/agy-mcp.json`,
-		).json()) as {
-			mcpServers: Record<string, unknown>
+		const runSession = async (keys?: {
+			API_TOKEN?: string
+			HEADER_KEY?: string
+		}) => {
+			const keyArgs = Object.keys(keys ?? {}).flatMap(name => [
+				"--key",
+				name,
+			])
+			const proc = run(["agy-run", ...keyArgs, "acp"], undefined, keys)
+			const out = await new Response(proc.stdout).text()
+			expect(await proc.exited).toBe(0)
+			return JSON.parse(out).mcpServers
 		}
-		expect(agyMcp).toEqual({
-			mcpServers: {
-				docs: {
-					serverUrl: "https://mcp.example.com",
-					headers: { Authorization: "Bearer secret-token" },
-				},
-				local: {
-					command: "my-mcp",
-					args: ["--flag"],
-					env: { API_TOKEN: "secret-token" },
+		const [channel, elsewhere, ambiguous] = await Promise.all([
+			runSession({
+				API_TOKEN: "channel-token",
+				HEADER_KEY: "shared-header",
+			}),
+			runSession({ API_TOKEN: "personal-token" }),
+			runSession(),
+		])
+		expect(channel).toEqual({
+			docs: {
+				serverUrl: "https://mcp.example.com",
+				headers: {
+					"X-API-Key": "shared-header",
+					Authorization: "Bearer channel-token",
 				},
 			},
-		})
-		const mode = (
-			await Bun.$`stat -c %a ${`${home}/.laddu/agy-mcp.json`}`.text()
-		).trim()
-		expect(mode).toBe("600")
-
-		// Direct key-file updates refresh resolved headers and env on sync.
-		await Bun.write(`${home}/.laddu/keys/API_TOKEN`, "rotated-token\n")
-		expect(await run(["sync"]).exited).toBe(0)
-		const refreshed = (await Bun.file(
-			`${home}/.laddu/agy-mcp.json`,
-		).json()) as {
-			mcpServers: Record<string, unknown>
-		}
-		expect(refreshed).toEqual({
-			mcpServers: {
-				docs: {
-					serverUrl: "https://mcp.example.com",
-					headers: { Authorization: "Bearer rotated-token" },
-				},
-				local: {
-					command: "my-mcp",
-					args: ["--flag"],
-					env: { API_TOKEN: "rotated-token" },
-				},
+			local: {
+				command: "my-mcp",
+				args: ["--flag"],
+				env: { API_TOKEN: "channel-token" },
 			},
 		})
+		expect(elsewhere.docs.headers).toEqual({
+			Authorization: "Bearer personal-token",
+		})
+		expect(elsewhere.local.env).toEqual({ API_TOKEN: "personal-token" })
+		expect(ambiguous.docs.headers).toEqual({})
+		expect(ambiguous.local.env).toEqual({})
+		expect(await Bun.file(`${home}/.laddu/agy-mcp.json`).exists()).toBe(
+			false,
+		)
 	} finally {
 		await Bun.$`rm -rf ${home}`.quiet().nothrow()
 	}

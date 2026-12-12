@@ -69,12 +69,20 @@ export async function openCodex(
 	user: TurnUser,
 	env: Record<string, string>,
 	overrides: Record<string, unknown> = {},
+	signal?: AbortSignal,
 ): Promise<{ server: AppServer; container: string }> {
 	const container = await ensureContainer(config, user.teamId, user.userId)
+	signal?.throwIfAborted()
 	const server = new AppServer(
 		[CODEX_DOCKER_WRAPPER, "app-server", ...configArgs(overrides)],
 		childEnv({ LADDU_CONTAINER: container, ...env }),
 	)
+	const cancel = () => {
+		server.close()
+		if (env.LADDU_TURN)
+			void stopRun(container, env.LADDU_TURN).catch(() => {})
+	}
+	signal?.addEventListener("abort", cancel, { once: true })
 	try {
 		await Promise.race([
 			server.request("initialize", {
@@ -93,6 +101,8 @@ export async function openCodex(
 	} catch (error) {
 		server.close()
 		throw error
+	} finally {
+		signal?.removeEventListener("abort", cancel)
 	}
 	return { server, container }
 }
@@ -102,11 +112,26 @@ export async function askCodex<T>(
 	config: BotConfig,
 	user: TurnUser,
 	ask: (server: AppServer) => Promise<T>,
+	signal?: AbortSignal,
 ): Promise<T> {
-	const { server } = await openCodex(config, user, {
-		LADDU_TURN: `ask-${crypto.randomUUID().slice(0, 8)}`,
-	})
+	const turnId = "ask-" + crypto.randomUUID().slice(0, 8)
+	const { server, container } = await openCodex(
+		config,
+		user,
+		{ LADDU_TURN: turnId },
+		{},
+		signal,
+	)
+	const cancel = () => {
+		server.close()
+		void stopRun(container, turnId).catch(() => {})
+	}
+	signal?.addEventListener("abort", cancel, { once: true })
 	try {
+		if (signal?.aborted) {
+			cancel()
+			signal.throwIfAborted()
+		}
 		return await Promise.race([
 			ask(server),
 			Bun.sleep(20_000).then(() => {
@@ -114,6 +139,7 @@ export async function askCodex<T>(
 			}),
 		])
 	} finally {
+		signal?.removeEventListener("abort", cancel)
 		server.close()
 	}
 }

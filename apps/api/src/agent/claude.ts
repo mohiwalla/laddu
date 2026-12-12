@@ -120,9 +120,12 @@ const accounts = new Map<
 export function claudeAccount(
 	config: BotConfig,
 	user: TurnUser,
+	signal?: AbortSignal,
 ): Promise<ClaudeAccount | null> {
 	const cached = accounts.get(key(user))
-	if (cached && Date.now() - cached.at < ACCOUNT_MS) return cached.account
+	if (!signal && cached && Date.now() - cached.at < ACCOUNT_MS)
+		return cached.account
+	const deadline = signal ?? AbortSignal.timeout(20_000)
 	const account = (async () => {
 		const turnId = `ask-${crypto.randomUUID().slice(0, 8)}`
 		const { proc, container } = await startClaude(
@@ -132,10 +135,20 @@ export function claudeAccount(
 			{ LADDU_TURN: turnId },
 		)
 		proc.stdin.end()
+		const cancel = () => {
+			proc.kill()
+			void stopRun(container, turnId).catch(() => {})
+		}
+		deadline.addEventListener("abort", cancel, { once: true })
+		if (deadline.aborted) cancel()
 		const [output] = await Promise.all([
 			new Response(proc.stdout).text(),
 			proc.exited,
-		]).finally(() => stopRun(container, turnId))
+		]).finally(() => {
+			deadline.removeEventListener("abort", cancel)
+			if (!deadline.aborted) return stopRun(container, turnId)
+		})
+		deadline.throwIfAborted()
 		const status = JSON.parse(output) as {
 			loggedIn: boolean
 			authMethod?: string
@@ -149,6 +162,8 @@ export function claudeAccount(
 			plan: status.subscriptionType ?? null,
 		} satisfies ClaudeAccount
 	})()
+	// A retry probe is cancellable and must not affect another caller's cached account.
+	if (signal) return account
 	accounts.set(key(user), { account, at: Date.now() })
 	account.catch(() => accounts.delete(key(user)))
 	return account

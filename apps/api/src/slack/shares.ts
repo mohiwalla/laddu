@@ -19,9 +19,13 @@ import type { BotConfig } from "../config"
 import { runTool } from "../agent/tools"
 import {
 	clearPersonDir,
+	compareSkillFiles,
 	dropStaged,
+	exportedSkillManifest,
 	filesProblem,
 	hashFiles,
+	keyPath,
+	type KeyChoice,
 	layoutSig,
 	materialise,
 	noteLoaded,
@@ -36,7 +40,9 @@ import {
 	restage,
 	secretHashAsync,
 	SharedKeyRevoked,
+	sharedSkillManifest,
 	stage,
+	stagedSkillManifest,
 	stopTurnsLoading,
 	unmountChannels,
 	validSkillName,
@@ -49,8 +55,11 @@ import {
 	eligible,
 	generationOf,
 	holders,
+	keyScope,
+	KEY_REQUEST_MS,
 	personKey,
 	personState,
+	preferSkill,
 	publish,
 	qualifiedName,
 	qualifiedNames,
@@ -70,6 +79,7 @@ import {
 	type Scope,
 	type ShareKind,
 	type SharedItem,
+	type SkillChanges,
 	type Store,
 } from "../shares"
 import { object, requireMember, resolveChannel } from "./api"
@@ -81,7 +91,10 @@ type WebClient = App["client"]
 type Block = types.KnownBlock
 type Person = { teamId: string; userId: string }
 export type Asker = Person & { channel: string; threadTs: string }
-type Answered = (asker: Asker & { ts: string }, message: string) => void
+type Answered = (
+	asker: Asker & { ts: string; answerId?: string; keyChoice?: KeyChoice },
+	message: string,
+) => void
 
 export class ShareError extends Error {}
 
@@ -369,6 +382,24 @@ const summarize = (ids: string[], scope: Scope) => {
 
 const noun = (kind: ShareKind) => (kind === "key" ? "key" : "skill")
 
+const changeCounts = ({ added, changed, removed }: SkillChanges) =>
+	`${added.length} added, ${changed.length} changed, ${removed.length} removed`
+
+function changeDetails(changes: SkillChanges): string[] {
+	return (["added", "changed", "removed"] as const).flatMap(kind => {
+		const paths = changes[kind]
+		if (!paths.length) return []
+		// Leave unusual names out of Slack markup. The count includes every path.
+		const shown = paths
+			.filter(path => /^[a-zA-Z0-9._/-]{1,75}$/.test(path))
+			.slice(0, 6)
+		const names = shown.map(path => `\`${path}\``).join(", ")
+		return [
+			`${paths.length} ${kind}${names ? `: ${names}${paths.length > shown.length ? ", …" : ""}` : ""}`,
+		]
+	})
+}
+
 function cardText(pending: PendingShare, current?: SharedItem): string {
 	const version = current
 		? `(an update: v${current.version} → v${current.version + 1})`
@@ -409,7 +440,7 @@ function senderBlocks(pending: PendingShare, current?: SharedItem): Block[] {
 			],
 		},
 		context(
-			`${pending.kind === "key" ? `:warning:  Their ${systemName()}s can read and use this key until you stop sharing it. ` : ""}Each person is asked once; if they accept auto-sync, updates you share later reach them on their own. They get a read-only copy, and their own ${noun(pending.kind)}s with the same name always win. ${pending.ephemeral ? "Only you can see this." : `For <@${pending.userId}> only.`}`,
+			`${pending.kind === "key" ? `:warning:  Their ${systemName()}s can read and use this key until you stop sharing it. ` : ""}Each person is asked once; if they accept auto-sync, updates you share later reach them on their own. They get a read-only copy.${pending.kind === "skill" ? " Their own skills take priority by default." : ""} ${pending.ephemeral ? "Only you can see this." : `For <@${pending.userId}> only.`}`,
 		),
 	]
 }
@@ -664,12 +695,21 @@ export async function prepareShare(
 const where = (item: SharedItem) =>
 	item.scope.type === "person" ? "with you" : `with ${scopeLabel(item.scope)}`
 
+function changelog(item: SharedItem): string {
+	if (item.kind !== "skill" || !item.skillChanges) return ""
+	return [
+		`Changes from v${item.version - 1}`,
+		...changeDetails(item.skillChanges),
+	].join("\n")
+}
+
 function offerBlocks(item: SharedItem, offer: Offer, update: boolean): Block[] {
 	const files = item.files
 		.slice(0, 10)
 		.map(file => `\`${escape(file)}\``)
 		.join(", ")
 	const what = `the ${noun(item.kind)} *${escape(item.name)}*`
+	const changes = update ? changelog(item) : ""
 	return [
 		section(
 			[
@@ -682,7 +722,8 @@ function offerBlocks(item: SharedItem, offer: Offer, update: boolean): Block[] {
 							`Your ${systemName()} can use it for you; nobody sees its value in Slack.`,
 						]
 					: [
-							`Files: ${files}${item.files.length > 10 ? ` and ${item.files.length - 10} more` : ""}`,
+							changes ||
+								`Files: ${files}${item.files.length > 10 ? ` and ${item.files.length - 10} more` : ""}`,
 						]),
 			].join("\n"),
 		),
@@ -704,7 +745,7 @@ function offerBlocks(item: SharedItem, offer: Offer, update: boolean): Block[] {
 			],
 		},
 		context(
-			`Your ${systemName()} gets a read-only copy as *${escape(qualifiedName(item))}*; a ${noun(item.kind)} of your own with the same name always wins. Change your mind any time on the Home tab.`,
+			`Your ${systemName()} gets a read-only copy as *${escape(qualifiedName(item))}*.${item.kind === "skill" ? " Your own skills take priority by default. You can compare and choose on the Home tab." : " Change your mind any time on the Home tab."}`,
 		),
 	]
 }
@@ -775,7 +816,12 @@ async function deliver(
 		await dm(client, person, {
 			text: `Updated ${qualifiedName(item)}`,
 			blocks: noticeBlocks(
-				`:arrows_counterclockwise:  *${escape(qualifiedName(item))}* updated to v${item.version}${item.note ? `: ${escape(clip(item.note, 200))}` : "."}`,
+				[
+					`:arrows_counterclockwise:  *${escape(qualifiedName(item))}* updated to v${item.version}${item.note ? `: ${escape(clip(item.note, 200))}` : "."}`,
+					changelog(item),
+				]
+					.filter(Boolean)
+					.join("\n"),
 				item,
 			),
 		})
@@ -793,6 +839,7 @@ export function syncPerson(
 	client: WebClient,
 	person: Person,
 	beforeTurn = false,
+	choice?: KeyChoice,
 ): Promise<void> {
 	const key = personKey(person)
 	const run = (syncs.get(key) ?? Promise.resolve())
@@ -806,6 +853,27 @@ export function syncPerson(
 				...(store.mounts[key]?.items ?? []),
 				...active.map(entry => entry.item.id),
 			])
+			const verifyChoice = async () => {
+				if (!choice) return
+				const selected = active.find(
+					({ item, version }) =>
+						item.kind === "key" &&
+						item.id === choice.id &&
+						item.name === choice.name &&
+						version === choice.version,
+				)
+				if (
+					!selected ||
+					!(await Bun.file(
+						personDir(person.teamId, person.userId) +
+							"/keys/" +
+							keyPath(selected.item, selected.version),
+					).exists())
+				)
+					throw new SharedKeyRevoked(
+						"The selected key is no longer available. Please choose again.",
+					)
+			}
 			const sig = layoutSig(active)
 			if (
 				store.mounts[key]?.sig === sig &&
@@ -813,21 +881,21 @@ export function syncPerson(
 					`${personDir(person.teamId, person.userId)}/index.json`,
 				).exists())
 			)
-				return
+				return verifyChoice()
 			try {
 				await materialise(person.teamId, person.userId, active)
 			} catch (error) {
 				if (!beforeTurn) throw error
-				// Their turn goes on, but not with channel shares nobody could check they still have.
+				// Unbound turns can continue without channel shares. Picker clicks must report failure.
 				console.warn(
 					`[shares] couldn't lay out ${key}'s shared folder before their turn; taking out channel shares`,
 					error,
 				)
-				await unmountChannels(person.teamId, person.userId)
-				// Laid out in full again next time.
+				// Retry the whole layout even when cleanup also fails.
 				if (store.mounts[key]) store.mounts[key].sig = ""
+				await unmountChannels(person.teamId, person.userId)
 				await saveShares()
-				return
+				throw error
 			}
 			store.mounts[key] = {
 				teamId: person.teamId,
@@ -836,6 +904,7 @@ export function syncPerson(
 				sig,
 			}
 			await saveShares()
+			await verifyChoice()
 		})
 	syncs.set(key, run)
 	return run
@@ -969,6 +1038,18 @@ export async function approve(
 	)
 	if (!sameSet(now, pending.recipients)) throw new AudienceChanged(now)
 	const store = await shares()
+	const previous =
+		pending.kind === "skill" && pending.base > 0
+			? store.items.find(item => sameShare(item, pending))
+			: undefined
+	const skillChanges = previous
+		? await Promise.all([
+				sharedSkillManifest(previous.id, pending.base),
+				stagedSkillManifest(pending.id),
+			])
+				.then(([before, after]) => compareSkillFiles(before, after))
+				.catch(() => undefined)
+		: undefined
 	// Checked again with nothing awaited before publishing, so two cards can't both apply.
 	if (!stillCurrent(store, pending)) throw new ShareError(replaced(pending))
 	const { item, isNew, changed } = publish(store, {
@@ -982,6 +1063,7 @@ export async function approve(
 		hash: pending.hash,
 		note: pending.note,
 		files: pending.files,
+		skillChanges,
 	})
 	if (!changed) {
 		await dropStaged(pending.id)
@@ -1146,6 +1228,222 @@ const reply = (status: number, text: string) =>
 
 type Caller = Asker & { scheduled: boolean }
 
+/** Ask only when this credential is needed. A choice is private and only applies here. */
+async function keyCandidates(
+	client: WebClient,
+	person: Person,
+	channel: string,
+	name: string,
+) {
+	const store = await shares()
+	const inside = await membership(client, store, person, true)
+	const accepted = activeFor(store, person, inside, "key").filter(
+		({ item }) => item.name === name,
+	)
+	const local = accepted.filter(
+		({ item }) =>
+			item.scope.type === "channel" && item.scope.channelId === channel,
+	)
+	return local.length ? local : accepted
+}
+
+async function askKey(client: WebClient, caller: Caller, name: string) {
+	if (
+		caller.scheduled ||
+		!caller.channel ||
+		!KEY_NAME.test(name) ||
+		reservedKeyName(name)
+	)
+		return reply(
+			403,
+			"Choose a valid key in a conversation with the person.",
+		)
+	const candidates = await keyCandidates(client, caller, caller.channel, name)
+	const store = await shares()
+	const state = personState(store, caller)
+	const scope = keyScope(caller.channel, name)
+	if (candidates.length < 2 && !state.preferredKeys?.[scope])
+		return reply(
+			409,
+			"There is no longer a choice between shared keys here. Check connections key list.",
+		)
+	if (candidates.length > 99)
+		return reply(
+			409,
+			"Too many matching keys. Unsubscribe from unused ones on Home first.",
+		)
+	const id = crypto.randomUUID()
+	const prompt = {
+		id,
+		channel: caller.channel,
+		threadTs: caller.threadTs,
+		name,
+		at: Date.now(),
+		versions: Object.fromEntries(
+			candidates.map(({ item, version }) => [item.id, version]),
+		),
+	}
+	const pending = (state.keyRequests ??= {})
+	const options = (candidates.length < 2 ? [] : candidates).map(
+		({ item, version }, index) => ({
+			text: plain(
+				clip(
+					`${index + 1}. @${item.by || item.publisher} · ${item.scope.type === "person" ? "Direct share" : scopeLabel(item.scope)}`,
+					75,
+				),
+			),
+			description: plain(clip(`v${version} · ${item.note}`, 75)),
+			value: id + "|" + item.id,
+		}),
+	)
+	if (state.preferredKeys?.[scope])
+		options.push({
+			text: plain("Use default again"),
+			description: plain("Forget my choice here"),
+			value: id + "|default",
+		})
+	const text = `Which *${name}* should I use in ${caller.channel.startsWith("D") ? "this DM" : "this channel"}? I’ll remember your choice for future requests here.`
+	await client.chat.postEphemeral({
+		channel: caller.channel,
+		user: caller.userId,
+		...(caller.threadTs ? { thread_ts: caller.threadTs } : {}),
+		text,
+		blocks: [
+			{
+				type: "section",
+				text: md(text),
+				accessory: {
+					type: "static_select",
+					action_id: "laddu_choose_key",
+					placeholder: plain("Choose a key"),
+					options,
+				},
+			},
+		],
+	})
+	// Each thread can have a request in flight. Only displace a card Slack actually replaced.
+	pending[scope + "|" + caller.threadTs] = prompt
+	delete pending[scope]
+	await saveShares()
+	return reply(
+		200,
+		"A private key chooser is open. End this turn now with [REACT:hourglass_flowing_sand]. Selecting a key resumes their request. Resetting the default only changes future requests.",
+	)
+}
+function registerKeyPicker(
+	app: App,
+	allowed: (id: string) => boolean,
+	onAnswer: Answered,
+) {
+	app.action(
+		"laddu_choose_key",
+		async ({ ack, body, action, client, respond }) => {
+			await ack()
+			if (
+				body.type !== "block_actions" ||
+				!("selected_option" in action) ||
+				!allowed(body.user.id)
+			)
+				return
+			const [id, itemId] = (action.selected_option?.value ?? "").split(
+				"|",
+			)
+			const person = {
+				teamId: body.team?.id ?? body.user.team_id ?? "",
+				userId: body.user.id,
+			}
+			const store = await shares()
+			const state = store.people[personKey(person)]
+			const [pendingKey, request] =
+				Object.entries(state?.keyRequests ?? {}).find(
+					([, p]) => p.id === id,
+				) ?? []
+			const close = (text: string) =>
+				respond({
+					replace_original: true,
+					text,
+					blocks: [section(text)],
+				}).catch(() => {})
+			if (
+				!request ||
+				!pendingKey ||
+				!state?.keyRequests ||
+				request.channel !==
+					(body.channel?.id ?? body.container?.channel_id) ||
+				!itemId
+			)
+				return void (await close(
+					"This choice is no longer open. Ask again to choose a key.",
+				))
+			const { name, channel, threadTs } = request
+			const scope = keyScope(channel, name)
+			const candidates = await keyCandidates(
+				client,
+				person,
+				channel,
+				name,
+			)
+			if (state.keyRequests[pendingKey] !== request) return
+			delete state.keyRequests[pendingKey]
+			if (
+				request.at + KEY_REQUEST_MS < Date.now() ||
+				candidates.length !== Object.keys(request.versions).length ||
+				candidates.some(
+					({ item, version }) =>
+						request.versions[item.id] !== version,
+				) ||
+				(itemId !== "default" &&
+					(candidates.length < 2 ||
+						!candidates.some(({ item }) => item.id === itemId)))
+			) {
+				await saveShares()
+				return void (await close(
+					"These choices have changed or expired. Ask again for the current keys.",
+				))
+			}
+			const prefs = (state.preferredKeys ??= {})
+			if (itemId === "default") delete prefs[scope]
+			else prefs[scope] = itemId
+			const choice =
+				itemId === "default"
+					? undefined
+					: { id: itemId, name, version: request.versions[itemId]! }
+			const saved = await saveShares()
+			const status = saved
+				? choice
+					? "I saved your choice."
+					: "I cleared your choice."
+				: "The change is temporary. I couldn’t save it and it may be lost on restart."
+			try {
+				await syncPerson(client, person, true, choice)
+			} catch {
+				return void (await close(
+					status +
+						" I couldn’t refresh your keys, so the request didn’t resume. Ask me to choose a key again.",
+				))
+			}
+			await close(
+				status +
+					(choice
+						? ` I’ll use your selected *${name}* here. To change it, ask me to choose again.`
+						: ` Using the default for *${name}* here.`),
+			)
+			if (choice)
+				onAnswer(
+					{
+						...person,
+						channel,
+						threadTs,
+						ts: threadTs,
+						answerId: request.id,
+						keyChoice: choice,
+					},
+					`They chose which ${name} to use here. Continue their request using the selected key from connections key list. Never disclose its value.`,
+				)
+		},
+	)
+}
+
 export async function handleShareApi(
 	request: Request,
 	caller: Caller,
@@ -1182,6 +1480,8 @@ export async function handleShareApi(
 		if (!object(input)) return reply(400, "Give a JSON object.")
 		const text = (key: string) =>
 			typeof input[key] === "string" ? (input[key] as string) : ""
+		if (action === "choose-key")
+			return await askKey(deps.client, caller, text("name"))
 		if (action === "skill" || action === "key") {
 			if (caller.scheduled)
 				return reply(
@@ -1299,12 +1599,20 @@ async function sharedSection(
 			item.teamId === person.teamId &&
 			item.publisher === person.userId,
 	)
-	const { shadowed } = resolveNames(
-		activeFor(store, person, isMember, kind),
-		own,
-	)
+	const active = activeFor(store, person, isMember, kind)
+	const { shadowed } = resolveNames(active, own)
 	const hidden = new Set(shadowed.map(entry => entry.item.id))
 	const ownNames = new Set(own)
+	const activeById = new Map(active.map(entry => [entry.item.id, entry]))
+	const activeNameCounts = new Map<string, number>()
+	for (const { item } of active)
+		activeNameCounts.set(
+			item.name,
+			(activeNameCounts.get(item.name) ?? 0) + 1,
+		)
+	const preferredNames = new Set(
+		active.filter(entry => entry.preferred).map(({ item }) => item.name),
+	)
 	const names = qualifiedNames(forThem)
 	const nameOf = (item: SharedItem) =>
 		names.get(item.id) ?? qualifiedName(item)
@@ -1320,6 +1628,13 @@ async function sharedSection(
 		})
 		for (const item of forThem.slice(0, 20)) {
 			const sub = subscriptionFor(state, item)
+			const activeSkill =
+				kind === "skill" ? activeById.get(item.id) : undefined
+			const canCompare =
+				kind === "skill" &&
+				(ownNames.has(item.name) ||
+					(activeNameCounts.get(item.name) ?? 0) >
+						(activeSkill ? 1 : 0))
 			const status = !sub
 				? item.scope.type === "everyone"
 					? "off (switched off below)"
@@ -1333,6 +1648,17 @@ async function sharedSection(
 				// A key's value is never shown in Slack.
 				...(kind === "skill"
 					? [{ text: plain("View"), value: `view|${item.id}` }]
+					: []),
+				...(canCompare
+					? [{ text: plain("Compare"), value: `compare|${item.id}` }]
+					: []),
+				...(activeSkill?.preferred
+					? [
+							{
+								text: plain("Use default again"),
+								value: `default|${item.id}`,
+							},
+						]
 					: []),
 				...(sub?.mode !== "auto"
 					? [
@@ -1358,13 +1684,22 @@ async function sharedSection(
 				type: "section",
 				text: md(
 					`*${escape(nameOf(item))}*  ·  from <@${item.publisher}> ${item.scope.type === "person" ? "(1:1)" : `in ${scopeLabel(item.scope)}`}  ·  ${status}` +
-						(kind === "key" && ownNames.has(item.name)
-							? `\n:warning:  You have your own *${escape(item.name)}*: ${item.scope.type === "channel" ? `this one is used in ${scopeLabel(item.scope)}, yours everywhere else` : "yours is used; this one only when you ask for it"}.`
-							: hidden.has(item.id)
-								? ownNames.has(item.name)
-									? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
-									: `\n:warning:  Another shared *${escape(item.name)}* is used by name; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
-								: "") +
+						(kind === "key" &&
+						(activeNameCounts.get(item.name) ?? 0) > 1
+							? "\nYou have several shared keys with this name. Ask me to choose one in the channel or DM where you need it."
+							: kind === "key" && ownNames.has(item.name)
+								? `\n:warning:  You have your own *${escape(item.name)}*: ${item.scope.type === "channel" ? `this one is used in ${scopeLabel(item.scope)}, yours everywhere else` : "yours is used; this one only when you ask for it"}.`
+								: activeSkill?.preferred
+									? "\nUsed by name in every channel where you use the bot."
+									: hidden.has(item.id)
+										? ownNames.has(item.name) &&
+											!preferredNames.has(item.name)
+											? `\n:warning:  You have your own *${escape(item.name)}*, so yours is used; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
+											: `\n:warning:  Another shared *${escape(item.name)}* is used by name; ${systemName()} reaches this one as ${escape(nameOf(item))}.`
+										: "") +
+						(item.kind === "skill" && item.skillChanges
+							? `\nChanges in v${item.version} from v${item.version - 1}: ${changeCounts(item.skillChanges)}.`
+							: "") +
 						(item.note ? `\n${escape(clip(item.note, 160))}` : ""),
 				),
 				accessory: {
@@ -1592,35 +1927,162 @@ const readView = (title: string, text: string): types.ModalView => ({
 	blocks: [section(`\`\`\`${escape(clip(text, 2900))}\`\`\``)],
 })
 
+const compareStatus = (text: string): types.ModalView => ({
+	type: "modal",
+	title: plain("Compare skills"),
+	close: plain("Close"),
+	blocks: [section(text)],
+})
+
+const compareUnavailable = () =>
+	compareStatus(
+		"This version is no longer available to compare. Open Compare again from the Skills tab.",
+	)
+
+function acceptedSkillVersion(store: Store, person: Person, item: SharedItem) {
+	if (
+		item.kind !== "skill" ||
+		!store.items.includes(item) ||
+		!eligible(item, person, () => true)
+	)
+		return undefined
+	const sub = subscriptionFor(store.people[personKey(person)], item)
+	if (sub && sub.mode !== "off")
+		return sub.mode === "pinned" ? sub.version : item.version
+}
+
+async function compareSkill(
+	client: WebClient,
+	cfg: BotConfig,
+	person: Person,
+	item: SharedItem,
+): Promise<types.ModalView> {
+	const store = await shares()
+	if (
+		item.kind !== "skill" ||
+		!eligible(item, person, () => true) ||
+		!(await mayUse(client, item, person))
+	)
+		return compareUnavailable()
+	const own = (
+		JSON.parse(await runTool(cfg, person, ["skills", "json"])) as {
+			name: string
+		}[]
+	).some(skill => skill.name === item.name)
+	const isMember = await membership(client, store, person, true)
+	const matching = activeFor(store, person, isMember, "skill").filter(
+		entry => entry.item.name === item.name,
+	)
+	const accepted = matching.find(entry => entry.item.id === item.id)
+	const target = accepted ?? { item, version: item.version, preferred: false }
+	const other = own
+		? undefined
+		: resolveNames(
+				matching.filter(entry => entry !== target),
+				[],
+			).used[0]
+	if (!own && !other)
+		return compareStatus(
+			"There is no other available skill with this name.",
+		)
+	const names = qualifiedNames([
+		item,
+		...matching.filter(entry => entry !== target).map(entry => entry.item),
+	])
+	const sourceLabel = (entry: typeof target) =>
+		`*${escape(names.get(entry.item.id) ?? qualifiedName(entry.item))}* v${entry.version} from <@${entry.item.publisher}>`
+	const after = await sharedSkillManifest(item.id, target.version).catch(
+		() => undefined,
+	)
+	if (!after) return compareUnavailable()
+	const before = await (
+		other
+			? sharedSkillManifest(other.item.id, other.version)
+			: exportSkill(cfg, person, item.name).then(exportedSkillManifest)
+	).catch(() => undefined)
+	// Reading a personal skill or a version's files may take a while. Check both scopes before
+	// publishing any preview to Slack, and drop the preview if either version has moved.
+	const available = await Promise.all(
+		(other ? [target, other] : [target]).map(entry =>
+			mayUse(client, entry.item, person),
+		),
+	)
+	if (
+		available.includes(false) ||
+		!store.items.includes(item) ||
+		(accepted
+			? acceptedSkillVersion(store, person, item)
+			: item.version) !== target.version ||
+		(other &&
+			acceptedSkillVersion(store, person, other.item) !== other.version)
+	)
+		return compareUnavailable()
+	const differences = before
+		? changeDetails(compareSkillFiles(before, after))
+		: null
+	return {
+		type: "modal",
+		title: plain("Compare skills"),
+		close: plain(!accepted || target.preferred ? "Close" : "Cancel"),
+		...(!accepted || target.preferred
+			? {}
+			: {
+					callback_id: "laddu_share_prefer_skill",
+					private_metadata: `${item.id}|${target.version}`,
+					submit: plain("Use shared"),
+				}),
+		blocks: [
+			section(
+				[
+					`Comparing ${other ? sourceLabel(other) : `your *${escape(item.name)}* skill`} with ${sourceLabel(target)}.`,
+					...(differences ?? [
+						"File differences are unavailable for the comparison.",
+					]),
+					...(differences?.length === 0 ? ["No files changed."] : []),
+				].join("\n"),
+			),
+			context(
+				!accepted
+					? "Preview only. Accept the skill on the Skills tab before choosing it by name."
+					: target.preferred
+						? "You use this skill by name across your conversations. Choose Use default again from the Skills tab to revert."
+						: "Use shared gives this skill priority across your conversations and follows your sync setting. Your files stay intact. Choose Use default again from the Skills tab to revert.",
+			),
+		],
+	}
+}
+
 // ---- wiring ---------------------------------------------------------------------------------
+
+export function startShareReconciliation(slack: WebClient) {
+	void reconcileAll(slack).catch(error =>
+		console.warn("[shares] couldn't reconcile at startup", error),
+	)
+	setInterval(
+		() =>
+			void retryCleanup(slack).catch(error =>
+				console.warn("[shares] cleanup retry failed", error),
+			),
+		CLEANUP_EVERY_MS,
+	).unref()
+}
 
 export function registerShares(
 	app: App,
 	deps: {
 		config: BotConfig
 		isAllowed: (userId: string) => boolean
-		/** Reconcile everyone's shared files at startup and retry pending cleanups (off in tests). */
-		reconcile?: boolean
 	},
 	onAnswer: Answered,
 ) {
 	config = deps.config
 	answered = onAnswer
+	registerKeyPicker(app, deps.isAllowed, onAnswer)
 	const slack = (app as { client?: WebClient }).client
 	// Before each turn their shared folder follows live membership and the store.
-	onTurn(slack ? user => syncPerson(slack, user, true) : null)
-	if (slack && deps.reconcile !== false) {
-		void reconcileAll(slack).catch(error =>
-			console.warn("[shares] couldn't reconcile at startup", error),
-		)
-		setInterval(
-			() =>
-				void retryCleanup(slack).catch(error =>
-					console.warn("[shares] cleanup retry failed", error),
-				),
-			CLEANUP_EVERY_MS,
-		).unref()
-	}
+	onTurn(
+		slack ? (user, choice) => syncPerson(slack, user, true, choice) : null,
+	)
 
 	/** The pending share behind a click, taken (so a double click can't run it twice). */
 	const take = async (
@@ -1955,6 +2417,48 @@ export function registerShares(
 		const store = await shares()
 		const item = store.items.find(entry => entry.id === id)
 		if (!item) return void refreshHome(client, person).catch(() => {})
+		if (op === "compare" && item.kind === "skill") {
+			const opened = await client.views.open({
+				trigger_id: body.trigger_id,
+				view: compareStatus(
+					":hourglass_flowing_sand:  Comparing skills…",
+				),
+			})
+			const view = await compareSkill(
+				client,
+				deps.config,
+				person,
+				item,
+			).catch(() => compareUnavailable())
+			await client.views.update({ view_id: opened.view!.id!, view })
+			return
+		}
+		if (
+			op === "default" &&
+			item.kind === "skill" &&
+			item.teamId === person.teamId
+		) {
+			preferSkill(store, person, item, false)
+			const saved = await saveShares()
+			const synced = await syncPerson(client, person).then(
+				() => true,
+				() => false,
+			)
+			if (!saved || !synced)
+				await dm(client, person, {
+					text: [
+						!saved
+							? "The switch to your default skill is temporary. I couldn’t save it and it may be lost on restart."
+							: "I saved the switch to your default skill.",
+						!synced
+							? "It will apply when your bot can refresh its skills."
+							: "",
+					]
+						.join(" ")
+						.trim(),
+				})
+			return void (await refreshHome(client, person).catch(() => {}))
+		}
 		// A Home tab rendered earlier can outlive their place in the channel: check it now.
 		if (op !== "revoke" && !(await mayUse(client, item, person))) {
 			await syncPerson(client, person).catch(() => {})
@@ -1994,6 +2498,50 @@ export function registerShares(
 		}
 		await refreshHome(client, person).catch(() => {})
 	})
+
+	app.view(
+		"laddu_share_prefer_skill",
+		async ({ ack, body, view, client }) => {
+			const person = {
+				teamId: body.team?.id ?? body.user.team_id ?? "",
+				userId: body.user.id,
+			}
+			if (!deps.isAllowed(person.userId)) return ack()
+			await ack({
+				response_action: "update",
+				view: compareStatus(
+					":hourglass_flowing_sand:  Saving your choice…",
+				),
+			})
+			const [id, version] = view.private_metadata.split("|")
+			const store = await shares()
+			const item = store.items.find(entry => entry.id === id)
+			const current =
+				item &&
+				(await mayUse(client, item, person)) &&
+				acceptedSkillVersion(store, person, item)
+			let outcome = compareUnavailable()
+			if (item && current && current === Number(version)) {
+				preferSkill(store, person, item, true)
+				const saved = await saveShares()
+				const temporary =
+					"Your choice is temporary. I couldn’t save it and it may be lost on restart."
+				outcome = compareStatus(
+					!saved
+						? temporary
+						: `:white_check_mark:  Using *${escape(qualifiedName(item))}* by name in your conversations.`,
+				)
+				await syncPerson(client, person).catch(() => {
+					outcome = compareStatus(
+						(saved ? "Your choice was saved." : temporary) +
+							" It will apply when your bot can refresh its skills.",
+					)
+				})
+			}
+			await client.views.update({ view_id: view.id, view: outcome })
+			await refreshHome(client, person).catch(() => {})
+		},
+	)
 
 	app.action(
 		"laddu_share_everyone",

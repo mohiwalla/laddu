@@ -748,6 +748,7 @@ export function outsideAction(request: ApiRequest): string | null {
 			// Posting a share's card or revoking one: done again on a replay, it would be repeated.
 			if (method !== "POST") return null
 			const what = `the ${action === "key" || text(body?.kind) === "key" ? "key" : "skill"} ${text(body?.name)}`
+			if (action === "choose-key") return "asked which shared key to use"
 			if (action === "revoke") return `stopped sharing ${what}`
 			return action === "skill" || action === "key"
 				? `asked to share ${what} with ${text(body?.to)}`

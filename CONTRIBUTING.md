@@ -57,6 +57,18 @@ Run tests with `bun run test`, from the root or inside an app. Don't run `bun te
 apps/api's test preload (`apps/api/test-setup.ts`) gives tests their own data directory, and the
 root run skips it, so tests could write into a running bot's data.
 
+### Verify sharing and one-time retries
+
+Run `bun run test --force` from the root. The Slack tests use simulated users, messages,
+membership and button clicks. They cover stale approvals, duplicate deliveries, key choices,
+revocation and one-time engine retries. They send no Slack messages.
+
+With Docker available, run `bun apps/api/scripts/verify-sharing.ts` from the root. This builds
+the runtime if needed, then runs a disposable container without networking, real credentials
+or user volumes. It checks both sides of a same-name skill choice using Codex and OpenCode
+discovery, checks the Claude and Antigravity links, and verifies that the personal file survives.
+Real Slack rendering, live clicks and provider sign-ins require separate verification.
+
 ## Formatting
 
 Prettier: tabs, no semicolons, double quotes. Markdown and YAML use two spaces.

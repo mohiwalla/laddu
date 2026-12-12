@@ -25,10 +25,10 @@ variable the server expects. A new MCP server's tools are there from their next 
 Keys others shared with them are read-only files, /opt/laddu/shared/keys/<share>/NAME (one folder
 per share; `connections key list` shows each one's path). Their own key is never replaced. When both exist, $NAME is the
 shared one only in the channel it was shared into, theirs everywhere else; with several shared
-ones and none of theirs, $NAME isn't set: ask them once which to use (`slack ask`) and remember it.
+ones and no clear winner, use `share choose-key NAME` to ask privately and remember the choice here.
 
 For the bot (not for you to use): connections json, connections key save NAME [--note "…"] (the
-value on stdin), connections key export NAME, connections sync (rewrites each agent's MCP config).
+value on stdin), connections key export NAME, connections sync, connections agy-run.
 """
 import argparse
 import json
@@ -37,6 +37,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,7 +48,6 @@ STATE = DIR / "connections.json"
 CODEX_MCP = DIR / "mcp.toml"
 OPENCODE_MCP = DIR / "opencode.json"
 CLAUDE_MCP = DIR / "claude-mcp.json"
-AGY_MCP = DIR / "agy-mcp.json"
 KEY_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 MCP_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 # Built in (codex-config.ts, acp-turn.ts).
@@ -90,7 +90,7 @@ def key_value(name):
 
 def save(state):
     write_private(STATE, json.dumps(state, indent=2) + "\n")
-    toml, opencode, claude, agy = [], {}, {}, {}
+    toml, opencode, claude = [], {}, {}
     for name, server in sorted(state["mcp"].items()):
         toml.append(f"\n[mcp_servers.{name}]")
         if "url" in server:
@@ -111,14 +111,6 @@ def save(state):
                 "url": server["url"],
                 **({"headers": {header: value.replace("{env:", "${") for header, value in sent.items()}} if sent else {}),
             }
-            # Antigravity doesn't expand ${KEY} in mcp_config.json, so resolve saved keys into the 0600 file.
-            agy_headers = {header: val for header, key in headers.items() if (val := key_value(key))}
-            if server.get("bearer") and (val := key_value(server["bearer"])):
-                agy_headers["Authorization"] = f"Bearer {val}"
-            agy[name] = {
-                "serverUrl": server["url"],
-                **({"headers": agy_headers} if agy_headers else {}),
-            }
         else:
             command, *args = server["command"]
             toml.append(f"command = {json.dumps(command)}")
@@ -135,17 +127,57 @@ def save(state):
                 "args": args,
                 **({"env": {key: f"${{{key}}}" for key in server["env"]}} if server.get("env") else {}),
             }
-            agy_env = {key: val for key in (server.get("env") or []) if (val := key_value(key))}
-            agy[name] = {
-                "command": command,
-                "args": args,
-                **({"env": agy_env} if agy_env else {}),
-            }
-    # Read by scripts/codex-docker.sh, opencode-docker.sh and agy-docker.sh before each run; Claude Code's by claude.ts.
+    # Read by scripts/codex-docker.sh and opencode-docker.sh before each run; Claude Code's by claude.ts.
     write_private(CODEX_MCP, ("# Written by `connections`; edits are overwritten.\n" + "\n".join(toml) + "\n") if toml else "")
     write_private(OPENCODE_MCP, json.dumps({"mcp": opencode}, indent=2) + "\n")
     write_private(CLAUDE_MCP, json.dumps({"mcpServers": claude}, indent=2) + "\n")
-    write_private(AGY_MCP, json.dumps({"mcpServers": agy}, indent=2) + "\n")
+
+
+def agy_servers(state, keys):
+    servers = {}
+    for name, server in sorted(state["mcp"].items()):
+        if "url" in server:
+            headers = {header: keys[key] for header, key in (server.get("headers") or {}).items()
+                       if key in keys}
+            if val := keys.get(server.get("bearer")):
+                headers["Authorization"] = f"Bearer {val}"
+            servers[name] = {"serverUrl": server["url"], "headers": headers}
+        else:
+            command, *args = server["command"]
+            env = {key: keys[key] for key in (server.get("env") or []) if key in keys}
+            servers[name] = {"command": command, "args": args, "env": env}
+    return servers
+
+
+def agy_run(state, key_names, args):
+    """Use a private Gemini directory for this turn's MCP config and link back to durable state."""
+    turn = os.environ.get("LADDU_TURN", "")
+    command = [f"agy[turn={turn}]", *args]
+    if not state["mcp"]:
+        os.execvp("agy", command)
+    # The wrapper supplies the names exported from key files. Leave other environment variables out.
+    keys = {name: value for name in key_names if (value := os.environ.get(name))}
+    gemini = HOME / ".gemini"
+    with tempfile.TemporaryDirectory(prefix="laddu-agy-", dir="/dev/shm") as temp:
+        run_dir = Path(temp)
+        config_dir = run_dir / "config"
+        config_dir.mkdir()
+        for source, target, exclude in ((gemini, run_dir, "config"),
+                                        (gemini / "config", config_dir, "mcp_config.json")):
+            for item in source.iterdir():
+                if item.name != exclude:
+                    (target / item.name).symlink_to(item)
+        # agy persists MCP server options sent through ACP with the conversation. Instead, give
+        # it a config file through an inherited descriptor. It has no on-disk name or lifetime
+        # beyond the processes holding the descriptor, even if the turn is killed.
+        with tempfile.TemporaryFile(mode="w+", dir=temp) as config:
+            json.dump({"mcpServers": agy_servers(state, keys)}, config)
+            config.flush()
+            fd = config.fileno()
+            (config_dir / "mcp_config.json").symlink_to(f"/proc/self/fd/{fd}")
+            result = subprocess.run([*command, "--gemini-dir", temp],
+                                    executable="agy", pass_fds=(fd,))
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
 def now():
@@ -262,7 +294,8 @@ def shared_keys():
     except (OSError, subprocess.SubprocessError):
         lines = []
     used = dict(line.split("=", 1) for line in lines if "=" in line)
-    return [{**item, "in_env": used.get(item["name"]) == item["path"]}
+    return [{**item, "in_env": used.get(item["name"]) == item["path"],
+             "ambiguous": used.get(item["name"]) == ""}
             for item in items if item.get("kind") == "key"]
 
 
@@ -275,6 +308,13 @@ def show_keys(found):
         lines += [f"  {item['qualified']}  from {item['scope']}" + (f" — {item['note']}" if item.get("note") else "")
                   + f"\n    {item['path']}" + ("  ($" + item["name"] + " here)" if item["in_env"] else "")
                   for item in shared]
+        personal = {key["name"] for key in found["keys"]}
+        for name in sorted({item["name"] for item in shared}):
+            matches = [item for item in shared if item["name"] == name]
+            if len(matches) > 1 and not any(item["in_env"] for item in matches) and (
+                name not in personal or matches[0]["ambiguous"]
+            ):
+                lines.append(f"  Before using {name}, run `share choose-key {name}` to ask them privately. Don't guess.")
     return lines
 
 
@@ -316,6 +356,9 @@ def main():
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("json")
     commands.add_parser("sync")
+    agy = commands.add_parser("agy-run")
+    agy.add_argument("--key", action="append", default=[])
+    agy.add_argument("args", nargs=argparse.REMAINDER)
     key = commands.add_parser("key").add_subparsers(dest="action", required=True)
     request = key.add_parser("request")
     request.add_argument("name")
@@ -346,6 +389,8 @@ def main():
         return print(json.dumps(listing(state)))
     if args.command == "sync":
         return save(state)
+    if args.command == "agy-run":
+        sys.exit(agy_run(state, args.key, args.args))
     if args.command == "key" and args.action == "list":
         return print("\n".join(show_keys(listing(state))))
     if args.command == "key":
