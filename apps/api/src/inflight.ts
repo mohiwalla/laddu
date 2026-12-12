@@ -19,6 +19,8 @@ export type Inflight = {
 	running?: boolean
 	/** What it already changed outside the conversation: a restart won't start it over. */
 	actions?: string[]
+	/** Explicit one-time retries are never started again during restart recovery. */
+	retryOnRestart?: false
 }
 
 const file = `${paths.dataDir}/inflight.json`
@@ -38,8 +40,19 @@ function change(apply: (all: Record<string, Inflight>) => void): Promise<void> {
 	return next
 }
 
-export const markStarted = (key: string, trigger: Trigger) =>
-	change(all => void (all[key] = { trigger, startedAt: Date.now() }))
+export const markStarted = (
+	key: string,
+	trigger: Trigger,
+	retryOnRestart?: false,
+) =>
+	change(
+		all =>
+			void (all[key] = {
+				trigger,
+				startedAt: Date.now(),
+				retryOnRestart,
+			}),
+	)
 
 export const markReply = (
 	key: string,
@@ -69,6 +82,13 @@ export const markAction = (session: string, action: string) =>
 	})
 
 export const markDone = (key: string) => change(all => void delete all[key])
+
+/** Retry only when this turn is tracked and has recorded no writes outside the conversation. */
+export async function recordedNoActions(key: string): Promise<boolean> {
+	await chain
+	const entry = entries?.[key]
+	return Boolean(entry?.running && !entry.actions?.length)
+}
 
 /** Every turn a previous process left unfinished; clears the record. */
 export async function takeInterrupted(): Promise<Inflight[]> {

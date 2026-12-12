@@ -6,8 +6,8 @@
 # global ~/.gemini/AGENTS.md, laddu's commands go on PATH, and built-in, team and personal skills
 # ($CODEX_HOME/skills, which win on a name clash) are linked one by one into
 # ~/.gemini/config/skills, then skills others shared with them (/opt/laddu/shared) under names still free. Their keys (~/.laddu/keys) are in the environment (a GEMINI_API_KEY
-# among them, if they'd rather pay per use than sign in), and their own MCP servers are linked
-# from ~/.laddu/agy-mcp.json (written by `connections`) into ~/.gemini/config/mcp_config.json.
+# among them, if they'd rather pay per use than sign in). The wrapper gives Antigravity a private
+# MCP configuration with the keys selected for this turn.
 # The process is named agy[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
 # Keys shared with them are exported as in scripts/codex-docker.sh (`share key-env`, worked out for each turn).
 exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN "$LADDU_CONTAINER" bash -c '
@@ -25,15 +25,31 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
       if [ -f "$skill/SKILL.md" ]; then ln -sfn "${skill%/}" "$config/config/skills/$(basename "$skill")"; fi
     done
   done &&
+  agy_keys=() &&
   for key in "$HOME"/.laddu/keys/*; do
-    case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" 2>/dev/null || true ;; esac ;; esac
+    name="${key##*/}"
+    if [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] && value=$(cat "$key") && export "$name=$value" 2>/dev/null; then
+      agy_keys+=(--key "$name")
+    fi
   done &&
   for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
     name="${pair%%=*}" file="${pair#*=}"
-    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
+    [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+    if [ -n "$file" ] && value=$(cat "$file") && export "$name=$value" 2>/dev/null; then
+      agy_keys+=(--key "$name")
+    else
+      unset "$name" 2>/dev/null || true
+    fi
   done &&
   { /opt/laddu/runtime/bin/share link-skills "$config/config/skills" --flat || true; } &&
-  connections sync &&
-  ln -sfn "$HOME/.laddu/agy-mcp.json" "$config/config/mcp_config.json" &&
+  if [ "$(readlink "$config/config/mcp_config.json")" = "$HOME/.laddu/agy-mcp.json" ]; then
+    rm -f "$config/config/mcp_config.json"
+  fi &&
+  rm -f "$HOME/.laddu/agy-mcp.json" &&
   cd "$HOME/workspace" &&
-  BROWSER=true exec -a "agy[turn=$LADDU_TURN]" agy "$@"' agy "$@"
+  export BROWSER=true &&
+  if [ "$1" = acp ] && [ "$2" != --login ] && [ -n "$LADDU_CALLER" ]; then
+    exec connections agy-run "${agy_keys[@]}" "$@"
+  else
+    exec -a "agy[turn=$LADDU_TURN]" agy "$@"
+  fi' agy "$@"

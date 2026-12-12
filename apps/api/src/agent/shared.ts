@@ -15,7 +15,7 @@
  */
 import { paths } from "../config"
 import { writePrivate } from "../files"
-import type { Active, SharedItem } from "../shares"
+import type { Active, SharedItem, SkillChanges } from "../shares"
 import { qualifiedName, qualifiedNames, scopeLabel } from "../shares"
 
 export const SHARED_MOUNT = "/opt/laddu/shared"
@@ -182,8 +182,61 @@ export async function readShared(
 	return (await file.exists()) ? file.text() : null
 }
 
+type SkillManifest = Map<string, string>
+
+const fileFingerprint = (bytes: Uint8Array, executable: boolean) =>
+	`${executable}:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`
+
+export const exportedSkillManifest = (files: ExportedFile[]): SkillManifest =>
+	new Map(
+		files.map(({ path, data, executable }) => [
+			path,
+			fileFingerprint(Uint8Array.fromBase64(data), Boolean(executable)),
+		]),
+	)
+
+async function skillManifest(dir: string): Promise<SkillManifest> {
+	// A missing version is different from a skill with no additional files.
+	if (!(await Bun.file(`${dir}/SKILL.md`).exists()))
+		throw new Error("Skill files are unavailable")
+	const manifest: SkillManifest = new Map()
+	for await (const path of new Bun.Glob("**/*").scan({
+		cwd: dir,
+		dot: true,
+	})) {
+		const file = Bun.file(`${dir}/${path}`)
+		const [bytes, stat] = await Promise.all([file.bytes(), file.stat()])
+		manifest.set(path, fileFingerprint(bytes, Boolean(stat.mode & 0o111)))
+	}
+	if (!manifest.has("SKILL.md"))
+		throw new Error("Skill files are unavailable")
+	return manifest
+}
+
+export const sharedSkillManifest = (id: string, version: number) =>
+	skillManifest(contentDir(id, version))
+
+export const stagedSkillManifest = (id: string) => skillManifest(stagedDir(id))
+
+export function compareSkillFiles(
+	before: SkillManifest,
+	after: SkillManifest,
+): SkillChanges {
+	const priorPaths = [...before.keys()].sort()
+	const paths = [...after.keys()].sort()
+	return {
+		added: paths.filter(path => !before.has(path)),
+		changed: paths.filter(
+			path => before.has(path) && before.get(path) !== after.get(path),
+		),
+		removed: priorPaths.filter(path => !after.has(path)),
+	}
+}
+
 /** One entry of index.json, which the container's `share` command reads. */
 export type IndexEntry = {
+	preferred?: boolean
+	preferredIn?: string[]
 	kind: string
 	name: string
 	qualified: string
@@ -326,13 +379,15 @@ export const reservedKeyName = (name: string) =>
 	RESERVED_PREFIXES.some(prefix => name.startsWith(prefix))
 
 export function indexEntry(
-	{ item, version, mode }: Active,
+	{ item, version, mode, preferred, preferredIn }: Active,
 	qualified = qualifiedName(item),
 ): IndexEntry {
 	return {
 		kind: item.kind,
 		name: item.name,
 		qualified,
+		...(preferred ? { preferred } : {}),
+		...(preferredIn?.length ? { preferredIn } : {}),
 		qualifier: item.qualifier,
 		scope:
 			item.scope.type === "person" ? "you (1:1)" : scopeLabel(item.scope),

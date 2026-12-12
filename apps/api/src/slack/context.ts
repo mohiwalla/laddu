@@ -35,6 +35,7 @@ type SlackMessage = {
 	user?: string
 	bot_id?: string
 	text?: string
+	edited?: { ts?: string }
 	subtype?: string
 	files?: SlackFile[]
 	/** Set on thread parents. */
@@ -805,6 +806,8 @@ export type TurnInput = {
 	linked: string[]
 	/** True for a plain message trigger with no unseen messages left (already seen or deleted). */
 	empty?: boolean
+	/** The version of the triggering Slack message, for a later explicit retry. */
+	sourceVersion?: string
 }
 
 /**
@@ -826,6 +829,7 @@ export async function buildTurnInput(options: {
 		session,
 		contextMessages,
 	)
+	const source = seen.find(message => message.ts === trigger.ts)
 	const people = new Set<string>([trigger.userId])
 	const lines = await Promise.all(
 		messages.map(message =>
@@ -970,5 +974,17 @@ export async function buildTurnInput(options: {
 			.filter(conversation => "messages" in conversation)
 			.map(conversation => linkKey(conversation.link)),
 		empty: !trigger.via && !request && messages.length === 0,
+		sourceVersion: source
+			? new Bun.CryptoHasher("sha256")
+					.update(
+						JSON.stringify([
+							source.user,
+							source.text,
+							source.edited?.ts,
+							source.files?.map(file => file.id),
+						]),
+					)
+					.digest("hex")
+			: undefined,
 	}
 }
