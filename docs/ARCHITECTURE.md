@@ -627,8 +627,12 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   publisher (`sales/lead-research (@kamal)`) only when two shares a person sees would read the
   same (`qualifiedNames`). Before every turn the wrappers run `share link-skills`, which links
   shared skills in for each agent (by `index.json`'s paths) under names still free: personal,
-  built-in and team skills always win; of shared ones, the current channel's, then 1:1, other
-  channels, Everyone. A shadowed one stays reachable by its path and is flagged on the Home tab
+  built-in and team skills take priority by default. Shared skills follow the current channel,
+  then 1:1, other channels and Everyone. In Home → Skills, **Compare** shows file-level changes
+  against the accepted version. **Use shared** selects that share by ID across conversations
+  until **Use default again**, unsubscribe or revoke. The original files stay untouched.
+  Auto-sync notices and Home report additions, changes and removals without showing file contents.
+  A shadowed skill stays reachable by its path and is flagged on the Home tab
   (yours, or another shared one, is used by name), which also shows each shared skill's source, scope,
   version and sync mode (View, Pin, Auto-sync, Unsubscribe) and what the person shared (Stop
   sharing). Rules that keep this honest:
@@ -680,8 +684,11 @@ Adapted from [Hermes Agent](https://github.com/nousresearch/hermes-agent) (MIT, 
   prints `NAME=PATH` from that turn's channel (`LADDU_CALLER`) and writes nothing, so concurrent
   turns in different channels can't swap keys. The key shared into the current channel wins over
   theirs, theirs wins elsewhere, a lone shared key is used when they have none, and several
-  leave it unset so laddu asks once. `connections key list` shows each with where it's from and
-  what it's for. Stopping a share removes it from every container at once, stops every running
+  leave it unset. When multiple keys match the channel, the wrapper also unsets the personal
+  fallback. `share choose-key NAME` sends a private picker for the active subscriptions. The
+  selected share ID is saved for that user, workspace, channel or DM and key name. A choice
+  expires with the share or subscription. The picker rechecks membership and versions on click.
+  `connections key list` shows each key's source, purpose and active selection. Stopping a share removes it from every container at once, stops every running
   turn that could read it, whatever started it (a message, a scheduled task, an automation:
   `runTurn` tracks each turn with the shares laid out in its folder while it runs, `trackTurn` and
   `stopTurnsLoading` in `agent/shared.ts`; those people get a DM saying why), and DMs the
@@ -755,7 +762,16 @@ everything for them runs on it, background memory reviews included. First-time u
 agent pick who aren't signed in yet — and anyone who hits OpenCode's shared free-tier limit — get a
 private connect card offering **Connect ChatGPT**, **Connect Claude**, and **Connect Antigravity**
 right where they asked; connecting any of them saves their agent preference and picks up the request
-automatically. Another agent is
+automatically.
+
+A paid usage limit can offer a private **Retry with…** button for each other connected,
+available paid engine. Each button targets the original Slack message and expires after 15 minutes,
+a restart, Stop or a newer request in that thread. The bot checks the message again on click.
+It skips the offer after tool activity, recorded writes, or an approval callback. The one-time
+attempt leaves the saved engine and original agent session alone. Interrupted retries never
+replay at startup.
+
+Another agent is
 [OpenCode](https://opencode.ai) on its free models: no sign-in, no plan. Free models may keep what
 they're sent; laddu is experimental, so that's accepted.
 
@@ -825,9 +841,11 @@ own OAuth token in `~/.gemini/antigravity-cli/` on their volume; laddu keeps not
 
 `scripts/agy-docker.sh` gives it the same persona (as global `~/.gemini/AGENTS.md`), commands,
 skills (built-in, team and personal, linked one by one into `~/.gemini/config/skills`), and desktop
-(passed as an ACP `mcpServers` entry) as Codex; the person's own MCP servers are written by
-`connections` to `~/.laddu/agy-mcp.json` (mode `0600`, keys resolved) and linked to
-`~/.gemini/config/mcp_config.json`.
+(passed as an ACP `mcpServers` entry) as Codex. For a Slack turn with user-configured MCP servers,
+`connections agy-run` gives the CLI a temporary Gemini directory backed by shared memory and
+links its persistent state. Its MCP config points to an anonymous file descriptor containing only
+the selected file-backed keys. This keeps credentials out of the saved ACP conversation options
+and avoids concurrent turns replacing each other's configuration.
 
 ## Roadmap
 

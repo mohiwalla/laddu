@@ -60,6 +60,16 @@ import {
 } from "./reply"
 import { AgentSessions } from "./agent-sessions"
 import {
+	beginEngineRetryRequest,
+	cancelEngineRetry,
+	engineAvailable,
+	finishEngineRetryRequest,
+	isCurrentRetryRequest,
+	offerEngineRetry,
+	registerEngineRetry,
+	type EngineRetry,
+} from "./engine-retry"
+import {
 	attributionEnabled,
 	configFor,
 	preferences,
@@ -95,6 +105,7 @@ import {
 	markReply,
 	markRunning,
 	markStarted,
+	recordedNoActions,
 	takeInterrupted,
 	watchScheduled,
 } from "../inflight"
@@ -319,9 +330,10 @@ async function handle(
 	config: BotConfig,
 	botUserId: string,
 	trigger: Trigger,
-	options?: { skipDedupe?: boolean },
+	options?: { skipDedupe?: boolean; retry?: EngineRetry },
 ) {
 	if (!options?.skipDedupe && !firstDelivery(trigger)) return
+	const retry = options?.retry
 	joinThread(trigger)
 	const threadTs = trigger.threadTs ?? trigger.ts
 	// Untagged in a thread with others: laddu may decide it isn't for it, so it shows nothing
@@ -342,6 +354,7 @@ async function handle(
 			withdrawApprovals(client, key),
 			withdrawQuestions(client, key),
 			cancelSignInContinuations(key),
+			cancelEngineRetry(key),
 		].some(Boolean)
 		if (stopped || withdrawn)
 			await react(client, trigger.channel, trigger.ts, "white_check_mark")
@@ -356,25 +369,37 @@ async function handle(
 				.catch(() => {})
 		return
 	}
+	const retryRequest = retry?.request ?? beginEngineRetryRequest(key, trigger)
+	const staleRetry =
+		"This retry is no longer available. Send a new message to try again."
 	// laddu asked them something here (`slack ask`): a typed reply answers it, as their next message.
 	// For quiet group replies, defer closing until the model accepts the message (doesn't [SKIP]).
 	const hasTypedWords = Boolean(ownWords(trigger))
-	if (!quiet && hasTypedWords) closeWithMessage(client, key)
+	if (!retry && !quiet && hasTypedWords) closeWithMessage(client, key)
 	// laddu is already working on something of theirs here: this message goes into that turn.
 	if (
+		!retry &&
 		steering.has(key) &&
 		(await steerInto(client, config, botUserId, trigger, key))
-	)
+	) {
+		finishEngineRetryRequest(retryRequest)
 		return
+	}
 	// Keyed by request, not session: several can be queued for one thread.
-	const inflightKey = triggerKey(trigger)
+	const inflightKey = retry
+		? `${triggerKey(trigger)}:engine-retry`
+		: triggerKey(trigger)
 	const agent = agentSessions.track(client, {
 		channel: trigger.channel,
 		threadTs,
 		userId: trigger.userId,
 		teamId: trigger.teamId,
 	})
-	await markStarted(inflightKey, trigger).catch(() => {})
+	await (
+		retry
+			? markStarted(inflightKey, trigger, false)
+			: markStarted(inflightKey, trigger)
+	).catch(() => {})
 
 	await serialize(key, async () => {
 		await markRunning(inflightKey).catch(() => {})
@@ -384,6 +409,8 @@ async function handle(
 		let reply: Reply | undefined
 		let started = false
 		let agentName: BotConfig["agent"] | undefined
+		let replaySafe = true
+		let sourceVersion: string | undefined
 		const user = { teamId: trigger.teamId, userId: trigger.userId }
 		const turnTarget = {
 			...user,
@@ -392,12 +419,20 @@ async function handle(
 			scheduled: false,
 		}
 		try {
-			const personal = await configFor(config, user)
+			if (retry && !isCurrentRetryRequest(retryRequest))
+				return await retry.explain(staleRetry)
+			if (retry && !(await engineAvailable(config, user, retry.engine)))
+				return await retry.explain(
+					"That engine is unavailable. Send a new message to try again.",
+				)
+			const personal = await configFor(config, user, retry?.engine)
 			agentName = personal.agent
 			// Their agent's own conversation; one from another agent (they switched) starts over.
-			let session = await getSession(key).then(found =>
-				found?.agent === personal.agent ? found : undefined,
-			)
+			let session = retry
+				? undefined
+				: await getSession(key).then(found =>
+						found?.agent === personal.agent ? found : undefined,
+					)
 			// An earlier turn already included this message (out-of-order delivery or steering).
 			if (
 				isPlainMessageTrigger(trigger) &&
@@ -405,6 +440,22 @@ async function handle(
 				Number(trigger.ts) <= Number(session.lastSeenTs)
 			)
 				return
+			const readInput = () =>
+				buildTurnInput({
+					client,
+					trigger,
+					session,
+					botUserId,
+					contextMessages: config.contextMessages,
+				})
+			const retryInput = retry ? await readInput() : undefined
+			if (
+				retry &&
+				(retryInput?.sourceVersion !== retry.sourceVersion ||
+					!isCurrentRetryRequest(retryRequest))
+			)
+				return await retry.explain(staleRetry)
+			if (retry) quiet = false
 			const as = await postAs(user)
 			if (!quiet) {
 				await agent.start(as)
@@ -484,6 +535,7 @@ async function handle(
 			}
 			const onStep = (step: Step) => {
 				if (!step.notice) {
+					replaySafe = false
 					clearTurnRetry()
 					subturnSteps++
 				}
@@ -507,6 +559,19 @@ async function handle(
 				seen: newerTs(session?.lastSeenTs, trigger.ts),
 				lines: [],
 			}
+			const onSteerable = retry
+				? undefined
+				: (steer: Steer | null) => {
+						if (steer)
+							steering.set(key, {
+								steer,
+								steered,
+								promote,
+								isQuiet: () => quiet,
+							})
+						else if (steering.get(key)?.steered === steered)
+							steering.delete(key)
+					}
 			const timezone = await userTimezone(client, trigger.userId)
 			let result: TurnResult
 			for (let attempt = 1; ; attempt++) {
@@ -514,13 +579,7 @@ async function handle(
 					agent.signal.throwIfAborted()
 					subturnSteps = 0
 					// Rebuilt each attempt: after a thread reset the fresh thread needs the whole conversation.
-					turn = await buildTurnInput({
-						client,
-						trigger,
-						session,
-						botUserId,
-						contextMessages: config.contextMessages,
-					})
+					turn = retryInput ?? (await readInput())
 					if (isPlainMessageTrigger(trigger) && turn.empty) {
 						await reply.discard()
 						return
@@ -530,14 +589,20 @@ async function handle(
 						turn.attachments,
 						turn.attachments.length ? await userToken(user) : null,
 					)
+					const input = [await nameNote(user), turn.text]
+						.filter(Boolean)
+						.join("\n\n")
+					if (retry && !isCurrentRetryRequest(retryRequest)) {
+						await reply.discard()
+						return await retry.explain(staleRetry)
+					}
+					sourceVersion = turn.sourceVersion
 					result = await runTurn({
 						signal: agent.signal,
 						config: personal,
 						user,
 						threadId: session?.threadId,
-						input: [await nameNote(user), turn.text]
-							.filter(Boolean)
-							.join("\n\n"),
+						input,
 						files,
 						slack: {
 							channel: trigger.channel,
@@ -547,18 +612,9 @@ async function handle(
 						onStep,
 						onTodos: todos => reply!.todos(todos),
 						onAttribution,
-						onSteerable: steer => {
-							if (steer)
-								steering.set(key, {
-									steer,
-									steered,
-									promote,
-									isQuiet: () => quiet,
-								})
-							else if (steering.get(key)?.steered === steered)
-								steering.delete(key)
-						},
+						onSteerable,
 					})
+					replaySafe = false
 					clearUsagePause(user, personal.agent)
 					clearTurnRetry()
 					break
@@ -574,7 +630,7 @@ async function handle(
 						session = undefined
 						steered.seen = trigger.ts
 					}
-					if (!failure.retry || attempt >= MAX_ATTEMPTS)
+					if (retry || !failure.retry || attempt >= MAX_ATTEMPTS)
 						throw new TurnFailed(failure)
 					const retryId = `turn-retry-${attempt}`
 					const waitingTitle = retryStepTitle(failure)
@@ -656,17 +712,7 @@ async function handle(
 							onStep,
 							onTodos: todos => reply!.todos(todos),
 							onAttribution,
-							onSteerable: steer => {
-								if (steer)
-									steering.set(key, {
-										steer,
-										steered,
-										promote,
-										isQuiet: () => quiet,
-									})
-								else if (steering.get(key)?.steered === steered)
-									steering.delete(key)
-							},
+							onSteerable,
 						})
 						clearTurnRetry()
 						break
@@ -677,12 +723,12 @@ async function handle(
 							`[${key}] continuation ${continuations + 1} attempt ${attempt} failed (${failure.kind}):`,
 							error,
 						)
-						if (failure.resetThread) {
+						if (!retry && failure.resetThread) {
 							await deleteSession(key)
 							session = undefined
 							resumeId = undefined
 						}
-						if (!failure.retry || attempt >= MAX_ATTEMPTS)
+						if (retry || !failure.retry || attempt >= MAX_ATTEMPTS)
 							throw new TurnFailed(failure)
 						const retryId = `continue-${continuations + 1}-retry-${attempt}`
 						const waitingTitle = retryStepTitle(failure)
@@ -728,14 +774,18 @@ async function handle(
 				result = { ...next, ...resolved }
 			}
 			agent.signal.throwIfAborted()
-			await saveSession(key, {
-				agent: personal.agent,
-				threadId: result.threadId,
-				lastSeenTs: newerTs(session?.lastSeenTs, steered.seen),
-				linked: [
-					...new Set([...(session?.linked ?? []), ...turn.linked]),
-				],
-			})
+			if (!retry)
+				await saveSession(key, {
+					agent: personal.agent,
+					threadId: result.threadId,
+					lastSeenTs: newerTs(session?.lastSeenTs, steered.seen),
+					linked: [
+						...new Set([
+							...(session?.linked ?? []),
+							...turn.linked,
+						]),
+					],
+				})
 			// Untagged and not for laddu: it stays out of it.
 			if (quiet && result.text.trim() === SKIP && !result.files.length) {
 				await reply.discard()
@@ -843,10 +893,11 @@ async function handle(
 			// bring the sign-in to them privately where they asked. First-time users without a
 			// saved agent (and OpenCode free-limit hits) get a picker for all three plans.
 			if (
-				failure.kind === "auth" ||
-				failure.kind === "claude_auth" ||
-				failure.kind === "agy_auth" ||
-				failure.kind === "free_limit"
+				!retry &&
+				(failure.kind === "auth" ||
+					failure.kind === "claude_auth" ||
+					failure.kind === "agy_auth" ||
+					failure.kind === "free_limit")
 			) {
 				const where = { channel: trigger.channel, threadTs }
 				const picked =
@@ -893,9 +944,10 @@ async function handle(
 					return
 				}
 			}
-			const message = failure.resetThread
-				? `${failure.message} It starts fresh now; send your message again.`
-				: failure.message
+			const message =
+				!retry && failure.resetThread
+					? `${failure.message} It starts fresh now; send your message again.`
+					: failure.message
 			if (reply)
 				await reply
 					.fail(message)
@@ -908,6 +960,30 @@ async function handle(
 			// Couldn't even post there (e.g. not in that channel): tell them directly.
 			else await notifyDirectly(client, trigger, message)
 			await react(client, trigger.channel, trigger.ts, "x")
+			// A callback from an approval or sign-in can already have completed work.
+			if (
+				!retry &&
+				trigger.via !== "answer" &&
+				replaySafe &&
+				sourceVersion &&
+				agentName &&
+				failure.kind === "usage_limit" &&
+				isCurrentRetryRequest(retryRequest) &&
+				(await recordedNoActions(inflightKey))
+			)
+				await offerEngineRetry(
+					client,
+					config,
+					retryRequest,
+					agentName,
+					failure.message,
+					sourceVersion,
+				).catch(failed =>
+					console.warn(
+						`[${key}] couldn't offer an engine retry`,
+						failed,
+					),
+				)
 		} finally {
 			clearTurnAttribution(turnTarget)
 			forgetWords(key)
@@ -918,6 +994,7 @@ async function handle(
 			}
 			await agent.finish()
 			await markDone(inflightKey).catch(() => {})
+			finishEngineRetryRequest(retryRequest)
 		}
 	})
 }
@@ -1010,10 +1087,13 @@ export async function resumeInterrupted(
 		reply,
 		list,
 		actions,
+		retryOnRestart,
 	} of await takeInterrupted()) {
 		// Starting over would do these again (a second DM, a second PR…), so it's left to them.
 		const retry =
-			Date.now() - startedAt < RESUME_WITHIN_MS && !actions?.length
+			retryOnRestart !== false &&
+			Date.now() - startedAt < RESUME_WITHIN_MS &&
+			!actions?.length
 		const note = actions?.length
 			? `_${systemName()} restarted mid-answer, after it had already:_\n${actions.map(action => `• ${action}`).join("\n")}\n_It didn't start over, so none of that happens twice. Send your message again for the rest._`
 			: retry
@@ -1058,6 +1138,12 @@ export function registerHandlers(
 		userId !== undefined &&
 		userId !== botUserId &&
 		(config.allowedUsers === "*" || config.allowedUsers.has(userId))
+	registerEngineRetry(app, isAllowed, (client, retry) =>
+		handle(client, config, botUserId, retry.request.trigger, {
+			skipDedupe: true,
+			retry,
+		}),
+	)
 
 	// Answers to `slack ask`, and decisions on risky actions: a turn of their own, or into theirs if
 	// one is running here.
@@ -1178,9 +1264,11 @@ export function registerHandlers(
 			event.thread_ts,
 			event.user,
 		)
-		const cancelled = cancelSignInContinuations(
-			sessionKey(event.channel, event.thread_ts, event.user),
-		)
+		const key = sessionKey(event.channel, event.thread_ts, event.user)
+		const cancelled = [
+			cancelSignInContinuations(key),
+			cancelEngineRetry(key),
+		].some(Boolean)
 		console.log(
 			`[agent session] Stop from ${event.user} in ${event.channel}:${event.thread_ts}: stopped ${stopped}`,
 		)

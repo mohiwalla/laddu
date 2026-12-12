@@ -10,6 +10,7 @@ share again reach them on their own.
   share key NAME --to TARGET --note "what it's for"
                        one of their keys (~/.laddu/keys/NAME); its value never goes through
                        the chat. Never put a key inside a skill: share it this way instead.
+  share choose-key NAME  private picker for conflicting shared keys; remembers the choice here
   share list           what they've shared, and what others shared with them
   share revoke skill|key NAME [--to TARGET]
                        stops sharing it; it's removed from everyone's laddu at once (a key
@@ -17,7 +18,7 @@ share again reach them on their own.
 
 Skills shared with them are read-only, one folder per share under /opt/laddu/shared/skills, and
 named <from>/<name> (<from>: everyone, a channel's name, or @person; plus (@publisher) when two
-people shared the same name there). Their own skills always win on a name clash: the shared one is
+people shared the same name there). Their own skills win unless they chose Use shared on Home: the shared one is
 still there, at the path `share list` gives.
 
 Keys shared with them: /opt/laddu/shared/keys/<share>/NAME (one folder per share), listed with
@@ -89,6 +90,8 @@ def ranked(items, kind):
     channel = current_channel()
 
     def rank(item):
+        if item.get("preferred"):
+            return -1
         if item.get("channel") and item["channel"] == channel:
             return 0
         if item.get("qualifier", "").startswith("@"):
@@ -98,8 +101,8 @@ def ranked(items, kind):
     return sorted((item for item in items if item.get("kind") == kind), key=rank)
 
 
-def link_skills(dest, flat):
-    """Links shared skills one by one into DEST, skipping any name they already have (theirs wins)."""
+def link_skills(dest, flat, codex=False):
+    """Only replace a personal skill link when the user chose this share. Never change its source."""
     dest = Path(dest)
     if not flat:
         # Only ever links this command made.
@@ -112,7 +115,21 @@ def link_skills(dest, flat):
     for item in ranked(index(), "skill"):
         source = Path(item.get("path", ""))
         name = item.get("name", "")
-        if not name or name in taken or not (source / "SKILL.md").is_file():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name) or not (source / "SKILL.md").is_file():
+            continue
+        if item.get("preferred"):
+            link = dest / name
+            if flat and link.is_symlink():
+                link.unlink()
+            if link.exists() or link.is_symlink():
+                continue
+            if codex:
+                # Codex scans CODEX_HOME as well as ~/.agents/skills. Disable the
+                # original in the generated config for this run, leaving it editable.
+                personal = Path(os.environ["CODEX_HOME"]) / "skills" / name / "SKILL.md"
+                if personal.is_file():
+                    print("\n[[skills.config]]\npath = " + json.dumps(str(personal)) + "\nenabled = false")
+        elif name in taken:
             continue
         taken.add(name)
         (dest / name).symlink_to(source)
@@ -161,7 +178,14 @@ def key_env():
             by_name.setdefault(name, []).append(item)
     for name, items in sorted(by_name.items()):
         here = [item for item in items if item.get("channel") and item["channel"] == channel]
-        if len(here) == 1:
+        selected = [item for item in (here or items) if channel and channel in item.get("preferredIn", [])]
+        if len(selected) == 1:
+            chosen = selected[0]
+        elif len(here) > 1 and (own / name).is_file():
+            # Do not fall back to a personal account when the channel has several keys.
+            print(f"{name}=")
+            continue
+        elif len(here) == 1:
             chosen = here[0]
         elif here or (own / name).is_file() or len(items) != 1:
             continue
@@ -181,7 +205,7 @@ def show_list():
             lines.append(f"  key {item['qualified']}  (from {item['scope']}, v{item['version']}, {item['mode']})"
                          + (f" — {item['note']}" if item.get("note") else ""))
         for item in ranked(items, "skill"):
-            shadowed = item["name"] in own or item["name"] in used
+            shadowed = (item["name"] in own and not item.get("preferred")) or item["name"] in used
             used.add(item["name"])
             lines.append(
                 f"  skill {item['qualified']}  (from {item['scope']}, v{item['version']}, {item['mode']})"
@@ -203,6 +227,7 @@ def main():
     key.add_argument("name")
     key.add_argument("--to", required=True)
     key.add_argument("--note", required=True)
+    commands.add_parser("choose-key").add_argument("name")
     commands.add_parser("list")
     revoke = commands.add_parser("revoke")
     revoke.add_argument("kind", choices=["skill", "key"])
@@ -211,6 +236,7 @@ def main():
     link = commands.add_parser("link-skills")
     link.add_argument("dest")
     link.add_argument("--flat", action="store_true")
+    link.add_argument("--codex", action="store_true")
     commands.add_parser("key-env")
     args = parser.parse_args()
 
@@ -218,6 +244,8 @@ def main():
         bot("POST", "/share/skill", {"name": args.name, "to": args.to, "note": args.note})
     elif args.command == "key":
         bot("POST", "/share/key", {"name": args.name, "to": args.to, "note": args.note})
+    elif args.command == "choose-key":
+        bot("POST", "/share/choose-key", {"name": args.name})
     elif args.command == "key-env":
         key_env()
     elif args.command == "list":
@@ -225,7 +253,7 @@ def main():
     elif args.command == "revoke":
         bot("POST", "/share/revoke", {"kind": args.kind, "name": args.name, "to": args.to})
     elif args.command == "link-skills":
-        link_skills(args.dest, args.flat)
+        link_skills(args.dest, args.flat, args.codex)
 
 
 if __name__ == "__main__":

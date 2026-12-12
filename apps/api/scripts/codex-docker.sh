@@ -28,7 +28,7 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
   done &&
   for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
     name="${pair%%=*}" file="${pair#*=}"
-    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) if [ -z "$file" ]; then unset "$name"; else export "$name=$(cat "$file")" 2>/dev/null || true; fi ;; esac ;; esac
   done &&
   mkdir -p "$HOME/.local/bin" && ln -sfn /opt/laddu/runtime/bin/* "$HOME/.local/bin/" &&
   mkdir -p "$HOME/.agents/skills" &&
@@ -36,5 +36,5 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
-  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
+  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" --codex >> "$CODEX_HOME/config.toml" || true; } &&
   RUST_LOG="${RUST_LOG:-error,codex_core::responses_retry=warn}" exec -a "codex[turn=$LADDU_TURN]" codex "$@"' codex "$@"

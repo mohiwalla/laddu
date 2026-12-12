@@ -990,7 +990,17 @@ test("skills export refuses a skill whose folder is a link (e.g. to a skill shar
 			})
 			.quiet()
 			.nothrow()
-	expect((await run("mine")).exitCode).toBe(0)
+	await Bun.write(
+		`${root}/skills/mine/SKILL.md.bak-2026-11-04`,
+		"old version",
+	)
+	const result = await run("mine")
+	expect(result.exitCode).toBe(0)
+	expect(
+		JSON.parse(result.stdout.toString()).files.map(
+			(f: { path: string }) => f.path,
+		),
+	).toEqual(["SKILL.md"])
 	for (const name of ["lead", "rel"]) {
 		const result = await run(name)
 		expect(result.exitCode).not.toBe(0)
@@ -1755,4 +1765,102 @@ test("a key the shell won't take (a read-only name) is skipped; the agent still 
 		])
 	}
 	await Bun.$`rm -rf ${root}`.quiet()
+})
+
+test("a private key choice survives a restart and is scoped to its channel and recipient", async () => {
+	const members = { CSALES: [KAMAL, ADMIN, ASHIMA] }
+	const { client, ephemeral } = fakeClient(members)
+	const { actions, answers } = register(client)
+	const name = "LEAD_API_KEY"
+	for (const publisher of [KAMAL, ADMIN]) {
+		keyValue = SECRET + publisher
+		expect(
+			(
+				await api(client, caller(publisher), "key", {
+					name,
+					to: "#sales",
+					note: "Research",
+				})
+			).status,
+		).toBe(200)
+		await actions.laddu_share_approve!(
+			click(client, publisher, (await shares()).pending[0]!.id),
+		)
+		const offer = (await shares()).offers.find(o => o.userId === ASHIMA)
+		if (offer)
+			await actions.laddu_share_auto!(click(client, ASHIMA, offer.id))
+	}
+	const root = (await Bun.$`mktemp -d`.text()).trim()
+	const path = `${root}/shared`
+	const lookup = async (channel: string) => {
+		const index = await sharedFile(ASHIMA, "index.json").json()
+		index.items = index.items.map((entry: { path: string }) => ({
+			...entry,
+			path: entry.path.replace(
+				"/opt/laddu/shared",
+				personDir(team, ASHIMA),
+			),
+		}))
+		await Bun.write(path + "/index.json", JSON.stringify(index), {
+			createPath: true,
+		})
+		return (
+			await keyEnv(root, path, `${team}.${ASHIMA}.${channel}.1.1.0.sig`)
+		)[name]
+	}
+	const ask = async () => {
+		expect(
+			(await api(client, caller(ASHIMA), "choose-key", { name })).status,
+		).toBe(200)
+		const prompt = ephemeral.at(-1)!
+		expect(prompt.user).toBe(ASHIMA)
+		expect(JSON.stringify(prompt)).not.toContain(SECRET)
+		return prompt.blocks[0].accessory.options[1].value
+	}
+	const pick = (value: string, user = ASHIMA, channel = "CSALES") =>
+		actions.laddu_choose_key!({
+			...click(client, user, "", { channel: { id: channel } }),
+			respond: async () => {},
+			action: { selected_option: { value } },
+		})
+	try {
+		await Bun.write(root + "/home/.laddu/keys/" + name, "mine", {
+			createPath: true,
+		})
+		expect(await lookup("CSALES")).toBe("")
+		expect(await lookup("COTHER")).toBeUndefined()
+		const stale = await ask()
+		const current = await ask()
+		await resetShares()
+		await pick(stale)
+		await pick(current, KAMAL)
+		await pick(current, ASHIMA, "COTHER")
+		expect(await lookup("CSALES")).toBe("")
+		const prior = answers.length
+		await Promise.all([pick(current), pick(current)])
+		expect(answers).toHaveLength(prior + 1)
+		await resetShares()
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+		expect(await Bun.file((await lookup("CSALES"))!).text()).toBe(
+			SECRET + ADMIN,
+		)
+		expect(await lookup("COTHER")).toBeUndefined()
+		const latest = await ask()
+		members.CSALES = [KAMAL, ADMIN]
+		await pick(latest)
+		expect(answers).toHaveLength(prior + 1)
+		await beforeTurn({ teamId: team, userId: ASHIMA })
+		expect(await lookup("CSALES")).toBeUndefined()
+		members.CSALES.push(ASHIMA)
+		await api(client, caller(ADMIN), "revoke", { kind: "key", name })
+		expect(
+			Object.values(
+				(await shares()).people[team + "-" + ASHIMA]?.preferredKeys ??
+					{},
+			),
+		).toHaveLength(0)
+		expect(JSON.stringify(await shares())).not.toContain(SECRET)
+	} finally {
+		await Bun.$`rm -rf ${root}`.quiet()
+	}
 })

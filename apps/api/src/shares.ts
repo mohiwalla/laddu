@@ -13,6 +13,12 @@ import { readJson, writeJsonPrivate } from "./files"
 
 export type ShareKind = "skill" | "key"
 
+export type SkillChanges = {
+	added: string[]
+	changed: string[]
+	removed: string[]
+}
+
 export type Scope =
 	| { type: "person"; userId: string }
 	| { type: "channel"; channelId: string; name: string }
@@ -40,6 +46,8 @@ export type SharedItem = {
 	note: string
 	/** Paths inside the shared folder, for the cards. */
 	files: string[]
+	/** File paths that changed in the latest version of a skill. */
+	skillChanges?: SkillChanges
 	publishedAt: number
 	updatedAt: number
 }
@@ -47,12 +55,24 @@ export type SharedItem = {
 export type SyncMode = "auto" | "pinned" | "off"
 export type Subscription = { mode: SyncMode; version: number }
 
+export type KeyRequest = {
+	id: string
+	channel: string
+	threadTs: string
+	name: string
+	at: number
+	versions: Record<string, number>
+}
 export type PersonShares = {
+	keyRequests?: Record<string, KeyRequest>
 	/** Sources they accepted auto-sync from: `everyone`, `channel:<id>`, `person:<publisher>`. */
 	consent: Record<string, "auto">
 	/** Admin shares to Everyone switched off. */
 	everyoneOff?: boolean
 	subs: Record<string, Subscription>
+	/** Only explicit choices, never credential values. Key choices are scoped to a Slack conversation. */
+	preferredSkills?: Record<string, string>
+	preferredKeys?: Record<string, string>
 }
 
 /** A share laddu set up, waiting for its publisher's Approve. */
@@ -128,6 +148,7 @@ type Person = { teamId: string; userId: string }
 
 /** How long sender cards and offers stay open. */
 const PENDING_MS = 24 * 3600_000
+export const KEY_REQUEST_MS = PENDING_MS
 const OFFER_MS = 14 * 24 * 3600_000
 
 export const personKey = (person: Person) => `${person.teamId}-${person.userId}`
@@ -254,7 +275,35 @@ export function subscriptionFor(
 	return undefined
 }
 
-export type Active = { item: SharedItem; version: number; mode: SyncMode }
+export type Active = {
+	item: SharedItem
+	version: number
+	mode: SyncMode
+	preferred?: boolean
+	preferredIn?: string[]
+}
+
+export function preferSkill(
+	store: Store,
+	person: Person,
+	item: SharedItem,
+	enabled: boolean,
+) {
+	const state = personState(store, person)
+	if (item.kind !== "skill") return
+	if (enabled) (state.preferredSkills ??= {})[item.name] = item.id
+	else if (state.preferredSkills?.[item.name] === item.id)
+		delete state.preferredSkills[item.name]
+}
+
+function forgetPreference(state: PersonShares, item: SharedItem) {
+	if (state.preferredSkills?.[item.name] === item.id)
+		delete state.preferredSkills[item.name]
+	for (const [scope, id] of Object.entries(state.preferredKeys ?? {}))
+		if (id === item.id) delete state.preferredKeys![scope]
+}
+
+export const keyScope = (channel: string, name: string) => channel + "|" + name
 
 /** What their laddu should have: each eligible item they've accepted, at the version they get. */
 export function activeFor(
@@ -275,30 +324,50 @@ export function activeFor(
 					item,
 					version: sub.mode === "auto" ? item.version : sub.version,
 					mode: sub.mode,
+					...(item.kind === "skill" &&
+					state?.preferredSkills?.[item.name] === item.id
+						? { preferred: true }
+						: {}),
+					...(item.kind === "key" && state?.preferredKeys
+						? {
+								preferredIn: Object.entries(
+									state.preferredKeys,
+								).flatMap(([scope, id]) =>
+									id === item.id &&
+									scope.endsWith("|" + item.name)
+										? [scope.split("|")[0]!]
+										: [],
+								),
+							}
+						: {}),
 				},
 			]
 		})
 }
 
 /**
- * Personal always wins: a shared item whose name they already have (their own, or a built-in or
+ * Personal wins unless the recipient explicitly chose a shared skill: a shared item whose name they already have (their own, or a built-in or
  * team one) stays reachable by its qualified name, but isn't the one used. Of several shared ones
  * with the same name, the one shared into the current channel wins, then 1:1, then other
  * channels, then Everyone.
  */
-export function resolveNames<T extends { item: SharedItem }>(
+export function resolveNames<
+	T extends { item: SharedItem; preferred?: boolean },
+>(
 	shared: T[],
 	own: Iterable<string>,
 	channel?: string,
 ): { used: T[]; shadowed: T[] } {
-	const rank = ({ item }: T) =>
-		item.scope.type === "channel" && item.scope.channelId === channel
-			? 0
-			: item.scope.type === "person"
-				? 1
-				: item.scope.type === "channel"
-					? 2
-					: 3
+	const rank = ({ item, preferred }: T) =>
+		preferred
+			? -1
+			: item.scope.type === "channel" && item.scope.channelId === channel
+				? 0
+				: item.scope.type === "person"
+					? 1
+					: item.scope.type === "channel"
+						? 2
+						: 3
 	const taken = new Set(own)
 	const used: T[] = []
 	const shadowed: T[] = []
@@ -308,7 +377,7 @@ export function resolveNames<T extends { item: SharedItem }>(
 			b.item.updatedAt - a.item.updatedAt ||
 			a.item.qualifier.localeCompare(b.item.qualifier),
 	)) {
-		if (taken.has(entry.item.name)) shadowed.push(entry)
+		if (!entry.preferred && taken.has(entry.item.name)) shadowed.push(entry)
 		else {
 			taken.add(entry.item.name)
 			used.push(entry)
@@ -376,6 +445,7 @@ export function choose(
 	} else if (choice === "pinned") {
 		state.subs[item.id] = { mode: "pinned", version }
 	} else {
+		forgetPreference(state, item)
 		state.subs[item.id] = {
 			mode: "off",
 			version: state.subs[item.id]?.version ?? 0,
@@ -428,7 +498,10 @@ export function revoke(store: Store, itemId: string): SharedItem | undefined {
 	if (!item) return undefined
 	bump(store, item)
 	store.items = store.items.filter(other => other.id !== itemId)
-	for (const state of Object.values(store.people)) delete state.subs[itemId]
+	for (const state of Object.values(store.people)) {
+		delete state.subs[itemId]
+		forgetPreference(state, item)
+	}
 	store.offers = store.offers.filter(offer => offer.itemId !== itemId)
 	return item
 }
@@ -489,7 +562,21 @@ export function prune(store: Store, now = Date.now()): boolean {
 	store.offers = store.offers.filter(
 		offer => offer.offeredAt + OFFER_MS > now && ids.has(offer.itemId),
 	)
-	return store.pending.length + store.offers.length !== before
+	let cleared = false
+	for (const state of Object.values(store.people)) {
+		for (const [scope, request] of Object.entries(
+			state.keyRequests ?? {},
+		)) {
+			if (
+				request.at + KEY_REQUEST_MS <= now ||
+				Object.keys(request.versions).some(id => !ids.has(id))
+			) {
+				delete state.keyRequests![scope]
+				cleared = true
+			}
+		}
+	}
+	return cleared || store.pending.length + store.offers.length !== before
 }
 
 // ---- reading it back ------------------------------------------------------------------------
@@ -527,7 +614,13 @@ const isItem = (value: unknown): value is SharedItem =>
 	isKind(value.kind) &&
 	isScope(value.scope) &&
 	[value.version, value.publishedAt, value.updatedAt].every(isNumber) &&
-	strings(value.files)
+	strings(value.files) &&
+	(value.skillChanges === undefined ||
+		(value.kind === "skill" &&
+			isRecord(value.skillChanges) &&
+			strings(value.skillChanges.added) &&
+			strings(value.skillChanges.changed) &&
+			strings(value.skillChanges.removed)))
 
 const isSub = (value: unknown): value is Subscription =>
 	isRecord(value) &&
@@ -538,6 +631,21 @@ const isSub = (value: unknown): value is Subscription =>
 
 const isPerson = (value: unknown): value is PersonShares =>
 	isRecord(value) &&
+	[value.preferredKeys, value.preferredSkills].every(
+		field =>
+			field === undefined ||
+			(isRecord(field) && Object.values(field).every(isString)),
+	) &&
+	(value.keyRequests === undefined ||
+		(isRecord(value.keyRequests) &&
+			Object.values(value.keyRequests).every(
+				p =>
+					isRecord(p) &&
+					[p.id, p.channel, p.threadTs, p.name].every(isString) &&
+					isNumber(p.at) &&
+					isRecord(p.versions) &&
+					Object.values(p.versions).every(isNumber),
+			))) &&
 	isRecord(value.consent) &&
 	Object.values(value.consent).every(mode => mode === "auto") &&
 	isRecord(value.subs) &&

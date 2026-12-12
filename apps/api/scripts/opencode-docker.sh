@@ -4,8 +4,8 @@
 # zone and OpenCode config (OPENCODE_CONFIG_CONTENT). Like scripts/codex-docker.sh: the persona
 # (AGENTS.md plus AGENTS.local.md) becomes OpenCode's global instructions, laddu's commands go on
 # PATH, built-in and team skills are linked into ~/.agents/skills (which OpenCode reads too), and
-# personal skills stay in $CODEX_HOME/skills, linked in as OpenCode's own, skills others shared with
-# them go in ~/.agents/skills/shared (theirs win on a name clash); the person's own MCP
+# personal and accepted shared skills are linked into OpenCode's skills directory, with explicit
+# preferences taking priority over the defaults. The person's own MCP
 # servers (~/.laddu/opencode.json, from `connections`) and keys (~/.laddu/keys, in the
 # environment) are added. The process is named
 # opencode[turn=$LADDU_TURN] so a cancelled turn can end exactly this run.
@@ -17,20 +17,27 @@ exec docker exec -i -e LADDU_CALLER -e LADDU_API -e LADDU_TIMEZONE -e LADDU_TURN
     notes=/opt/laddu/persona-local; [ -d "$notes" ] || notes=/opt/laddu/persona
     if [ -f "$notes/AGENTS.local.md" ]; then printf "\n\n"; cat "$notes/AGENTS.local.md"; fi
   } > "$config/AGENTS.md" &&
-  ln -sfn "$CODEX_HOME/skills" "$config/skills" &&
+  # Older installs linked the entire personal folder. Project links separately so
+  # an explicit preference never changes anything in the personal folder.
+  if [ -L "$config/skills" ]; then rm "$config/skills"; fi &&
+  mkdir -p "$config/skills" &&
+  find "$config/skills" -mindepth 1 -maxdepth 1 -type l -delete &&
+  for skill in "$CODEX_HOME"/skills/*/; do
+    if [ -f "$skill/SKILL.md" ]; then ln -sfn "${skill%/}" "$config/skills/$(basename "$skill")"; fi
+  done &&
   mkdir -p "$HOME/.local/bin" && ln -sfn /opt/laddu/runtime/bin/* "$HOME/.local/bin/" &&
   mkdir -p "$HOME/.agents/skills" &&
   for pair in laddu:/opt/laddu/persona/skills team:$notes/skills.local; do
     link="$HOME/.agents/skills/${pair%%:*}" source="${pair#*:}"
     if [ -d "$source" ]; then ln -sfn "$source" "$link"; else rm -f "$link"; fi
   done &&
-  { /opt/laddu/runtime/bin/share link-skills "$HOME/.agents/skills/shared" || true; } &&
+  { /opt/laddu/runtime/bin/share link-skills "$config/skills" --flat || true; } &&
   for key in "$HOME"/.laddu/keys/*; do
     case "${key##*/}" in [A-Z]*) case "${key##*/}" in *[!A-Z0-9_]*) ;; *) export "${key##*/}=$(cat "$key")" 2>/dev/null || true ;; esac ;; esac
   done &&
   for pair in $(/opt/laddu/runtime/bin/share key-env 2>/dev/null); do
     name="${pair%%=*}" file="${pair#*=}"
-    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) export "$name=$(cat "$file")" 2>/dev/null || true ;; esac ;; esac
+    case "$name" in [A-Z]*) case "$name" in *[!A-Z0-9_]*) ;; *) if [ -z "$file" ]; then unset "$name"; else export "$name=$(cat "$file")" 2>/dev/null || true; fi ;; esac ;; esac
   done &&
   if [ -f "$HOME/.laddu/opencode.json" ]; then export OPENCODE_CONFIG="$HOME/.laddu/opencode.json"; fi &&
   cd "$HOME/workspace" &&
