@@ -134,7 +134,7 @@ test.each([undefined, "file_share", "thread_broadcast"])(
 	},
 )
 
-test.each(["success", "failure", "stop"] as const)(
+test.each(["success", "reaction with file", "failure", "stop"] as const)(
 	"agent DM lifecycle: %s clears working status and persists only successful work",
 	async outcome => {
 		serialized.mockImplementation(async (_key, task) => task())
@@ -157,6 +157,11 @@ test.each(["success", "failure", "stop"] as const)(
 			cancel: mock(async () => {}),
 			discard: mock(async () => {}),
 		}
+		const withReaction = outcome === "reaction with file"
+		const files = [{ name: "Report.xlsx", data: new Uint8Array([1]) }]
+		const uploaded = spyOn(attachments, "uploadFiles").mockResolvedValue(
+			undefined,
+		)
 		const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
 		const run = spyOn(agents, "runTurn").mockImplementation(
 			async ({ signal }) => {
@@ -173,8 +178,8 @@ test.each(["success", "failure", "stop"] as const)(
 				if (outcome === "failure") throw new Error("Example failure")
 				return {
 					threadId: "codex-thread",
-					text: "Done",
-					files: [],
+					text: withReaction ? "[REACT:speech_balloon]" : "Done",
+					files: withReaction ? files : [],
 					skipped: [],
 				}
 			},
@@ -197,7 +202,7 @@ test.each(["success", "failure", "stop"] as const)(
 			}),
 			spyOn(context, "userTimezone").mockResolvedValue("Asia/Kolkata"),
 			spyOn(attachments, "downloadAttachments").mockResolvedValue([]),
-			spyOn(attachments, "uploadFiles").mockResolvedValue(undefined),
+			uploaded,
 			spyOn(learning, "afterTurn").mockResolvedValue(undefined),
 		)
 		try {
@@ -280,7 +285,25 @@ test.each(["success", "failure", "stop"] as const)(
 				},
 			)
 			expect(run).toHaveBeenCalledTimes(1)
-			expect(save).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0)
+			expect(save).toHaveBeenCalledTimes(
+				outcome === "success" || withReaction ? 1 : 0,
+			)
+			if (withReaction) {
+				expect(reply.discard).toHaveBeenCalledTimes(1)
+				expect(client.reactions.add).toHaveBeenCalledWith({
+					channel: "D_AGENT",
+					timestamp: ts,
+					name: "speech_balloon",
+				})
+				expect(uploaded).toHaveBeenCalledTimes(1)
+				expect(uploaded).toHaveBeenCalledWith(
+					client,
+					"D_AGENT",
+					ts,
+					files,
+					expect.anything(),
+				)
+			}
 			expect(reply.finish).toHaveBeenCalledTimes(
 				outcome === "success" ? 1 : 0,
 			)
