@@ -427,3 +427,67 @@ test("on-behalf sends use only the native badge without an edit or duplicate pos
 		else Bun.env.SLACK_MCP_SEND = previous
 	}
 })
+
+test("explicit MCP rejections preserve token cleanup and Slack Connect delivery", async () => {
+	const previous = Bun.env.SLACK_MCP_SEND
+	Bun.env.SLACK_MCP_SEND = "true"
+	connection.mockResolvedValue({
+		token: "user-token",
+		scopes: ["chat:write"],
+		connectedAt: "today",
+	})
+	const forget = spyOn(tokens, "forget").mockResolvedValue(undefined)
+	const restricted = "mcp_externally_shared_channel_restricted"
+	const fetcher = spyOn(globalThis, "fetch")
+		.mockResolvedValueOnce(
+			Response.json(
+				{ error: { code: -32001, message: "token_revoked" } },
+				{ status: 401 },
+			),
+		)
+		.mockResolvedValueOnce(
+			Response.json({ error: { message: restricted } }),
+		)
+		.mockResolvedValueOnce(
+			Response.json({
+				result: {
+					isError: true,
+					content: [{ text: JSON.stringify({ error: restricted }) }],
+				},
+			}),
+		)
+		.mockRejectedValue(new Error("unexpected dispatch"))
+	const send = (text = "Hello") =>
+		callSlack(client, person, {
+			method: "chat.postMessage",
+			as: "user",
+			args: { channel: "C00000001", text },
+			footer: "Codex high",
+		})
+	try {
+		await expect(send()).rejects.toThrow("token_revoked")
+		expect(forget).toHaveBeenCalledWith(person)
+		expect(apiCall).not.toHaveBeenCalled()
+		await send()
+		await send()
+		expect(apiCall).toHaveBeenCalledTimes(2)
+		for (const text of [
+			"*urgent*",
+			"~removed~",
+			"<https://example.com|details>",
+		]) {
+			await send(text)
+			expect(apiCall).toHaveBeenLastCalledWith(
+				"chat.postMessage",
+				expect.objectContaining({ text, token: "user-token" }),
+			)
+		}
+		expect(fetcher).toHaveBeenCalledTimes(3)
+		expect(JSON.stringify(apiCall.mock.calls)).not.toContain("Codex")
+	} finally {
+		forget.mockRestore()
+		fetcher.mockRestore()
+		if (previous === undefined) delete Bun.env.SLACK_MCP_SEND
+		else Bun.env.SLACK_MCP_SEND = previous
+	}
+})

@@ -410,7 +410,8 @@ Protocol and authentication: [Git smart HTTP](https://git-scm.com/docs/http-prot
   them. With Slack MCP Server enabled under Agents and `SLACK_MCP_SEND="true"`, ordinary user
   sends carry Slack’s native Sent with badge. They contain only the requested message, with no
   model footer or follow-up edit. Never retry an unconfirmed MCP send automatically. Scheduled,
-  oversized and custom payloads use the Web API with a sender-only footer when attribution is on. A
+  oversized, mrkdwn-sensitive and custom payloads use the Web API with a sender-only footer when
+  attribution is on. An explicit Slack Connect refusal also permits Web API delivery. A
   token Slack stops accepting (revoked, deactivated) is dropped and laddu says to reconnect.
   `slack disconnect` revokes it.
 - **From laddu.** Not connected, or `--from-laddu`: laddu's DM with the recipient, headed

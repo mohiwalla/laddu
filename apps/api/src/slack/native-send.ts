@@ -1,6 +1,35 @@
 import type { SlackClient } from "./api"
 
-/** Null means no send was attempted. MCP only accepts plain Markdown messages. */
+/** Web API text uses mrkdwn. Keep formatting-sensitive posts on that renderer. */
+export function needsMrkdwn(text: unknown) {
+	return typeof text === "string" && /[*~]|<[^>]+\|[^>]+>/.test(text)
+}
+
+const uncertain = () =>
+	new Error(
+		"Slack MCP did not confirm delivery. Check Slack before resending.",
+	)
+
+type Envelope = {
+	error?: { message?: string; data?: { error?: string } } | string
+	result?: { isError?: boolean; content?: { text: string }[] }
+}
+
+function rejection({ error, result }: Envelope) {
+	if (error)
+		return typeof error === "string"
+			? error
+			: (error.data?.error ?? error.message)
+	const text = result?.content?.[0]?.text
+	if (!result?.isError || !text) return
+	try {
+		return JSON.parse(text)?.error
+	} catch {
+		return text.trim()
+	}
+}
+
+/** Null means the Web API can safely send this message. */
 export async function nativeSend(
 	token: string,
 	args: Record<string, unknown>,
@@ -21,10 +50,11 @@ export async function nativeSend(
 		return null
 	if (text.length > 5000) return null
 
-	// Never retry via chat.postMessage after dispatch. A lost response can mean delivery.
-	let context: { message_ts: string; channel_id: string }
+	// A lost response can mean delivery. Only a definite channel refusal permits fallback.
+	let response: Response
+	let body: Envelope
 	try {
-		const response = await fetch("https://mcp.slack.com/mcp", {
+		response = await fetch("https://mcp.slack.com/mcp", {
 			method: "POST",
 			redirect: "error",
 			signal: AbortSignal.timeout(20000),
@@ -48,17 +78,27 @@ export async function nativeSend(
 				},
 			}),
 		})
-		const { result } = (await response.json()) as {
-			result?: { isError?: boolean; content?: { text: string }[] }
-		}
-		if (!response.ok || result?.isError || !result?.content?.[0])
-			throw new Error()
-		context = JSON.parse(result.content[0].text).message_context
-		if (!context?.message_ts || !context.channel_id) throw new Error()
+		body = (await response.json()) as Envelope
 	} catch {
-		throw new Error(
-			"Slack MCP did not confirm delivery. Check Slack before resending.",
-		)
+		throw uncertain()
 	}
-	return { ok: true, channel: context.channel_id, ts: context.message_ts }
+	const code = rejection(body)
+	if (code === "mcp_externally_shared_channel_restricted") return null
+	if (
+		code === "invalid_auth" ||
+		code === "account_inactive" ||
+		code === "token_revoked"
+	) {
+		throw Object.assign(new Error(code), { data: { error: code } })
+	}
+	const { result } = body
+	if (!response.ok || body.error || result?.isError || !result?.content?.[0])
+		throw uncertain()
+	try {
+		const context = JSON.parse(result.content[0].text).message_context
+		if (!context?.message_ts || !context.channel_id) throw uncertain()
+		return { ok: true, channel: context.channel_id, ts: context.message_ts }
+	} catch {
+		throw uncertain()
+	}
 }

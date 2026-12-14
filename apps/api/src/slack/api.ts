@@ -1,5 +1,5 @@
 /** Slack Free tools. Tokens stay on the host; the caller cannot select another person's identity. */
-import { nativeSend } from "./native-send"
+import { nativeSend, needsMrkdwn } from "./native-send"
 import { systemName } from "./system"
 import type { App } from "@slack/bolt"
 import { postAs } from "../appearance"
@@ -500,7 +500,11 @@ export async function callSlack(
 		// As laddu, its posts wear the name and picture this person gave it (appearance.ts).
 		if (!token && POSTS.has(input.method))
 			Object.assign(options, await postAs(person))
-		if (token && input.method === "chat.postMessage") {
+		if (
+			token &&
+			input.method === "chat.postMessage" &&
+			!needsMrkdwn(options.text)
+		) {
 			const result = await nativeSend(token, options)
 			if (result) return { identity, result }
 		}
