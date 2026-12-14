@@ -808,7 +808,7 @@ async function handle(
 				return
 			}
 			closeDeferredQuestions()
-			// Nothing to say (e.g. "thanks"): Codex answers with just [REACT:emoji] and laddu only reacts.
+			// A standalone [REACT:emoji] replaces the text reply. Files still upload below.
 			// Asking them for a key: the private request is its message, and it carries on once they've
 			// added it.
 			const reaction = askedForKey(
@@ -816,11 +816,7 @@ async function handle(
 				turnStarted,
 			)
 				? "speech_balloon"
-				: result.files.length
-					? undefined
-					: result.text
-							.trim()
-							.match(/^\[REACT:([a-z0-9_+'-]+)\]$/i)?.[1]
+				: result.text.trim().match(/^\[REACT:([a-z0-9_+'-]+)\]$/i)?.[1]
 			if (reaction) {
 				await reply.discard()
 				if (
