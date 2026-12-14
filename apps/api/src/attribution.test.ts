@@ -122,9 +122,7 @@ test("formats Antigravity and OpenCode attribution with their harness name", () 
 })
 
 test("formats Sent-by label and escapes Slack mrkdwn characters in context footers", () => {
-	expect(sentThroughLabel("Codex 6.2 Astra high fast", "dot")).toBe(
-		"Sent by @dot — Codex 6.2 Astra high fast",
-	)
+	expect(sentThroughLabel("dot")).toBe("Sent by @dot")
 	expect(contextFooterBlock("Codex <beta> & test")).toEqual({
 		type: "context",
 		elements: [{ type: "mrkdwn", text: "Codex &lt;beta&gt; &amp; test" }],

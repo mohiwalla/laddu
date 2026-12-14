@@ -407,12 +407,16 @@ Protocol and authentication: [Git smart HTTP](https://git-scm.com/docs/http-prot
   where the code becomes a user token, kept in `.data/slack-users.json` on the host, never in a
   container. It's refused (and revoked) unless the account that allowed it is the one that asked,
   in this workspace. Then `slack dm` opens their own DM with the recipient and posts the text as
-  them (with a small `Sent by @<bot> — <model>` footer unless model attribution is turned off). A
+  them. With Slack MCP Server enabled under Agents and `SLACK_MCP_SEND="true"`, ordinary user
+  sends carry Slack’s native Sent with badge. They contain only the requested message, with no
+  model footer or follow-up edit. Never retry an unconfirmed MCP send automatically. Scheduled,
+  oversized, mrkdwn-sensitive and custom payloads use the Web API with a sender-only footer when
+  attribution is on. An explicit Slack Connect refusal also permits Web API delivery. A
   token Slack stops accepting (revoked, deactivated) is dropped and laddu says to reconnect.
   `slack disconnect` revokes it.
 - **From laddu.** Not connected, or `--from-laddu`: laddu's DM with the recipient, headed
-  "<@sender> asked me to send you this:" and signed "Sent by @<bot> for <@sender> — <model>"
-  (or without the model when attribution is off). "To answer, message them directly."
+  "<@sender> asked me to send you this:" with reply instructions and the standard model
+  footer when attribution is enabled.
 - **Guardrails.** No bots, deactivated accounts, people outside the workspace or the sender; 20 DMs
   an hour per sender (in memory); every send logged (sender, recipient, how, length). Replies
   aren't relayed. The persona has laddu show a draft first when it worded the message itself, and

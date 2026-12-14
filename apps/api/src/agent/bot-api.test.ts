@@ -972,7 +972,7 @@ else if (action === "create-pull-request") {
 	}
 }, 30_000)
 
-test("messages sent through dot carry Sent-by model attribution unless opted out", async () => {
+test("only bot-authored messages carry model attribution unless opted out", async () => {
 	const person = { teamId: caller.teamId, userId: caller.userId }
 	const key = sessionKey(caller.channel, caller.threadTs, caller.userId)
 	setSystemName("dot")
@@ -998,7 +998,7 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 					elements: [
 						{
 							type: "mrkdwn",
-							text: "Sent by @dot — Codex 6.2 Astra high fast",
+							text: "Sent by @dot",
 						},
 					],
 				},
@@ -1031,7 +1031,7 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 					elements: [
 						{
 							type: "mrkdwn",
-							text: `Sent by @dot for <@${caller.userId}> — Codex 6.2 Astra high fast · To answer, message them directly.`,
+							text: `To answer, message them directly.\nCodex 6.2 Astra high fast`,
 						},
 					],
 				},
@@ -1068,7 +1068,7 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 						elements: [
 							{
 								type: "mrkdwn",
-								text: "Sent by @dot — Codex 6.2 Astra high fast",
+								text: "Codex 6.2 Astra high fast",
 							},
 						],
 					},

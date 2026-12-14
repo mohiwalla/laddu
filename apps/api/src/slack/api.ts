@@ -1,7 +1,13 @@
 /** Slack Free tools. Tokens stay on the host; the caller cannot select another person's identity. */
+import { nativeSend, needsMrkdwn } from "./native-send"
+import { systemName } from "./system"
 import type { App } from "@slack/bolt"
 import { postAs } from "../appearance"
-import { contextFooterBlock, escapeMrkdwn } from "../attribution"
+import {
+	sentThroughLabel,
+	contextFooterBlock,
+	escapeMrkdwn,
+} from "../attribution"
 import { chunkMarkdown } from "./reply"
 import { connection, forget } from "./user-tokens"
 
@@ -494,9 +500,21 @@ export async function callSlack(
 		// As laddu, its posts wear the name and picture this person gave it (appearance.ts).
 		if (!token && POSTS.has(input.method))
 			Object.assign(options, await postAs(person))
+		if (
+			token &&
+			input.method === "chat.postMessage" &&
+			!needsMrkdwn(options.text)
+		) {
+			const result = await nativeSend(token, options)
+			if (result) return { identity, result }
+		}
+		const footer =
+			token && input.footer
+				? sentThroughLabel(systemName())
+				: input.footer
 		let synthesizedBlocks = false
-		if (input.footer && ATTRIBUTED_POSTS.has(input.method)) {
-			const footerBlock = contextFooterBlock(input.footer)
+		if (footer && ATTRIBUTED_POSTS.has(input.method)) {
+			const footerBlock = contextFooterBlock(footer)
 			if (Array.isArray(options.blocks)) {
 				if (options.blocks.length < 50)
 					options.blocks = [...options.blocks, footerBlock]
@@ -520,7 +538,7 @@ export async function callSlack(
 					]
 					synthesizedBlocks = true
 				} else {
-					options.text = `${options.text}\n\n_${escapeMrkdwn(input.footer)}_`
+					options.text = `${options.text}\n\n_${escapeMrkdwn(footer)}_`
 				}
 			}
 		}
@@ -545,13 +563,13 @@ export async function callSlack(
 			const code = (error as { data?: { error?: string } }).data?.error
 			if (
 				synthesizedBlocks &&
-				input.footer &&
+				footer &&
 				typeof args.text === "string" &&
 				(code === "invalid_blocks" || code === "msg_too_long")
 			) {
 				const fallback = { ...options }
 				delete fallback.blocks
-				fallback.text = `${args.text}\n\n_${escapeMrkdwn(input.footer)}_`
+				fallback.text = `${args.text}\n\n_${escapeMrkdwn(footer)}_`
 				result = (await client.apiCall(input.method, {
 					...fallback,
 					...(token ? { token } : {}),

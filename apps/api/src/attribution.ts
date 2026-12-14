@@ -173,9 +173,9 @@ export function formatAttribution(info: Attribution): string {
 export const escapeMrkdwn = (text: string) =>
 	text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 
-/** Attribution text for messages sent through the bot ("Sent by @dot — Codex …"). */
-export function sentThroughLabel(attribution: string, botName: string): string {
-	return `Sent by @${botName} — ${attribution}`
+/** Sender disclosure for Web API messages without Slack’s native badge. */
+export function sentThroughLabel(botName: string): string {
+	return `Sent by @${botName}`
 }
 
 /** Small muted Slack context block for a footer line (plain text, escaped for mrkdwn). */

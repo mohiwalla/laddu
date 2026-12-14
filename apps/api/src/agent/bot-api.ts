@@ -22,11 +22,7 @@ import {
 	setAppearance,
 	type Appearance,
 } from "../appearance"
-import {
-	formatAttribution,
-	getTurnAttribution,
-	sentThroughLabel,
-} from "../attribution"
+import { formatAttribution, getTurnAttribution } from "../attribution"
 import type { BotConfig } from "../config"
 import { attributionEnabled, configFor } from "../preferences"
 import * as azureDevOps from "../integrations/azure-devops"
@@ -587,9 +583,7 @@ async function handleSlack(
 						method: input.method,
 						args: input.args,
 						as: input.as as string | undefined,
-						footer: attribution
-							? sentThroughLabel(attribution, systemName())
-							: undefined,
+						footer: attribution,
 					}),
 				)
 				if (result.length > 400_000)

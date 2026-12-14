@@ -3,6 +3,7 @@
  * person, with their own Slack sign-in (user-tokens.ts), when they've connected; otherwise from
  * laddu (bot token), saying who it's from.
  */
+import { nativeSend } from "./native-send"
 import { postAs } from "../appearance"
 import { escapeMrkdwn, sentThroughLabel } from "../attribution"
 import { postMarkdownMessage } from "./reply"
@@ -185,9 +186,7 @@ async function dmThemselves(
 		channel: channel!.id!,
 		...(await postAs(person)),
 		text: message,
-		footer: attribution
-			? sentThroughLabel(attribution, systemName())
-			: undefined,
+		footer: attribution,
 	})
 	console.info(
 		`[slack dm] ${person.userId} → themselves from laddu (${message.length} chars)`,
@@ -252,14 +251,16 @@ export async function sendOnBehalf(
 				token,
 				users: found.id,
 			})
-			await postMarkdownMessage(client, {
-				token,
-				channel: channel!.id!,
-				text: message,
-				footer: attribution
-					? sentThroughLabel(attribution, systemName())
-					: undefined,
-			})
+			const args = { channel: channel!.id!, text: message }
+			if (!(await nativeSend(token, args))) {
+				await postMarkdownMessage(client, {
+					token,
+					...args,
+					footer: attribution
+						? sentThroughLabel(systemName())
+						: undefined,
+				})
+			}
 		} catch (error) {
 			const code = (error as { data?: { error?: string } }).data?.error
 			if (!code || !DEAD_TOKEN.has(code)) throw error
@@ -281,7 +282,7 @@ export async function sendOnBehalf(
 			channel: channel!.id!,
 			...(await postAs(from)),
 			text: `<@${from.userId}> asked ${systemName()} to send you this:\n\n${message}`,
-			rawFooter: `Sent by @${systemName()} for <@${from.userId}> — ${escapeMrkdwn(attribution)} · To answer, message them directly.`,
+			rawFooter: `To answer, message them directly.\n${escapeMrkdwn(attribution)}`,
 		})
 	} else {
 		await client.chat.postMessage({
