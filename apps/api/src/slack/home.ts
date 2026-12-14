@@ -1569,9 +1569,45 @@ function skillText(
 /** Slack's longest text input. */
 const MAX_STEPS = 3000
 
-function skillEditView(
+// Leave room for edits. Keep line breaks in the text so even a split
+// inside a long line can be reassembled without inserting whitespace.
+function stepParts(body: string): string[] {
+	const parts: string[] = []
+	while (body.length > 2500) {
+		const newline = body.lastIndexOf("\n", 2499)
+		let end = newline >= 1500 ? newline + 1 : 2500
+		if (/[\uD800-\uDBFF]/.test(body[end - 1]!)) end--
+		parts.push(body.slice(0, end))
+		body = body.slice(end)
+		if (parts.length === 98) break
+	}
+	return [...parts, body]
+}
+
+export function submittedSteps(
+	blocks: { block_id?: string }[],
+	values: Record<string, { value?: { value?: string | null } }>,
+): string | null {
+	const parts: string[] = []
+	for (const { block_id: id } of blocks) {
+		if (!id || !/^body(?:_\d+)?$/.test(id)) continue
+		const part = values[id]?.value?.value
+		if (part === undefined) return null
+		parts.push(part ?? "")
+	}
+	return parts.join("")
+}
+
+export function skillEditView(
 	skill: { name: string; description: string; body: string } | null,
 ): types.ModalView {
+	const parts = stepParts(skill?.body.trim() ?? "")
+	// Slack allows 100 blocks, including the name and description.
+	if (parts.length > 98)
+		return problemView(
+			"Edit skill",
+			"This skill needs more than 98 fields. Shorten it in SKILL.md before editing it here.",
+		)
 	return {
 		type: "modal",
 		callback_id: "home_skill_save",
@@ -1614,23 +1650,28 @@ function skillEditView(
 						: {}),
 				},
 			},
-			{
+			...parts.map((part, index): types.InputBlock => ({
 				type: "input",
-				block_id: "body",
-				label: plain("Steps"),
+				block_id: index ? `body_${index}` : "body",
+				optional: parts.length > 1,
+				label: plain(
+					parts.length > 1
+						? `Steps · ${index + 1} of ${parts.length}`
+						: "Steps",
+				),
 				hint: plain(
-					"Short and concrete: the commands, links and gotchas.",
+					parts.length > 1
+						? "Parts are joined in order. Keep any line breaks you need between them."
+						: "Short and concrete: the commands, links and gotchas.",
 				),
 				element: {
 					type: "plain_text_input",
 					action_id: "value",
 					multiline: true,
 					max_length: MAX_STEPS,
-					...(skill?.body.trim()
-						? { initial_value: skill.body.trim() }
-						: {}),
+					...(part ? { initial_value: part } : {}),
 				},
-			},
+			})),
 		],
 	}
 }
@@ -2425,10 +2466,6 @@ export function registerHome(app: App, given: Deps) {
 				readSkills(config, person),
 			])
 			const { body: steps } = splitSkill(text)
-			if (steps.trim().length > MAX_STEPS)
-				throw new Error(
-					`This skill is too long to edit here. Ask ${systemName()} to change it.`,
-				)
 			return skillEditView({
 				name,
 				description:
@@ -2454,6 +2491,17 @@ export function registerHome(app: App, given: Deps) {
 				response_action: "errors",
 				errors: { name: "Lowercase letters, digits and hyphens only." },
 			})
+		const steps = submittedSteps(view.blocks, values)
+		if (!steps?.trim())
+			return ack({
+				response_action: "errors",
+				errors: {
+					body:
+						steps === null
+							? "Some parts are missing. Reopen the skill and try again."
+							: "Enter at least one step.",
+				},
+			})
 		await ack()
 		await saved(client, person, async () => {
 			const exists = (await readSkills(config, person)).some(
@@ -2473,7 +2521,7 @@ export function registerHome(app: App, given: Deps) {
 				skillText(
 					name,
 					values.description?.value?.value ?? "",
-					values.body?.value?.value ?? "",
+					steps,
 					front,
 				),
 			)
