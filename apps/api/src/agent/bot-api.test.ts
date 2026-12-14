@@ -1031,7 +1031,7 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 					elements: [
 						{
 							type: "mrkdwn",
-							text: `Sent by @dot for <@${caller.userId}> — Codex 6.2 Astra high fast · To answer, message them directly.`,
+							text: `To answer, message them directly.\nCodex 6.2 Astra high fast`,
 						},
 					],
 				},
@@ -1068,7 +1068,7 @@ test("messages sent through dot carry Sent-by model attribution unless opted out
 						elements: [
 							{
 								type: "mrkdwn",
-								text: "Sent by @dot — Codex 6.2 Astra high fast",
+								text: "Codex 6.2 Astra high fast",
 							},
 						],
 					},

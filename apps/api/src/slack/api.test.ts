@@ -376,3 +376,72 @@ test("chat.postMessage keeps mrkdwn section blocks for long messages past 3,000 
 		],
 	} as unknown as (typeof blocks)[number])
 })
+
+test("on-behalf sends use the native badge and keep model details on the same message", async () => {
+	const previous = Bun.env.SLACK_MCP_SEND
+	Bun.env.SLACK_MCP_SEND = "true"
+	connection.mockResolvedValue({
+		token: "user-token",
+		scopes: ["chat:write"],
+		connectedAt: "today",
+	})
+	const response = () =>
+		Response.json({
+			result: {
+				content: [
+					{
+						text: JSON.stringify({
+							message_context: {
+								message_ts: "123.456",
+								channel_id: "C00000001",
+							},
+						}),
+					},
+				],
+			},
+		})
+	const fetcher = spyOn(globalThis, "fetch")
+		.mockResolvedValueOnce(response())
+		.mockResolvedValueOnce(response())
+	const send = () =>
+		callSlack(client, person, {
+			method: "chat.postMessage",
+			as: "user",
+			args: { channel: "C00000001", text: "Hello", thread_ts: "123.123" },
+			footer: "Codex high",
+		})
+	try {
+		await send()
+		expect(
+			JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body)).params
+				.arguments,
+		).toEqual({
+			channel_id: "C00000001",
+			message: "Hello\n\n_Codex high_",
+			thread_ts: "123.123",
+		})
+		expect(apiCall).toHaveBeenCalledWith("chat.update", {
+			channel: "C00000001",
+			ts: "123.456",
+			token: "user-token",
+			text: "Hello",
+			blocks: [
+				{ type: "markdown", text: "Hello" },
+				{
+					type: "context",
+					elements: [{ type: "mrkdwn", text: "Codex high" }],
+				},
+			],
+		})
+		apiCall.mockRejectedValueOnce(new Error("formatting failed"))
+		expect((await send()).result.ts).toBe("123.456")
+		fetcher.mockRejectedValueOnce(new Error("timeout"))
+		await expect(send()).rejects.toThrow()
+		expect(fetcher).toHaveBeenCalledTimes(3)
+		expect(apiCall).toHaveBeenCalledTimes(2)
+	} finally {
+		fetcher.mockRestore()
+		if (previous === undefined) delete Bun.env.SLACK_MCP_SEND
+		else Bun.env.SLACK_MCP_SEND = previous
+	}
+})

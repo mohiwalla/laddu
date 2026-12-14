@@ -175,6 +175,7 @@ oauth_config:
       - workflows.templates:read
       - workflows.templates:write
 settings:
+  is_mcp_enabled: true
   event_subscriptions:
     bot_events:
       - agent_session_stopped
