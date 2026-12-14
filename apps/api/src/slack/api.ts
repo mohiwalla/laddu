@@ -501,17 +501,12 @@ export async function callSlack(
 		if (!token && POSTS.has(input.method))
 			Object.assign(options, await postAs(person))
 		if (token && input.method === "chat.postMessage") {
-			const result = await nativeSend(
-				client,
-				token,
-				options,
-				input.footer,
-			)
+			const result = await nativeSend(token, options)
 			if (result) return { identity, result }
 		}
 		const footer =
 			token && input.footer
-				? sentThroughLabel(input.footer, systemName())
+				? sentThroughLabel(systemName())
 				: input.footer
 		let synthesizedBlocks = false
 		if (footer && ATTRIBUTED_POSTS.has(input.method)) {

@@ -251,22 +251,16 @@ export async function sendOnBehalf(
 				token,
 				users: found.id,
 			})
-			if (
-				!(await nativeSend(
-					client,
-					token,
-					{ channel: channel!.id!, text: message },
-					attribution,
-				))
-			)
+			const args = { channel: channel!.id!, text: message }
+			if (!(await nativeSend(token, args))) {
 				await postMarkdownMessage(client, {
 					token,
-					channel: channel!.id!,
-					text: message,
+					...args,
 					footer: attribution
-						? sentThroughLabel(attribution, systemName())
+						? sentThroughLabel(systemName())
 						: undefined,
 				})
+			}
 		} catch (error) {
 			const code = (error as { data?: { error?: string } }).data?.error
 			if (!code || !DEAD_TOKEN.has(code)) throw error

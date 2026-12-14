@@ -408,10 +408,9 @@ Protocol and authentication: [Git smart HTTP](https://git-scm.com/docs/http-prot
   container. It's refused (and revoked) unless the account that allowed it is the one that asked,
   in this workspace. Then `slack dm` opens their own DM with the recipient and posts the text as
   them. With Slack MCP Server enabled under Agents and `SLACK_MCP_SEND="true"`, ordinary user
-  sends carry Slack’s native Sent with badge. A same-message edit formats the model as a context
-  footer unless attribution is off. If editing fails the initial inline model remains. Never retry an
-  unconfirmed MCP send automatically. Scheduled, oversized and custom payloads use the Web API
-  with the explicit sender footer when attribution is on. A
+  sends carry Slack’s native Sent with badge. They contain only the requested message, with no
+  model footer or follow-up edit. Never retry an unconfirmed MCP send automatically. Scheduled,
+  oversized and custom payloads use the Web API with a sender-only footer when attribution is on. A
   token Slack stops accepting (revoked, deactivated) is dropped and laddu says to reconnect.
   `slack disconnect` revokes it.
 - **From laddu.** Not connected, or `--from-laddu`: laddu's DM with the recipient, headed
