@@ -2,7 +2,13 @@ import { expect, spyOn, test } from "bun:test"
 import { AGENTS } from "../agent/agents"
 import type { BotConfig } from "../config"
 import { setPreferences } from "../preferences"
-import { agentSection, agyConnectView, claudeConnectView } from "./home"
+import {
+	agentSection,
+	agyConnectView,
+	claudeConnectView,
+	skillEditView,
+	submittedSteps,
+} from "./home"
 
 test("Connect Claude and Antigravity modals separate steps with clear hierarchy and no intro blurb", () => {
 	const cases = [
@@ -190,4 +196,46 @@ test("each button in a shared item's row has its own action_id", async () => {
 	expect(rows[0]!.elements[2]).toMatchObject({
 		value: `backup-on|rule|rule-1|${shown}`,
 	})
+})
+
+test("long skill fields preserve line breaks, emoji and edits in modal order", () => {
+	const body =
+		"a".repeat(2499) +
+		"🙂" +
+		"b".repeat(1900) +
+		"\n\n    code\n" +
+		"end ".repeat(8500).trim()
+	const view = skillEditView({ name: "report", description: "Reports", body })
+	const fields = view.blocks.slice(2).map(block => {
+		if (
+			!("element" in block) ||
+			block.type !== "input" ||
+			block.element.type !== "plain_text_input"
+		)
+			throw new Error("Expected steps")
+		const text = block.element.initial_value!
+		expect(text.length).toBeLessThan(3000)
+		expect(decodeURIComponent(encodeURIComponent(text))).toBe(text)
+		return [block.block_id!, { value: { value: text } }] as const
+	})
+	expect(fields.length).toBeGreaterThan(10)
+	const values = Object.fromEntries([...fields].reverse())
+	expect(submittedSteps(view.blocks, values)).toBe(body)
+	values.body_1 = { value: { value: "changed" } }
+	expect(submittedSteps(view.blocks, values)).toBe(
+		fields
+			.map(([, field], i) => (i === 1 ? "changed" : field.value.value))
+			.join(""),
+	)
+	delete values.body_1
+	expect(submittedSteps(view.blocks, values)).toBeNull()
+})
+
+test("short skills keep one field and oversized skills cannot save a partial copy", () => {
+	expect(skillEditView(null).blocks).toHaveLength(3)
+	const skill = { name: "report", description: "Reports", body: "run" }
+	expect(skillEditView(skill).blocks).toHaveLength(3)
+	expect(
+		skillEditView({ ...skill, body: "x".repeat(250000) }).submit,
+	).toBeUndefined()
 })
