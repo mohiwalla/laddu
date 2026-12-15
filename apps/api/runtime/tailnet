@@ -15,8 +15,8 @@ Its state lives in your home, so it's set up once; it starts again by itself aft
 
 SSH to a tailnet machine goes through it with this in ~/.ssh/config, per host:
 
-  Host batman
-    HostName batman
+  Host workstation
+    HostName your-device
     User <their user name on it>
     ProxyCommand /opt/laddu/runtime/bin/tailnet nc %h %p
 """
