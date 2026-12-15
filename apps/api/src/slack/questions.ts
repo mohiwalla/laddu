@@ -356,7 +356,7 @@ async function settle(
 	client: WebClient,
 	question: Question,
 	answer: string,
-	outcome?: string,
+	source: "choice" | "modal",
 ) {
 	if (question.answer !== undefined) return
 	question.answer = answer
@@ -365,10 +365,18 @@ async function settle(
 	void close(
 		client,
 		question,
-		outcome ??
-			`:white_check_mark: <@${question.userId}>: ${escape(answer)}`,
+		source === "modal"
+			? `:white_check_mark: <@${question.userId}> answered`
+			: `:white_check_mark: <@${question.userId}>: ${escape(answer)}`,
 	)
-	answered(question, `You asked: "${question.text}" Their answer: ${answer}`)
+	const guidance =
+		source === "modal"
+			? "They answered in a modal. Use their answer for the task without quoting it in Slack or exposing sensitive details. "
+			: ""
+	answered(
+		question,
+		`${guidance}You asked: "${question.text}" Their answer: ${answer}`,
+	)
 }
 
 export async function ask(
@@ -600,7 +608,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 				.catch(() => {})
 			return
 		}
-		await settle(client, question, answer.join(", "))
+		await settle(client, question, answer.join(", "), "choice")
 	})
 	app.action(
 		/^laddu_ask_choice_\d+$/,
@@ -621,7 +629,7 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 			)
 			const choice = question?.choices[Number(index)]
 			if (question && choice !== undefined)
-				await settle(client, question, choice.text)
+				await settle(client, question, choice.text, "choice")
 		},
 	)
 	app.action("laddu_ask_type", async ({ ack, body, action, client }) => {
@@ -654,6 +662,14 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 							type: "section",
 							text: { type: "mrkdwn", text: question.text },
 						},
+						{
+							type: "context",
+							elements: [
+								plain(
+									"The AI receives your answer. The question will show only that you answered. Don’t enter passwords, tokens, or other secrets.",
+								),
+							],
+						},
 						...(question.fields?.map(fieldBlock) ?? [
 							{
 								type: "input" as const,
@@ -681,33 +697,20 @@ export function registerQuestions(app: App, onAnswer: Answered) {
 		const question = questions.get(view.private_metadata)
 		if (!question || question.userId !== body.user.id) return
 		if (question.fields) {
-			const read = question.fields.map(field => ({
-				field,
-				...readField(
-					field,
-					view.state.values[field.name]?.value as never,
-				),
-			}))
-			await settle(
-				client,
-				question,
-				JSON.stringify(
-					Object.fromEntries(
-						read.map(({ field, value }) => [field.label, value]),
+			const values = Object.fromEntries(
+				question.fields.map(field => [
+					field.label,
+					readField(
+						field,
+						view.state.values[field.name]?.value as never,
 					),
-				),
-				[
-					`:white_check_mark: <@${question.userId}> answered:`,
-					...read.map(
-						({ field, shown }) =>
-							`*${escape(field.label)}:* ${shown}`,
-					),
-				].join("\n"),
+				]),
 			)
+			await settle(client, question, JSON.stringify(values), "modal")
 			return
 		}
 		const answer = view.state.values.answer?.value?.value?.trim()
-		if (answer) await settle(client, question, answer)
+		if (answer) await settle(client, question, answer, "modal")
 	})
 }
 

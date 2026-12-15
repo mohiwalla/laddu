@@ -83,7 +83,7 @@ test("initial values are filled in", () => {
 	)
 })
 
-test("answers read back for Codex and for Slack", () => {
+test("answers read back for the agent", () => {
 	const [pick, who, when, file, note] = parseFields([
 		{ label: "Pick", type: "checkboxes", options: ["A", "B"] },
 		{ label: "Who", type: "user" },
@@ -91,20 +91,16 @@ test("answers read back for Codex and for Slack", () => {
 		{ label: "File", type: "file" },
 		{ label: "Note", type: "text", required: false },
 	])
-	expect(readField(pick!, { selected_options: [{ value: "1" }] })).toEqual({
-		value: ["B"],
-		shown: "B",
-	})
-	expect(readField(who!, { selected_user: "U9" })).toEqual({
-		value: "U9",
-		shown: "<@U9>",
-	})
-	expect(readField(when!, { selected_date_time: 0 }).value).toBeNull()
-	expect(readField(when!, { selected_date_time: 1800000000 }).value).toBe(
+	expect(readField(pick!, { selected_options: [{ value: "1" }] })).toEqual([
+		"B",
+	])
+	expect(readField(who!, { selected_user: "U9" })).toEqual("U9")
+	expect(readField(when!, { selected_date_time: 0 })).toBeNull()
+	expect(readField(when!, { selected_date_time: 1800000000 })).toBe(
 		"2027-01-15T08:00:00.000Z",
 	)
-	expect(
-		readField(file!, { files: [{ id: "F1", name: "a.pdf" }] }).value,
-	).toEqual([{ id: "F1", name: "a.pdf" }])
-	expect(readField(note!, { value: null }).value).toBeNull()
+	expect(readField(file!, { files: [{ id: "F1", name: "a.pdf" }] })).toEqual([
+		{ id: "F1", name: "a.pdf" },
+	])
+	expect(readField(note!, { value: null })).toBeNull()
 })

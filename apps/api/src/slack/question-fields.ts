@@ -1,8 +1,7 @@
 /**
  * The fields of a `slack ask` form: every Block Kit input a modal can hold. Each is checked against
  * Slack's limits up front (so the command fails, not the click), built into an input block, and its
- * submitted value read back twice: plainly for Codex (IDs, ISO times) and as Slack text for the
- * question's message once answered.
+ * submitted value read back for the agent (IDs, ISO times).
  */
 import type { types } from "@slack/bolt"
 
@@ -446,91 +445,58 @@ function richText(value: unknown): string {
 	return walk(value).trim()
 }
 
-/**
- * One field's submitted value: for Codex (null when left empty) and for the message (Slack text).
- */
+/** An omitted field becomes JSON null. */
 export function readField(
 	field: Field,
 	submitted: Submitted | undefined,
-): { value: unknown; shown: string } {
-	const empty = { value: null, shown: "_(left empty)_" }
-	if (!submitted) return empty
+): unknown {
+	if (!submitted) return null
 	const picked = (value: string) => field.options![Number(value)] ?? value
-	const list = (
-		values: string[] | undefined,
-		show: (value: string) => string,
-	) =>
-		values?.length
-			? { value: values, shown: values.map(show).join(", ") }
-			: empty
-	const one = (
-		value: string | null | undefined,
-		show: (value: string) => string = escape,
-	) => (value ? { value, shown: show(value) } : empty)
+	const list = (values: string[] | undefined) =>
+		values?.length ? values : null
 	switch (field.type) {
 		case "number":
-			return submitted.value
-				? { value: Number(submitted.value), shown: submitted.value }
-				: empty
+			return submitted.value ? Number(submitted.value) : null
 		case "select":
 		case "radio":
-			return one(
-				submitted.selected_option &&
-					picked(submitted.selected_option.value),
-			)
+			return submitted.selected_option
+				? picked(submitted.selected_option.value) || null
+				: null
 		case "multiselect":
 		case "checkboxes":
 			return list(
 				submitted.selected_options?.map(option => picked(option.value)),
-				escape,
 			)
 		case "date":
-			return one(submitted.selected_date)
+			return submitted.selected_date || null
 		case "time":
-			return one(submitted.selected_time)
+			return submitted.selected_time || null
 		case "datetime":
 			return submitted.selected_date_time
-				? {
-						value: new Date(
-							submitted.selected_date_time * 1000,
-						).toISOString(),
-						shown: `<!date^${submitted.selected_date_time}^{date_short_pretty} at {time}|${new Date(submitted.selected_date_time * 1000).toISOString()}>`,
-					}
-				: empty
+				? new Date(submitted.selected_date_time * 1000).toISOString()
+				: null
 		case "user":
-			return one(submitted.selected_user, id => `<@${id}>`)
+			return submitted.selected_user || null
 		case "users":
-			return list(submitted.selected_users, id => `<@${id}>`)
+			return list(submitted.selected_users)
 		case "channel":
-			return one(submitted.selected_channel, id => `<#${id}>`)
+			return submitted.selected_channel || null
 		case "channels":
-			return list(submitted.selected_channels, id => `<#${id}>`)
+			return list(submitted.selected_channels)
 		case "conversation":
-			return one(submitted.selected_conversation, id => `<#${id}>`)
+			return submitted.selected_conversation || null
 		case "conversations":
-			return list(submitted.selected_conversations, id => `<#${id}>`)
+			return list(submitted.selected_conversations)
 		case "file":
 			return submitted.files?.length
-				? {
-						value: submitted.files.map(file => ({
-							id: file.id,
-							name: file.name ?? file.title ?? file.id,
-						})),
-						shown: submitted.files
-							.map(file =>
-								escape(file.name ?? file.title ?? file.id),
-							)
-							.join(", "),
-					}
-				: empty
-		case "richtext": {
-			const text = richText(submitted.rich_text_value)
-			return text ? { value: text, shown: text } : empty
-		}
+				? submitted.files.map(file => ({
+						id: file.id,
+						name: file.name ?? file.title ?? file.id,
+					}))
+				: null
+		case "richtext":
+			return richText(submitted.rich_text_value) || null
 		default:
-			return one(submitted.value?.trim())
+			return submitted.value?.trim() || null
 	}
 }
-
-const escape = (text: string) =>
-	text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
