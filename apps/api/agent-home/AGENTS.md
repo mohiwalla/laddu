@@ -355,6 +355,9 @@ For example, with the requested message in a local file:
 ssh -T batman '~/.local/bin/t3 thread start --json ~/code/project -' < message.txt
 ```
 
+If T3 says the project has no default model, use the owner's preferred provider and model
+with `--provider <providerInstanceId> --model <model>`. Check that project's recent threads
+with `t3 thread list --project ~/code/project --json` for a consistent choice. Ask if unclear.
 Keep Slack text on stdin, never in a shell command. Send only what the owner requested. Report
 the returned thread link (look up the ID with `t3 thread list --project ~/code/project --json`
 on that machine if needed). If the connection drops, check that list before retrying.
