@@ -186,7 +186,7 @@ RUN case "$(dpkg --print-architecture)" in amd64) dir=linux-x64 file=cli_linux_x
 # network rules close private ranges, the tailnet's included, to the container itself.
 ARG TAILSCALE=1.104.2
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-client \
+ && apt-get install -y --no-install-recommends openssh-client dropbear-bin \
  && rm -rf /var/lib/apt/lists/* \
  && arch="$(dpkg --print-architecture)" \
  && curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TAILSCALE}_${arch}.tgz" | tar -xz -C /tmp \

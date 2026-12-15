@@ -265,7 +265,13 @@ isn't using it: there's one pointer, so laddu stops when it moves under it.
 - **Reach.** `runtime/tailnet` runs Tailscale in userspace in the container (state on the volume,
   the person signs it in once), since the network rules close the tailnet's addresses to the
   container like every private range; SSH goes through it as a `ProxyCommand`. A machine reachable
-  from the internet needs only the SSH config.
+  from the internet needs only the SSH config. The proxy resolves peers from Tailscale's own
+  map, preferring IPv4 for names and honoring explicit IPv6 addresses.
+- **Inbound SSH.** After the owner opts in, Tailscale Serve forwards tailnet TCP 2222 to
+  Dropbear on loopback as laddu. It accepts only the dedicated public key set by
+  `tailnet ssh-on`. The key and host identity persist on the home volume. The next use of the
+  container after a restart restores the listener after network isolation. `tailnet ssh-off`
+  removes the grant and forwarding. Docker publishes no ports.
 - **Far end.** `desktop` keeps one SSH connection per machine for its MCP process and sends it
   `runtime/desktop-agent.py`, which runs on that machine's own Python (nothing installed there)
   and answers JSON lines: screenshots from spectacle; screens, windows, focus and the pointer from
