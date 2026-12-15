@@ -439,6 +439,16 @@ const OWN_SLACK =
 const GRAPH_SENDS =
 	/(^|\/)(sendMail|send|reply|replyAll|forward|invite|createLink|grant)$|(^|\/)(chats|channels)\/[^/]+\/messages(\/[^/]+\/replies)?$/i
 
+// Azure Repos also accepts pushes and branch updates through its JSON API.
+function changesRefs(body: Record<string, unknown> | null) {
+	const path = text(body?.path).split(/[?#]/)[0]!
+	try {
+		return /\/(pushes|refs)(?:\/|$)/i.test(decodeURIComponent(path))
+	} catch {
+		return true
+	}
+}
+
 /** Requests that act as the person where others see it, or that can't be undone: null for the rest. */
 export function needsOk(request: ApiRequest): Risky | null {
 	const { resource, action, body } = request
@@ -480,12 +490,29 @@ export function needsOk(request: ApiRequest): Risky | null {
 		const method = (text(body?.method) || "PATCH").toUpperCase()
 		const summary = text(body?.summary) || `${method} ${text(body?.path)}`
 		const change = body?.body as Record<string, unknown> | undefined
+		if (changesRefs(body)) {
+			const target = text(body?.path).split(/[?#]/)[0]!
+			const refs = Array.isArray(change) ? change : change?.refUpdates
+			const names = Array.isArray(refs)
+				? refs.map(ref => text(record(ref).name)).filter(Boolean)
+				: []
+			return {
+				label: "change branches in Azure Repos",
+				detail:
+					"Change branches or tags in Azure Repos as you?\n" +
+					escape(target) +
+					(names.length ? "\n" + escape(names.join(", ")) : ""),
+			}
+		}
 		if (method === "DELETE")
 			return {
 				label: `delete in Azure DevOps (${summary})`,
 				detail: `Delete in Azure DevOps as you: ${escape(summary)}`,
 			}
-		if (change?.status === "completed")
+		if (
+			text(change?.status).toLowerCase() === "completed" ||
+			change?.autoCompleteSetBy
+		)
 			return {
 				label: `complete (merge) a pull request (${summary})`,
 				detail: `Complete (merge) a pull request in Azure DevOps as you: ${escape(summary)}`,
@@ -636,6 +663,7 @@ export function targetsOf(request: ApiRequest): Target[] | null {
 			body?.body,
 		)
 	else if (resource === "ado" && action === "write") {
+		if (changesRefs(body)) return null
 		const number = /\/(?:workitems|pullrequests)\/(\d+)(?:$|[/?])/i.exec(
 			text(body?.path),
 		)?.[1]

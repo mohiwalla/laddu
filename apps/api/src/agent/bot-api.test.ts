@@ -624,7 +624,58 @@ test("coding tasks share cached repos, isolate worktrees and update PRs in both 
 		expect((await command(publish, secondPath)).err).toContain(
 			"no committed changes",
 		)
+		const clicks = new Map<string, (args: unknown) => Promise<void>>()
+		registerApprovals(
+			{
+				action: (
+					id: string,
+					handler: (args: unknown) => Promise<void>,
+				) => clicks.set(id, handler),
+			} as unknown as App,
+			() => {
+				throw new Error("Git already has a waiting caller")
+			},
+		)
+		let allow = false
+		const cards: string[] = []
+		const postMessage = client.chat.postMessage
+		using approvalPosts = spyOn(
+			client.chat,
+			"postMessage",
+		).mockImplementation(async args => {
+			const result = await postMessage(args)
+			const card = JSON.stringify("blocks" in args ? args.blocks : [])
+			cards.push(card)
+			const id = JSON.parse(card)[1].elements[0].value
+			const click = clicks.get(
+				allow ? "laddu_ok_allow" : "laddu_ok_deny",
+			)!
+			setTimeout(
+				() =>
+					void click({
+						ack: async () => {},
+						body: {
+							type: "block_actions",
+							user: { id: caller.userId },
+							channel: { id: caller.channel },
+						},
+						action: { value: id },
+						client,
+					}),
+				5,
+			)
+			return result
+		})
+		const before = upstreamPushes
+		expect((await command(publish, path)).exit).not.toBe(0)
+		expect(upstreamPushes).toBe(before)
+		expect(cards[0]).toContain("test/Project/_git/Repo")
+		expect(cards[0]).toContain(
+			await checked(["git", "rev-parse", "HEAD"], path),
+		)
+		allow = true
 		const result = await checked(publish, path)
+		expect(upstreamPushes).toBe(before + 1)
 		expect(result).toContain(
 			"https://dev.azure.com/test/Project/_git/repo-id/pullrequest/42",
 		)
@@ -912,6 +963,9 @@ else if (action === "create-pull-request") {
 		]
 		expect(await checked(awsPublish, awsPath)).toContain(
 			"/codecommit/repositories/Repo/pull-requests/43?region=us-east-2",
+		)
+		expect(cards.at(-1)).toContain(
+			"git-codecommit.us-east-2.amazonaws.com/v1/repos/Repo",
 		)
 		const awsPr = (await Bun.file(awsState).json()) as {
 			pullRequestId: string

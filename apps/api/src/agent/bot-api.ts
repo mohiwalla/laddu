@@ -47,6 +47,7 @@ import {
 import {
 	registerApprovalRunner,
 	requestOk,
+	confirmGitPush,
 	wordsFor,
 	type ApprovalPayload,
 } from "../slack/approvals"
@@ -371,7 +372,19 @@ async function handleAzureDevOps(
 	const person = { teamId: caller.teamId, userId: caller.userId }
 	try {
 		if (action === "git")
-			return await azureDevOps.gitRequest(settings, person, request)
+			return await azureDevOps.gitRequest(
+				settings,
+				person,
+				request,
+				(repo, updates) =>
+					confirmGitPush(
+						deps.client,
+						caller,
+						repo,
+						updates,
+						request.signal,
+					),
+			)
 		if (action === "status" && request.method === "GET")
 			return reply(200, await azureDevOps.status(settings, person))
 		if (action === "identity" && request.method === "GET") {
@@ -955,7 +968,19 @@ async function handleCodeCommit(
 	const person = { teamId: caller.teamId, userId: caller.userId }
 	try {
 		if (action === "git")
-			return await codecommit.gitRequest(settings, person, request)
+			return await codecommit.gitRequest(
+				settings,
+				person,
+				request,
+				(repo, updates) =>
+					confirmGitPush(
+						deps.client,
+						caller,
+						repo,
+						updates,
+						request.signal,
+					),
+			)
 		if (request.method !== "POST") return reply(405, "Use POST.")
 		const input = (await request.json()) as codecommit.PullRequest
 		if (action === "repository") {

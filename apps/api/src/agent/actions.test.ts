@@ -103,6 +103,23 @@ describe("needsOk", () => {
 		expect(
 			ado({ path: "git/pullrequests/7", body: { status: "completed" } }),
 		).not.toBeNull()
+		for (const endpoint of [
+			"pushes",
+			"Refs/",
+			"%70ushes?api-version=7.1",
+		]) {
+			const path = "Project/_apis/git/repositories/test/" + endpoint
+			expect(
+				ado({ method: "POST", path, summary: "read repository" })
+					?.detail,
+			).toContain(path.split("?")[0]!)
+		}
+		expect(
+			ado({
+				path: "git/pullrequests/7",
+				body: { autoCompleteSetBy: { id: "person" } },
+			}),
+		).not.toBeNull()
 		expect(ado({ path: "wit/workitems/1", body: [] })).toBeNull()
 	})
 })

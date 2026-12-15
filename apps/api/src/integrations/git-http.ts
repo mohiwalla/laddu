@@ -1,9 +1,15 @@
+export type ConfirmPush = (
+	repository: string,
+	updates: string[],
+) => Promise<boolean>
+
 /** Shared Git smart HTTP relay; provider credentials stay on the host. */
 export async function relayGit(
 	request: Request,
 	upstream: URL,
 	userId: string,
 	authorization: string,
+	confirmPush: ConfirmPush,
 ): Promise<Response> {
 	const url = new URL(request.url)
 	const service = upstream.pathname.endsWith("info/refs")
@@ -38,8 +44,19 @@ export async function relayGit(
 			// Receive-pack command lines precede the binary pack. Inspect every ref before forwarding.
 			if (request.headers.has("content-encoding"))
 				return problem(415, "Compressed Git pushes aren't supported.")
-			const refused = pushProblem(body, userId)
+			const updates: string[] = []
+			const refused = pushProblem(body, userId, updates)
 			if (refused) return problem(403, refused)
+			const repo =
+				upstream.host +
+				upstream.pathname.slice(0, -"/git-receive-pack".length)
+			if (repo.length + updates.join("\n").length > 2400)
+				return problem(
+					400,
+					"Push fewer or shorter branch names so the approval can show every change.",
+				)
+			if (!(await confirmPush(repo, updates)) || request.signal.aborted)
+				return problem(403, "Git push was not approved.")
 		}
 	}
 	upstream.search = url.search
@@ -72,16 +89,21 @@ export async function relayGit(
 }
 
 /** Reject deletions, other people's branches, protected refs and malformed command packets. */
-function pushProblem(body: Uint8Array, userId: string): string | null {
+function pushProblem(
+	body: Uint8Array,
+	userId: string,
+	updates: string[],
+): string | null {
 	const decode = new TextDecoder("utf-8", { fatal: true })
 	let offset = 0
-	let commands = 0
+
 	try {
 		while (offset + 4 <= body.length) {
 			const header = decode.decode(body.subarray(offset, offset + 4))
 			if (!/^[0-9a-f]{4}$/i.test(header)) break
 			const size = parseInt(header, 16)
-			if (size === 0) return commands ? null : "No Git push commands."
+			if (size === 0)
+				return updates.length ? null : "No Git push commands."
 			if (size < 4 || offset + size > body.length) break
 			const line = decode
 				.decode(body.subarray(offset + 4, offset + size))
@@ -109,7 +131,7 @@ function pushProblem(body: Uint8Array, userId: string): string | null {
 					)
 			)
 				return "Invalid task branch."
-			commands++
+			updates.push(ref.slice("refs/heads/".length) + " → " + match[2])
 			offset += size
 		}
 	} catch {

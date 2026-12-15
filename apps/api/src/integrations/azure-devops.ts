@@ -3,7 +3,7 @@
  * Microsoft connection (microsoft.ts). The `ado` command in their container asks the bot API to
  * make requests, signed with the turn's caller credential, so it can only act as the person asking.
  */
-import { relayGit } from "./git-http"
+import { relayGit, type ConfirmPush } from "./git-http"
 import * as microsoft from "./microsoft"
 
 type Settings = microsoft.Settings
@@ -244,6 +244,7 @@ export async function gitRequest(
 	settings: Settings,
 	person: Person,
 	request: Request,
+	confirmPush: ConfirmPush,
 ): Promise<Response> {
 	const url = new URL(request.url)
 	const match =
@@ -283,5 +284,6 @@ export async function gitRequest(
 		upstream,
 		person.userId,
 		`Bearer ${found.accessToken}`,
+		confirmPush,
 	)
 }
