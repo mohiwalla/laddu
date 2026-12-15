@@ -1001,7 +1001,7 @@ POINT = {
 }
 MACHINE = {"machine": {"type": "string", "description": (
     "Leave out to use your own computer. To use one of the person's own computers instead, its "
-    "SSH host name (from ~/.ssh/config, e.g. \"batman\"); run `desktop check <host>` once first."
+    "SSH host name (from ~/.ssh/config, e.g. \"workstation\"); run `desktop check <host>` once first."
 )}}
 SCREEN = {"screen": {"type": "integer", "description": (
     "On a machine with several screens: which one to see (1, 2…). Clicks and other aimed actions "

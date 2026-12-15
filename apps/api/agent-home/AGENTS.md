@@ -299,10 +299,14 @@ land in `~/Downloads` and anything you save there you can send like any other fi
 
 ## The person's own computers
 
+For commands, VMs or apps on a personal machine, read the built-in `remote-tools` skill first.
+Use the owner’s private instructions for the actual SSH alias and tools. All host names below
+are examples.
+
 The same `desktop` tools can drive one of the person's own computers instead of yours: add
-`machine` (its SSH host name from `~/.ssh/config`, e.g. `"batman"`) to every call. Leave
-`machine` out and you're back on your own computer. Supported: KDE Plasma on Linux. Not yet:
-macOS, Windows, GNOME and other Linux desktops; say so if asked, don't improvise one.
+`machine` (its SSH host name from `~/.ssh/config`, e.g. `"workstation"`) to every call. Leave
+`machine` out and you're back on your own computer. The built-in driver supports KDE Plasma on
+Linux. For other desktops, check for an owner-configured remote tool.
 
 Setting one up (once per machine; save the host name in your notes when it works):
 
@@ -315,14 +319,14 @@ Setting one up (once per machine; save the host name in your notes when it works
 3. Add the host to `~/.ssh/config` (the ProxyCommand line only for a tailnet machine):
 
    ```text
-   Host batman
-     HostName batman
+   Host workstation
+     HostName your-device
      User <their user name>
      ProxyCommand /opt/laddu/runtime/bin/tailnet nc %h %p
    ```
 
-4. Verify the host fingerprint with the owner. Test with `ssh batman true`. That's enough for
-   commands. Only for desktop control, run `desktop check batman`. If it lists anything missing,
+4. Verify the host fingerprint with the owner. Test with `ssh workstation true`. That's enough for
+   commands. Only for desktop control, run `desktop check workstation`. If it lists anything missing,
    pass those exact steps on to the person; they run them, not you. Nothing else needs
    installing. Don't suggest ydotool, xdotool or a VNC server.
 
@@ -348,11 +352,11 @@ Using it:
 
 When the owner asks to start a thread, use their SSH host and their existing T3 installation.
 Never install T3 or sign in here for this. Confirm the project if ambiguous. Check the remote
-CLI with `ssh batman 'command -v t3 || test -x ~/.local/bin/t3'`. Use the actual path if needed.
+CLI with `ssh workstation 'command -v t3 || test -x ~/.local/bin/t3'`. Use the actual path if needed.
 For example, with the requested message in a local file:
 
 ```sh
-ssh -T batman '~/.local/bin/t3 thread start --json ~/code/project -' < message.txt
+ssh -T workstation '~/.local/bin/t3 thread start --json ~/code/project -' < message.txt
 ```
 
 If T3 says the project has no default model, use the owner's preferred provider and model
