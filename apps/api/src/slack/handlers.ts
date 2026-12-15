@@ -58,7 +58,6 @@ import {
 	postMarkdownMessage,
 	type Reply,
 } from "./reply"
-import { startEarlyReaction, alreadyReacted } from "./early-reaction"
 import { AgentSessions } from "./agent-sessions"
 import {
 	beginEngineRetryRequest,
@@ -320,9 +319,10 @@ async function react(
 	ts: string,
 	name: string,
 ): Promise<boolean> {
-	return client.reactions
-		.add({ channel, timestamp: ts, name })
-		.then(() => true, alreadyReacted)
+	return client.reactions.add({ channel, timestamp: ts, name }).then(
+		() => true,
+		() => false,
+	)
 }
 
 async function handle(
@@ -330,7 +330,7 @@ async function handle(
 	config: BotConfig,
 	botUserId: string,
 	trigger: Trigger,
-	options?: { skipDedupe?: boolean; retry?: EngineRetry; plainDm?: boolean },
+	options?: { skipDedupe?: boolean; retry?: EngineRetry },
 ) {
 	if (!options?.skipDedupe && !firstDelivery(trigger)) return
 	const retry = options?.retry
@@ -410,8 +410,6 @@ async function handle(
 		let reply: Reply | undefined
 		let started = false
 		let agentName: BotConfig["agent"] | undefined
-		let early: ReturnType<typeof startEarlyReaction>
-		let worked = false
 		let replaySafe = true
 		let sourceVersion: string | undefined
 		const user = { teamId: trigger.teamId, userId: trigger.userId }
@@ -451,17 +449,6 @@ async function handle(
 				Number(trigger.ts) <= Number(session.lastSeenTs)
 			)
 				return
-			// Only original DM deliveries opt in. No shortcuts on restart, sign-in,
-			// retries, steering or messages with files. The agent always runs.
-			if (options?.plainDm && !agent.signal.aborted) {
-				early = startEarlyReaction(
-					client,
-					config,
-					trigger,
-					!trigger.threadTs && !session,
-					agent.signal,
-				)
-			}
 			const readInput = () =>
 				buildTurnInput({
 					client,
@@ -557,7 +544,6 @@ async function handle(
 			}
 			const onStep = (step: Step) => {
 				if (!step.notice) {
-					worked = true
 					replaySafe = false
 					clearTurnRetry()
 					subturnSteps++
@@ -831,33 +817,9 @@ async function handle(
 			)
 				? "speech_balloon"
 				: result.text.trim().match(/^\[REACT:([a-z0-9_+'-]+)\]$/i)?.[1]
-			const transcript = [turn.transcript, ...steered.lines].join("\n")
-			const matched = early?.finish(
-				{
-					emoji: reaction?.toLowerCase(),
-					work:
-						worked ||
-						!!result.files.length ||
-						!!result.skipped.length ||
-						!!steered.lines.length ||
-						!!turn.attachments.length ||
-						hasOpenQuestion(key, turnStarted) ||
-						hasOpenApproval(key, turnStarted) ||
-						hasPendingSignIn(key, turnStarted) ||
-						askedForKey(
-							{ ...user, channel: trigger.channel, threadTs },
-							turnStarted,
-						),
-					ref: new Bun.CryptoHasher("sha256")
-						.update(`${trigger.channel}:${threadTs}\n${transcript}`)
-						.digest("hex"),
-				},
-				recordedNoActions(inflightKey).catch(() => false),
-			)
 			if (reaction) {
 				await reply.discard()
 				if (
-					!(await matched) &&
 					!(await react(
 						client,
 						trigger.channel,
@@ -880,7 +842,7 @@ async function handle(
 				{
 					place: turn.place,
 					thread: `${trigger.channel}:${threadTs}`,
-					messages: transcript,
+					messages: [turn.transcript, ...steered.lines].join("\n"),
 					reply: reaction
 						? `(reacted :${reaction}:)`
 						: result.text ||
@@ -916,7 +878,6 @@ async function handle(
 				})
 			}
 		} catch (error) {
-			early?.finish({ interrupted: true })
 			if (agent.signal.aborted) {
 				if (reply)
 					await reply
@@ -1037,7 +998,6 @@ async function handle(
 					),
 				)
 		} finally {
-			early?.finish({ interrupted: true })
 			clearTurnAttribution(turnTarget)
 			forgetWords(key)
 			if (agent.signal.aborted) {
@@ -1442,33 +1402,20 @@ export function registerHandlers(
 			})
 			return
 		}
-		void handle(
-			client,
-			config,
-			botUserId,
-			{
-				channel: message.channel,
-				ts: message.ts,
-				threadTs,
-				isDm: message.channel_type === "im",
-				teamId: context.teamId!,
-				userId: message.user,
-				text: message.text,
-			},
-			{
-				plainDm:
-					message.channel_type === "im" &&
-					!message.subtype &&
-					!("files" in message && message.files?.length) &&
-					!("attachments" in message && message.attachments?.length),
-			},
-		)
+		void handle(client, config, botUserId, {
+			channel: message.channel,
+			ts: message.ts,
+			threadTs,
+			isDm: message.channel_type === "im",
+			teamId: context.teamId!,
+			userId: message.user,
+			text: message.text,
+		})
 	})
 
 	// Reacting with the trigger emoji to a user message asks laddu to handle that message.
 	app.event("reaction_added", async ({ event, client, context }) => {
 		if (
-			event.user === botUserId ||
 			event.reaction !== config.triggerEmoji ||
 			event.item.type !== "message"
 		)

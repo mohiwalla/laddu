@@ -230,8 +230,6 @@ export function loadBotConfig() {
 				cli: optional("AWS_CLI_PATH", "aws"),
 			}
 		})(),
-		layaSocket: optional("LAYA_SOCKET", ""),
-		layaEarly: optional("LAYA_EARLY_REACTIONS", "false") === "true",
 		/** Reacting with this emoji (name without colons) to a message asks laddu to handle it. */
 		triggerEmoji: optional("TRIGGER_EMOJI", "robot_face"),
 	}

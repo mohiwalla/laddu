@@ -388,28 +388,3 @@ offline).
 | `APP_NAME`               | `slack-codex-bot`       | Name shown on the ChatGPT consent screen at first registration                                                   |
 
 Relative paths resolve against `apps/api`.
-
-### Optional early DM reactions
-
-With an empty or unset `LAYA_SOCKET`, no predictions or observations are sent.
-To evaluate a local model, set this to an absolute path to a trusted, owner-only
-Unix socket. The model service is installed separately. It receives private DM
-text in memory. Keep it local and disable request logging.
-
-- `POST /predict` accepts JSON `{text, fresh}` for plain DMs up to 96 characters
-  and 12 words, excluding Slack markup and multiline text. Return
-  `{emoji: "wave" | "heart", score: number}` with a score from 0 to 1.
-- `POST /observe` accepts `{prediction, score, fresh, modelMs, agentMs, delivery,
-  shownMs?, emoji?, work?, interrupted?, ref?}` and returns JSON. Predictions
-  below 0.90 count as `agent`. The optional reference is SHA-256 of
-  `channel:thread_ts`, a newline and the saved turn transcript. Treat it as
-  sensitive because it can be matched to existing history. Keep observations
-  private and limit retention. An agent decision is evidence for review, not a label.
-
-The agent always runs. Set `LAYA_EARLY_REACTIONS="true"` to allow a provisional
-reaction on a single word in a new DM thread with no saved session, at a score of
-at least 0.95 within 250 ms. A matching final reaction reuses the Slack write.
-On disagreement or interruption the bot attempts to remove its provisional
-reaction. A crash or Slack API failure can leave it visible. Socket requests
-time out after 500 ms. Set the flag to false for observation only, or unset the
-socket to disable collection, then restart the bot.
