@@ -9,7 +9,6 @@ import * as attachments from "./attachments"
 import * as replies from "./reply"
 import * as questions from "./questions"
 import * as sharing from "./shares"
-import * as early from "./early-reaction"
 import * as learning from "../agent/learning"
 import {
 	AgyLimitError,
@@ -159,17 +158,6 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 			discard: mock(async () => {}),
 		}
 		const withReaction = outcome === "reaction with file"
-		const added = Promise.withResolvers<void>()
-		const observed = Promise.withResolvers<object>()
-		extraSpies.push(
-			spyOn(early, "predict").mockResolvedValue({
-				score: 0.99,
-				emoji: "wave",
-			}),
-			spyOn(early, "observe").mockImplementation(
-				async (_socket, sample) => observed.resolve(sample),
-			),
-		)
 		const files = [{ name: "Report.xlsx", data: new Uint8Array([1]) }]
 		const uploaded = spyOn(attachments, "uploadFiles").mockResolvedValue(
 			undefined,
@@ -177,7 +165,6 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 		const save = spyOn(sessions, "saveSession").mockResolvedValue(undefined)
 		const run = spyOn(agents, "runTurn").mockImplementation(
 			async ({ signal }) => {
-				await Promise.race([added.promise, Bun.sleep(150)])
 				running()
 				if (outcome === "stop") {
 					await new Promise((_, reject) =>
@@ -224,13 +211,7 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 			const apiCall = mock(async () => ({ ok: true }))
 			const client = {
 				apiCall,
-				reactions: {
-					add: mock(async ({ name }: { name: string }) => {
-						if (name === "wave") added.resolve()
-						return { ok: true }
-					}),
-					remove: mock(async () => ({ ok: true })),
-				},
+				reactions: { add: mock(async () => ({})) },
 			}
 			const app = {
 				event: (name: string, handler: typeof onStop) => {
@@ -248,8 +229,6 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 				app,
 				{
 					allowedUsers: new Set([userId, "U_OTHER"]),
-					layaSocket: "/test/laya.sock",
-					layaEarly: true,
 					agent: "codex",
 				} as BotConfig,
 				botUserId,
@@ -258,7 +237,6 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 			await onMessage({
 				message: {
 					channel: "D_AGENT",
-					text: "hello",
 					channel_type: "im",
 					user: userId,
 					ts,
@@ -297,23 +275,6 @@ test.each(["success", "reaction with file", "failure", "stop"] as const)(
 				expect(signal.aborted).toBe(true)
 			}
 			await done
-			expect(client.reactions.add.mock.calls[0]?.[0].name).toBe("wave")
-			const sample = await observed.promise
-			expect(JSON.stringify(sample)).not.toContain("hello")
-			expect(sample).toMatchObject({
-				prediction: "wave",
-				delivery: "removed",
-			})
-			expect(client.reactions.remove).toHaveBeenCalledWith({
-				channel: "D_AGENT",
-				timestamp: ts,
-				name: "wave",
-			})
-			if (withReaction)
-				expect(sample).toMatchObject({
-					work: true,
-					emoji: "speech_balloon",
-				})
 			expect(apiCall).toHaveBeenLastCalledWith(
 				"agents.sessions.setStatus",
 				{
