@@ -50,6 +50,7 @@ type Approval = Asker &
 		askedAt: number
 		run?: () => Promise<ApprovalOutcome>
 		payload?: ApprovalPayload
+		live?: (allow: boolean) => void
 	}
 
 /** How long a request stays open. */
@@ -219,6 +220,64 @@ export async function requestOk(
 	risky: Risky,
 	action: (() => Promise<ApprovalOutcome>) | ApprovalPayload,
 ): Promise<string> {
+	await postApproval(
+		client,
+		asker,
+		risky,
+		typeof action === "function" ? { run: action } : { payload: action },
+	)
+	return `Not done yet: this needs their OK, so Allow / Don't allow buttons are in the thread now. Don't retry it or do it another way. End your turn now, replying with just [REACT:hourglass_flowing_sand]: the request in the thread is your message, so don't say it's waiting or repeat it. Their decision (and the result, if they allow it) comes back to you as their next message.`
+}
+
+// Git needs the original connection for its binary response. Never persist the pack or
+// replay it in a new turn. A disconnect, Stop, restart or timeout requires a new push.
+export async function confirmGitPush(
+	client: WebClient,
+	asker: Asker,
+	repo: string,
+	updates: string[],
+	signal: AbortSignal,
+): Promise<boolean> {
+	const decision = Promise.withResolvers<boolean>()
+	const approval = await postApproval(
+		client,
+		asker,
+		{
+			label: "push commits to " + repo,
+			detail:
+				"Push to \`" +
+				repo +
+				"\` as you? You have 2 minutes to decide.\n" +
+				updates.map(update => "\`" + update + "\`").join("\n"),
+		},
+		{ live: decision.resolve },
+	)
+	const cancel = () => {
+		if (!approvals.delete(approval.id)) return
+		decision.resolve(false)
+		void close(
+			client,
+			approval,
+			":no_entry_sign: Push expired or disconnected. Nothing sent.",
+		)
+	}
+	const timer = setTimeout(cancel, 120_000)
+	signal.addEventListener("abort", cancel, { once: true })
+	if (signal.aborted) cancel()
+	try {
+		return await decision.promise
+	} finally {
+		clearTimeout(timer)
+		signal.removeEventListener("abort", cancel)
+	}
+}
+
+async function postApproval(
+	client: WebClient,
+	asker: Asker,
+	risky: Risky,
+	action: Pick<Approval, "run" | "payload" | "live">,
+) {
 	await loadApprovals()
 	const pruned = prune()
 	const approval: Approval = {
@@ -228,9 +287,7 @@ export async function requestOk(
 		key: sessionKey(asker.channel, asker.threadTs, asker.userId),
 		ts: "",
 		askedAt: Date.now(),
-		...(typeof action === "function"
-			? { run: action }
-			: { payload: action }),
+		...action,
 	}
 	const posted = await client.chat.postMessage({
 		channel: asker.channel,
@@ -247,7 +304,7 @@ export async function requestOk(
 	console.log(
 		`[approval] ${asker.teamId}-${asker.userId}: asked to ${risky.label}`,
 	)
-	return `Not done yet: this needs their OK, so Allow / Don't allow buttons are in the thread now. Don't retry it or do it another way. End your turn now, replying with just [REACT:hourglass_flowing_sand]: the request in the thread is your message, so don't say it's waiting or repeat it. Their decision (and the result, if they allow it) comes back to you as their next message.`
+	return approval
 }
 
 /** Whether any approval request opened during or after `since` is still open for this session. */
@@ -264,6 +321,7 @@ export function withdrawApprovals(client: WebClient, key: string): boolean {
 	for (const approval of approvals.values()) {
 		if (approval.key !== key) continue
 		approvals.delete(approval.id)
+		approval.live?.(false)
 		void close(client, approval, ":no_entry_sign: Stopped; not sent")
 		any = true
 	}
@@ -305,7 +363,7 @@ export function registerApprovals(app: App, onDecision: Decided) {
 			return null
 		}
 		approvals.delete(id)
-		await persist()
+		if (!approval.live) await persist()
 		return approval
 	}
 
@@ -319,6 +377,17 @@ export function registerApprovals(app: App, onDecision: Decided) {
 			body.channel?.id,
 		)
 		if (!approval) return
+		if (approval.live) {
+			approval.live(true)
+			await close(
+				client,
+				approval,
+				":white_check_mark: Push authorized by <@" +
+					approval.userId +
+					">",
+			)
+			return
+		}
 		await close(
 			client,
 			approval,
@@ -369,6 +438,7 @@ export function registerApprovals(app: App, onDecision: Decided) {
 			body.channel?.id,
 		)
 		if (!approval) return
+		approval.live?.(false)
 		console.log(
 			`[approval] ${approval.teamId}-${approval.userId}: refused ${approval.label}`,
 		)
@@ -377,6 +447,7 @@ export function registerApprovals(app: App, onDecision: Decided) {
 			approval,
 			`:no_entry_sign: Not allowed by <@${approval.userId}>`,
 		)
+		if (approval.live) return
 		decided(
 			approval,
 			`They didn't allow you to ${approval.label}. It wasn't done; don't do it another way. Ask what they'd like instead if it isn't clear.`,

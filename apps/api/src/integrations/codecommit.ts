@@ -1,6 +1,6 @@
 /** AWS CodeCommit via explicitly assigned host AWS CLI profiles; no AWS credentials in containers. */
 import type { BotConfig } from "../config"
-import { relayGit } from "./git-http"
+import { relayGit, type ConfirmPush } from "./git-http"
 
 type Settings = NonNullable<BotConfig["codeCommit"]>
 type Person = { teamId: string; userId: string }
@@ -115,6 +115,7 @@ export async function gitRequest(
 	settings: Settings,
 	person: Person,
 	request: Request,
+	confirmPush: ConfirmPush,
 ): Promise<Response> {
 	const url = new URL(request.url)
 	const match =
@@ -154,6 +155,7 @@ export async function gitRequest(
 		new URL(`${base}/${match[3]}`),
 		person.userId,
 		`Basic ${btoa(`${values.username}:${values.password}`)}`,
+		confirmPush,
 	)
 }
 

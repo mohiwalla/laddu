@@ -5,6 +5,7 @@ import { readJson, writeJsonPrivate } from "../files"
 import { sessionKey } from "../sessions"
 import {
 	clearApprovals,
+	confirmGitPush,
 	loadApprovals,
 	registerApprovalRunner,
 	registerApprovals,
@@ -649,4 +650,40 @@ test("denying, withdrawing, and expiring approvals remove them from disk", async
 	})
 	expect(ephemeral[0]?.text).toContain("isn't open any more")
 	expect(await readJson<unknown[]>(pendingApprovalsFile)).toEqual([])
+})
+
+test("Stop and disconnect cancel a live push without leaving a replayable approval", async () => {
+	for (const stop of [true, false]) {
+		const { client, posted } = fakeClient()
+		const controller = new AbortController()
+		const ready = Promise.withResolvers<void>()
+		const post = client.chat.postMessage
+		client.chat.postMessage = async args => {
+			const message = await post(args)
+			ready.resolve()
+			return message
+		}
+		const result = confirmGitPush(
+			client,
+			asker,
+			"example.org/repo",
+			["branch → sha"],
+			controller.signal,
+		)
+		await ready.promise
+		await Bun.sleep(0)
+		expect(posted).toHaveLength(1)
+		if (stop)
+			expect(
+				withdrawApprovals(
+					client,
+					sessionKey(asker.channel, asker.threadTs, asker.userId),
+				),
+			).toBe(true)
+		else controller.abort()
+		expect(await result).toBe(false)
+		expect((await readJson<unknown[]>(pendingApprovalsFile)) ?? []).toEqual(
+			[],
+		)
+	}
 })
