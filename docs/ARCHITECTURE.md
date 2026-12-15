@@ -515,7 +515,8 @@ after 30 days. Slack Free supports these ordinary interactions without Workflow 
 
 `slack ask` (src/slack/questions.ts) posts a question in the turn's thread: one-click buttons, or
 radio buttons, checkboxes or a dropdown (in an input block, so picks don't round-trip) with Send,
-and a modal for a typed answer. A JSON question is a one-time form: its Answer button opens a modal
+and a modal for a typed answer. Modal submissions go to the model. The question update shows only
+who answered, while inline choices remain visible. A JSON question is a one-time form: its Answer button opens a modal
 with any of Slack's inputs (src/slack/question-fields.ts: text, number, email, URL, selects, radio,
 checkboxes, date/time pickers, people and channel pickers, files, rich text). Only the person the
 turn is for can answer. The command returns as soon as the question is posted and laddu ends its turn

@@ -255,7 +255,8 @@ and granted user scopes. `slack --help` lists the commands. JSON arguments accep
   lists the field types. Use `slack ask`, not `slack form`, for anything only this person
   answers once; `slack form` is for a reusable form anyone can fill in. It doesn't wait: end your
   turn right after it, replying with just `[REACT:speech_balloon]` (the question is your message;
-  don't repeat it). Their answer comes to you as a new message. One question at a time; don't ask
+  don't repeat it). Their answer comes to you as a new message. Never ask for credentials
+  in a modal or repeat sensitive answers in Slack. One question at a time; don't ask
   what you can find out or reasonably decide yourself.
 - Build workflows using laddu's rules, forms and existing `schedule` command. Slack Lists, paid
   Workflow Builder, custom user groups, standalone canvases, Enterprise APIs and paid agent

@@ -253,11 +253,55 @@ test("a typed answer in the modal goes to laddu", async () => {
 		client,
 		view: {
 			private_metadata: id,
-			state: { values: { answer: { value: { value: "B" } } } },
+			state: {
+				values: { answer: { value: { value: "sample-only-123" } } },
+			},
 		},
 	})
-	expect(answers).toEqual(['You asked: "Which?" Their answer: B'])
-	expect(JSON.stringify(updated[0])).toContain("B")
+	expect(answers[0]).toContain(
+		'You asked: "Which?" Their answer: sample-only-123',
+	)
+	expect(JSON.stringify(updated)).not.toContain("sample-only-123")
+	expect(JSON.stringify(updated[0])).toContain("<@U1> answered")
+})
+
+test("Something else warns before sending and never displays the custom answer", async () => {
+	const { client, updated } = fakeClient()
+	const { act, answers, submit } = register()
+	const id = await ask(client, asker, { text: "Which?", choices: ["A", "B"] })
+	const opened: unknown[] = []
+	const args = {
+		ack: async () => {},
+		body: {
+			type: "block_actions",
+			user: { id: "U1" },
+			trigger_id: "trigger",
+		},
+		client: {
+			chat: client.chat,
+			views: {
+				open: async (payload: unknown) => {
+					opened.push(payload)
+				},
+			},
+		},
+	}
+	await act("laddu_ask_type", { ...args, action: { value: id } })
+	expect(JSON.stringify(opened)).toContain("The AI receives your answer")
+	expect(JSON.stringify(opened)).toContain("Don’t enter passwords")
+	await submit({
+		...args,
+		view: {
+			private_metadata: id,
+			state: {
+				values: { answer: { value: { value: "custom-response" } } },
+			},
+		},
+	})
+	expect(answers[0]).toContain("without quoting")
+	expect(answers[0]).toContain("custom-response")
+	expect(JSON.stringify(updated)).not.toContain("custom-response")
+	expect(JSON.stringify(updated[0])).toContain("<@U1> answered")
 })
 
 test("only the asker can answer in the modal", async () => {
@@ -322,10 +366,11 @@ test("a form's answers come back as JSON by label", async () => {
 			},
 		},
 	})
-	expect(answers).toEqual([
+	expect(answers[0]).toContain(
 		`You asked: "Trip details" Their answer: ${JSON.stringify({ City: "Pune", "Who's coming": ["U2", "U3"] })}`,
-	])
-	expect(JSON.stringify(updated[0])).toContain("<@U2>, <@U3>")
+	)
+	expect(JSON.stringify(updated)).not.toMatch(/Pune|U2|U3|City/)
+	expect(JSON.stringify(updated[0])).toContain("<@U1> answered")
 })
 
 test("built-in approval buttons style Allow as primary and Don't allow as danger", async () => {
@@ -417,8 +462,13 @@ test("slack ask choice button, Send button, and modal survive simulated restarts
 			state: { values: { answer: { value: { value: "All set" } } } },
 		},
 	})
-	expect(answers[2]).toBe('You asked: "Release notes?" Their answer: All set')
+	expect(answers[2]).toContain(
+		'You asked: "Release notes?" Their answer: All set',
+	)
 	expect(updated).toHaveLength(3)
+	expect(JSON.stringify(updated[0])).toContain("<@U1>: Yes")
+	expect(JSON.stringify(updated[1])).toContain("<@U1>: Prod")
+	expect(JSON.stringify(updated[2])).not.toContain("All set")
 	expect(await readJson<unknown[]>(pendingQuestionsFile)).toEqual([])
 })
 
