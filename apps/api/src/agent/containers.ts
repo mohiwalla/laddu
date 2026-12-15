@@ -318,6 +318,9 @@ export function ensureContainer(
 			console.log(`[containers] started ${name} for ${userId}`)
 		}
 		if (isolated) await isolate(name)
+		// Never start a tailnet listener from Docker's entrypoint. The network
+		// rules disappear on restart and must be back in place first.
+		await Bun.$`docker exec -d ${name} sh -c ${'if test -f "$HOME/.local/share/tailscale/ssh/authorized_keys"; then exec /opt/laddu/runtime/bin/tailnet resume; fi'}`.quiet()
 		await ensureWorkdir(name)
 		return name
 	})()

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-for (const tool of ["desktop", "memory", "recall"]) {
+for (const tool of ["desktop", "memory", "recall", "tailnet"]) {
 	test.each(["--help", "-h", "help"])(
 		`${tool} %s exits successfully without touching user data`,
 		async flag => {
@@ -377,4 +377,50 @@ test("runtime Dockerfile disables Chromium session crashed bubble and error dial
 	expect(chromiumConfig).toBeDefined()
 	expect(chromiumConfig).toContain("--disable-session-crashed-bubble")
 	expect(chromiumConfig).toContain("--noerrdialogs")
+})
+
+test("tailnet proxy resolves peers without system DNS and honors explicit IPv6", async () => {
+	const script = `
+import runpy
+resolve = runpy.run_path("runtime/tailnet")["peer_address"]
+status = {"Peer": {
+    "one": {"DNSName": "one.example.ts.net.", "TailscaleIPs": ["fd7a::1", "100.64.0.1"]},
+    "two": {"DNSName": "two.example.ts.net.", "TailscaleIPs": ["fd7a::2"]},
+}}
+assert resolve(status, "ONE") == "100.64.0.1"
+assert resolve(status, "one.example.ts.net") == "100.64.0.1"
+assert resolve(status, "fd7a::1") == "fd7a::1"
+assert resolve(status, "two") == "fd7a::2"
+try:
+    resolve(status, "192.168.1.1")
+except SystemExit as error:
+    assert "No such Tailscale peer" in str(error)
+else:
+    raise AssertionError("accepted a non-peer")
+`
+	await Bun.$`python3 -c ${script}`.cwd(
+		Bun.fileURLToPath(new URL("../../", import.meta.url)),
+	)
+})
+
+test("inbound SSH rejects multiple keys and stays off without a grant", async () => {
+	const script = `
+import runpy, io, sys
+from pathlib import Path
+main = runpy.run_path("runtime/tailnet")["main"]
+g = main.__globals__
+g["AUTHORIZED"] = Path("/dev/null/authorized_keys")
+g["connected"] = lambda: sys.exit("unexpected connection")
+main(["resume"])
+sys.stdin = io.StringIO("ssh-ed25519 first\\nssh-ed25519 second")
+try:
+    main(["ssh-on"])
+except SystemExit as error:
+    assert "one Ed25519" in str(error)
+else:
+    raise AssertionError("accepted multiple keys")
+`
+	await Bun.$`python3 -c ${script}`.cwd(
+		Bun.fileURLToPath(new URL("../../", import.meta.url)),
+	)
 })

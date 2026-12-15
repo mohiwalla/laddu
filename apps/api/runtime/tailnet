@@ -9,6 +9,8 @@ Its state lives in your home, so it's set up once; it starts again by itself aft
                         run it again after they've signed in to see it connected
   tailnet status        connected or not, and the tailnet's machines
   tailnet nc <host> <port>  a connection to <host> on the tailnet (SSH's ProxyCommand)
+  tailnet ssh-on < owner.pub   allow one Ed25519 public key to SSH in as laddu on port 2222
+  tailnet ssh-off       stop accepting new SSH connections
   tailnet down          leave the tailnet (forgets this container's sign-in)
 
 SSH to a tailnet machine goes through it with this in ~/.ssh/config, per host:
@@ -18,6 +20,8 @@ SSH to a tailnet machine goes through it with this in ~/.ssh/config, per host:
     User <their user name on it>
     ProxyCommand /opt/laddu/runtime/bin/tailnet nc %h %p
 """
+import fcntl
+import ipaddress
 import json
 import os
 import subprocess
@@ -29,6 +33,9 @@ STATE_DIR = Path.home() / ".local/share/tailscale"
 STATE = STATE_DIR / "tailscaled.state"
 SOCKET = STATE_DIR / "tailscaled.sock"
 LOG = STATE_DIR / "tailscaled.log"
+INBOUND = STATE_DIR / "ssh"
+AUTHORIZED = INBOUND / "authorized_keys"
+HOST_KEY = INBOUND / "host_key"
 
 
 def tailscale(*args, **kwargs):
@@ -36,11 +43,18 @@ def tailscale(*args, **kwargs):
 
 
 def daemon():
+    # Serialize concurrent first use after a container restart.
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.chmod(0o700)
+    with (STATE_DIR / "startup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start_daemon()
+
+
+def start_daemon():
     """Starts tailscaled unless it's already answering."""
     if _answering():
         return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.chmod(0o700)
     SOCKET.unlink(missing_ok=True)
     subprocess.Popen(
         ["tailscaled", "--tun=userspace-networking", f"--state={STATE}", f"--socket={SOCKET}"],
@@ -115,6 +129,72 @@ def status():
         print(f"- {name} ({peer.get('OS')}){'' if peer.get('Online') else ' offline'}")
 
 
+def connected():
+    daemon()
+    found = status_json()
+    if found.get("BackendState") != "Running":
+        sys.exit("Not connected: run `tailnet up`.")
+    return found
+
+
+def peer_address(found, host):
+    """Resolve MagicDNS names from the peer map without container DNS."""
+    name = host.lower().rstrip(".")
+    try:
+        name = str(ipaddress.ip_address(name))
+    except ValueError:
+        pass
+    for peer in (found.get("Peer") or {}).values():
+        dns = (peer.get("DNSName") or "").lower().rstrip(".")
+        ips = [ipaddress.ip_address(ip) for ip in peer.get("TailscaleIPs", [])]
+        if name in {str(ip) for ip in ips}:
+            return name
+        if dns and name in (dns, dns.split(".")[0]) and ips:
+            return str(min(ips, key=lambda ip: ip.version))
+    sys.exit(f"No such Tailscale peer: {host}. Check `tailnet status`.")
+
+
+def ssh_server():
+    # No privileged port, published Docker port, passwords or SSH forwarding.
+    if not HOST_KEY.exists():
+        subprocess.run(["dropbearkey", "-t", "ed25519", "-f", HOST_KEY], check=True,
+                       stdout=subprocess.DEVNULL)
+    pid = INBOUND / "pid"
+    if pid.exists() and Path(f"/proc/{pid.read_text().strip()}/exe").resolve() == Path("/usr/sbin/dropbear"):
+        return
+    subprocess.run(["/usr/sbin/dropbear", "-s", "-w", "-j", "-k", "-p", "127.0.0.1:2222",
+                    "-P", pid, "-r", HOST_KEY, "-D", INBOUND], check=True)
+
+
+def ssh_on():
+    key = sys.stdin.read().strip()
+    if not key.startswith("ssh-ed25519 ") or len(key.splitlines()) != 1 or subprocess.run(
+        ["ssh-keygen", "-lf", "-"], input=key, text=True, capture_output=True
+    ).returncode:
+        sys.exit("Supply one Ed25519 public key on stdin.")
+    found = connected()
+    INBOUND.mkdir(mode=0o700, exist_ok=True)
+    ssh_server()
+    result = tailscale("serve", "--bg", "--yes", "--tcp=2222", "tcp://127.0.0.1:2222", timeout=30)
+    if result.returncode:
+        sys.exit(result.stderr or "Could not enable Tailscale Serve")
+    AUTHORIZED.write_text(key + "\n")
+    peer = found["Self"]
+    name = peer.get("DNSName", "").rstrip(".") or peer["TailscaleIPs"][0]
+    print(f"ssh -p 2222 laddu@{name}", flush=True)
+    subprocess.run(["dropbearkey", "-y", "-f", HOST_KEY], check=True)
+
+
+def ssh_off():
+    if not AUTHORIZED.exists():
+        return
+    AUTHORIZED.unlink()
+    daemon()
+    result = tailscale("serve", "--tcp=2222", "off", timeout=30)
+    if result.returncode:
+        sys.exit(result.stderr or "Could not disable Tailscale Serve")
+
+
 def main(args):
     command = args[0] if args else "status"
     if command in ("-h", "--help", "help"):
@@ -124,11 +204,21 @@ def main(args):
     elif command == "status":
         status()
     elif command == "nc" and len(args) == 3:
-        daemon()
-        os.execvp("tailscale", ["tailscale", f"--socket={SOCKET}", "nc", args[1], args[2]])
+        address = peer_address(connected(), args[1])
+        os.execvp("tailscale", ["tailscale", f"--socket={SOCKET}", "nc", address, args[2]])
+    elif command == "ssh-on":
+        ssh_on()
+    elif command == "ssh-off":
+        ssh_off()
+    elif command == "resume":
+        if AUTHORIZED.exists():
+            connected()
+            ssh_server()
     elif command == "down":
         daemon()
-        tailscale("logout", timeout=30)
+        if AUTHORIZED.exists():
+            ssh_off()
+        tailscale("logout", timeout=30, check=True)
         print("Left the tailnet.")
     else:
         sys.exit(__doc__)

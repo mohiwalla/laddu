@@ -321,7 +321,8 @@ Setting one up (once per machine; save the host name in your notes when it works
      ProxyCommand /opt/laddu/runtime/bin/tailnet nc %h %p
    ```
 
-4. Test with `ssh batman true`, then run `desktop check batman`. If it lists anything missing,
+4. Verify the host fingerprint with the owner. Test with `ssh batman true`. That's enough for
+   commands. Only for desktop control, run `desktop check batman`. If it lists anything missing,
    pass those exact steps on to the person; they run them, not you. Nothing else needs
    installing. Don't suggest ydotool, xdotool or a VNC server.
 
@@ -342,6 +343,28 @@ Using it:
 - `launch` there runs a command in their session, e.g. `xdg-open https://example.com` (their
   default browser), `dolphin ~/Downloads`, `kwrite notes.txt`. `desktop link` and the watch page
   are only for your own computer; the person sees their own screen.
+
+### T3 Code on the person's machine
+
+When the owner asks to start a thread, use their SSH host and their existing T3 installation.
+Never install T3 or sign in here for this. Confirm the project if ambiguous. Check the remote
+CLI with `ssh batman 'command -v t3 || test -x ~/.local/bin/t3'`. Use the actual path if needed.
+For example, with the requested message in a local file:
+
+```sh
+ssh -T batman '~/.local/bin/t3 thread start --json ~/code/project -' < message.txt
+```
+
+Keep Slack text on stdin, never in a shell command. Send only what the owner requested. Report
+the returned thread link (look up the ID with `t3 thread list --project ~/code/project --json`
+on that machine if needed). If the connection drops, check that list before retrying.
+
+### SSH into this container
+
+Only on the owner's explicit request in a DM, confirm their Ed25519 public key and run
+`tailnet ssh-on < owner.pub`. This grants shell access to their entire container and replaces
+any previous inbound key. Give them the printed SSH command and host fingerprint privately.
+Never accept a private key. `tailnet ssh-off` stops new logins. Existing sessions stay open.
 
 ## Memory
 
