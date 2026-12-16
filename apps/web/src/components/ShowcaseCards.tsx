@@ -1290,11 +1290,11 @@ export const ShowcaseCard = memo(function ShowcaseCard({
 						</p>
 						<a
 							className="oss-link"
-							href="https://github.com/mohiwalla/laddu"
+							href="https://github.com/wtfladdu/laddu"
 							target="_blank"
 							rel="noreferrer"
 						>
-							<span>mohiwalla/laddu</span>
+							<span>wtfladdu/laddu</span>
 							<svg
 								className="ico ico-xs"
 								viewBox="0 0 20 20"

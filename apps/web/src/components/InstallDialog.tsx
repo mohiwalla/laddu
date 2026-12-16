@@ -94,7 +94,7 @@ export function InstallDialog({
 						</p>
 						<a
 							className="btn-quiet btn-sm"
-							href="https://github.com/mohiwalla/laddu"
+							href="https://github.com/wtfladdu/laddu"
 							target="_blank"
 							rel="noreferrer"
 						>

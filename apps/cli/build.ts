@@ -49,7 +49,7 @@ await Bun.write(
 			license: "MIT",
 			repository: {
 				type: "git",
-				url: "git+https://github.com/mohiwalla/laddu.git",
+				url: "git+https://github.com/wtfladdu/laddu.git",
 			},
 			homepage: "https://laddu.wtf",
 			bin: { laddu: "cli/index.ts", "create-laddu": "cli/create.ts" },
