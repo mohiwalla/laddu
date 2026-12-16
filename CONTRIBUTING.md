@@ -6,7 +6,7 @@ license.
 ## How changes land
 
 1. **Start from an issue.** Every feature or fix belongs to a GitHub issue on
-   [mohiwalla/laddu](https://github.com/mohiwalla/laddu/issues). Search the open issues first. If
+   [wtfladdu/laddu](https://github.com/wtfladdu/laddu/issues). Search the open issues first. If
    none covers your change, open one.
 2. **Work on a short-lived branch.** Keep it to one issue.
 3. **Open a pull request** that says `Fixes #N` (it closes the issue) or `Part of #N` (it does part

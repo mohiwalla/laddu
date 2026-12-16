@@ -133,11 +133,11 @@ describe("OK requests read plainly", () => {
 				slackWrite: true,
 				body: {
 					method: "conversations.invite",
-					args: { channel: "C0B7T5KD15H", users: "U0A6QDUQYTY" },
+					args: { channel: "C0SALES01", users: "U0BOB0002" },
 				},
 			}),
 		)!.detail
-		expect(detail).toBe("Add <@U0A6QDUQYTY> to <#C0B7T5KD15H>, *as you*")
+		expect(detail).toBe("Add <@U0BOB0002> to <#C0SALES01>, *as you*")
 	})
 
 	test("an email reads as an email", () => {
@@ -174,19 +174,19 @@ describe("OK requests read plainly", () => {
 
 	test("Slack DM preview renders mentions, links and Markdown like the sent message", () => {
 		const sharepoint =
-			"https://sifars.sharepoint.com/sites/sales-navigator/_layouts/15/Doc.aspx?sourcedoc=%7BB1B9A2CF-E786-42AE-AD14-5CE04B07A522%7D&amp;file=Sales%20Navigator%20-%20Call%20Log.xlsx&amp;action=default"
+			"https://contoso.sharepoint.com/sites/sales-team/_layouts/15/Doc.aspx?sourcedoc=%7B00000000-1111-2222-3333-444444444444%7D&amp;file=Sales%20Team%20-%20Call%20Log.xlsx&amp;action=default"
 		const mrkdwnDm = needsOk(
 			request({
 				action: "dm",
 				asPerson: true,
 				body: {
-					to: "U09KFGV3U2Y",
-					text: `Hi <@U09KFGV3U2Y>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
+					to: "U0ALICE01",
+					text: `Hi <@U0ALICE01>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
 				},
 			}),
 		)!.detail
 		expect(mrkdwnDm).toBe(
-			`Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> Hi <@U09KFGV3U2Y>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
+			`Send a Slack DM *as you* to <@U0ALICE01>:\n> Hi <@U0ALICE01>, I've added 67 leads in <${sharepoint}|Sales Navigator - Call Log.xlsx> — 100 total.`,
 		)
 
 		const markdownDm = needsOk(
@@ -194,13 +194,13 @@ describe("OK requests read plainly", () => {
 				action: "dm",
 				asPerson: true,
 				body: {
-					to: "U09KFGV3U2Y",
-					text: "Hi <@U09KFGV3U2Y|Spoof>, added **67 leads** in [Sales Navigator - Call Log.xlsx](https://example.com/doc?a=1&b=2) and `**code** [not](https://x.test)`.",
+					to: "U0ALICE01",
+					text: "Hi <@U0ALICE01|Spoof>, added **67 leads** in [Sales Navigator - Call Log.xlsx](https://example.com/doc?a=1&b=2) and `**code** [not](https://x.test)`.",
 				},
 			}),
 		)!.detail
 		expect(markdownDm).toBe(
-			"Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> Hi <@U09KFGV3U2Y>, added *67 leads* in <https://example.com/doc?a=1&amp;b=2|Sales Navigator - Call Log.xlsx> and `**code** [not](https://x.test)`.",
+			"Send a Slack DM *as you* to <@U0ALICE01>:\n> Hi <@U0ALICE01>, added *67 leads* in <https://example.com/doc?a=1&amp;b=2|Sales Navigator - Call Log.xlsx> and `**code** [not](https://x.test)`.",
 		)
 
 		const nestedAndWrapped = needsOk(
@@ -208,13 +208,13 @@ describe("OK requests read plainly", () => {
 				action: "dm",
 				asPerson: true,
 				body: {
-					to: "U09KFGV3U2Y",
+					to: "U0ALICE01",
 					text: "**See [Doc](<https://example.com/a(b)>)**, [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)), and [hi <!channel>](https://example.com/x).",
 				},
 			}),
 		)!.detail
 		expect(nestedAndWrapped).toBe(
-			"Send a Slack DM *as you* to <@U09KFGV3U2Y>:\n> *See <https://example.com/a(b)|Doc>*, <https://en.wikipedia.org/wiki/Foo_(bar)|Wiki>, and <https://example.com/x|hi &lt;!channel&gt;>.",
+			"Send a Slack DM *as you* to <@U0ALICE01>:\n> *See <https://example.com/a(b)|Doc>*, <https://en.wikipedia.org/wiki/Foo_(bar)|Wiki>, and <https://example.com/x|hi &lt;!channel&gt;>.",
 		)
 	})
 
@@ -227,14 +227,14 @@ describe("OK requests read plainly", () => {
 				body: {
 					method: "chat.postMessage",
 					args: {
-						channel: "C0B7T5KD15H",
-						text: "Hi <!here> & <!subteam^S01234567|@sales>, see <#C0B7T5KD15H|sales>, <https://example.com/?a=1&b=2|Q4 Plan>, and <javascript:alert(1)|nope> where a < b.",
+						channel: "C0SALES01",
+						text: "Hi <!here> & <!subteam^S01234567|@sales>, see <#C0SALES01|sales>, <https://example.com/?a=1&b=2|Q4 Plan>, and <javascript:alert(1)|nope> where a < b.",
 					},
 				},
 			}),
 		)!.detail
 		expect(posted).toBe(
-			"Post in <#C0B7T5KD15H> *as you*:\n> Hi @here &amp; @sales, see <#C0B7T5KD15H>, <https://example.com/?a=1&amp;b=2|Q4 Plan>, and &lt;javascript:alert(1)|nope&gt; where a &lt; b.",
+			"Post in <#C0SALES01> *as you*:\n> Hi @here &amp; @sales, see <#C0SALES01>, <https://example.com/?a=1&amp;b=2|Q4 Plan>, and &lt;javascript:alert(1)|nope&gt; where a &lt; b.",
 		)
 		expect(posted).not.toContain("<!here>")
 		expect(posted).not.toContain("<!subteam")
@@ -248,7 +248,7 @@ describe("OK requests read plainly", () => {
 				body: {
 					method: "chat.postMessage",
 					args: {
-						channel: "C0B7T5KD15H",
+						channel: "C0SALES01",
 						text: "See [Q4 Plan](https://example.com/q4)",
 					},
 				},
@@ -266,7 +266,7 @@ describe("OK requests read plainly", () => {
 				body: {
 					method: "chat.postMessage",
 					args: {
-						channel: "C0B7T5KD15H",
+						channel: "C0SALES01",
 						markdown_text: "See [Q4 Plan](https://example.com/q4)",
 					},
 				},
@@ -276,13 +276,13 @@ describe("OK requests read plainly", () => {
 	})
 
 	test("long URLs don't eat the preview budget or get sliced mid-tag", () => {
-		const longUrl = `https://sifars.sharepoint.com/sites/sales-navigator/${"a".repeat(350)}?x=1&y=2`
+		const longUrl = `https://contoso.sharepoint.com/sites/sales-team/${"a".repeat(350)}?x=1&y=2`
 		const detail = needsOk(
 			request({
 				action: "dm",
 				asPerson: true,
 				body: {
-					to: "U09KFGV3U2Y",
+					to: "U0ALICE01",
 					text: `First <${longUrl}|Sheet 1> and second <${longUrl}|Sheet 2> — done.`,
 				},
 			}),
@@ -299,7 +299,7 @@ describe("OK requests read plainly", () => {
 				action: "dm",
 				asPerson: true,
 				body: {
-					to: "U09KFGV3U2Y",
+					to: "U0ALICE01",
 					text: `Check <${hugeUrl}|Sales Log.xlsx> today.`,
 				},
 			}),

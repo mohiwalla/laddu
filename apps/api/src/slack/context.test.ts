@@ -9,8 +9,8 @@ afterEach(() => {
 })
 
 const users: Record<string, string> = {
-	U0KAMAL01: "Kamaljot Singh",
-	U0MOAZZ02: "Moazzam Rahman",
+	U0ALICE01: "Alice Chen",
+	U0BOB0002: "Bob Patel",
 	U0BOT0003: "dot",
 }
 
@@ -54,7 +54,7 @@ function baseClient(overrides: {
 
 test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via the requester's Slack token", async () => {
 	const tokenSpy = spyOn(userTokens, "userToken").mockResolvedValue(
-		"xoxp-kamal",
+		"xoxp-alice",
 	)
 	restores.push(() => tokenSpy.mockRestore())
 
@@ -79,12 +79,12 @@ test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via th
 					},
 				}
 			if (channel === "D0DM00001") {
-				if (token === "xoxp-kamal")
+				if (token === "xoxp-alice")
 					return {
 						channel: {
 							id: "D0DM00001",
 							is_im: true,
-							user: "U0MOAZZ02",
+							user: "U0BOB0002",
 						},
 					}
 				throw slackError("channel_not_found")
@@ -97,17 +97,17 @@ test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via th
 					messages: [
 						{
 							ts: "1796738700.000100",
-							user: "U0KAMAL01",
+							user: "U0ALICE01",
 							text: "<@U0BOT0003>",
 							attachments: [
 								{
 									is_share: true,
-									author_id: "U0MOAZZ02",
-									author_name: "Moazzam Rahman",
+									author_id: "U0BOB0002",
+									author_name: "Bob Patel",
 									channel_name: "Direct message",
-									text: "Hello <@U0KAMAL01> please add data in USA Fintech",
+									text: "Hello <@U0ALICE01> please add data in USA Fintech",
 									from_url:
-										"https://sifars.slack.com/archives/D0DM00001/p1796738580000100",
+										"https://example.slack.com/archives/D0DM00001/p1796738580000100",
 									files: [forwardedFile],
 								},
 							],
@@ -118,13 +118,13 @@ test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via th
 		},
 		replies: async ({ channel, ts, token }) => {
 			if (channel === "D0DM00001" && ts === "1796738580.000100") {
-				expect(token).toBe("xoxp-kamal")
+				expect(token).toBe("xoxp-alice")
 				return {
 					messages: [
 						{
 							ts: "1796738580.000100",
-							user: "U0MOAZZ02",
-							text: "Hello <@U0KAMAL01> please add data in USA Fintech",
+							user: "U0BOB0002",
+							text: "Hello <@U0ALICE01> please add data in USA Fintech",
 							files: [forwardedFile],
 						},
 					],
@@ -141,7 +141,7 @@ test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via th
 			ts: "1796738700.000100",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 		},
 		session: undefined,
 		botUserId: "U0BOT0003",
@@ -149,15 +149,15 @@ test("forwarded 1:1 DM includes inline forwarded text and resolves the DM via th
 	})
 
 	expect(turn.text).toContain(
-		"[forwarded from Moazzam Rahman (Direct message): Hello @Kamaljot Singh please add data in USA Fintech [attached file: USA Fintech]]",
+		"[forwarded from Bob Patel (Direct message): Hello @Alice Chen please add data in USA Fintech [attached file: USA Fintech]]",
 	)
 	expect(turn.text).toContain(
-		"Linked message in a direct message with Moazzam Rahman, oldest first:",
+		"Linked message in a direct message with Bob Patel, oldest first:",
 	)
 	expect(turn.text).toContain(
-		"Moazzam Rahman: Hello @Kamaljot Singh please add data in USA Fintech",
+		"Bob Patel: Hello @Alice Chen please add data in USA Fintech",
 	)
-	expect(turn.text).toContain("- Moazzam Rahman: <@U0MOAZZ02>")
+	expect(turn.text).toContain("- Bob Patel: <@U0BOB0002>")
 	expect(turn.linked).toEqual(["D0DM00001:1796738580.000100"])
 	expect(turn.attachments.map(file => file.id)).toEqual(["F0DM00001"])
 })
@@ -181,16 +181,16 @@ test("forwarded 1:1 DM without a connected user token still surfaces forwarded t
 			messages: [
 				{
 					ts: "1796738800.000100",
-					user: "U0KAMAL01",
+					user: "U0ALICE01",
 					text: "<@U0BOT0003>",
 					attachments: [
 						{
 							is_share: true,
-							author_name: "Moazzam Rahman",
+							author_name: "Bob Patel",
 							channel_name: "Direct message",
 							text: "Please add data in USA Fintech",
 							from_url:
-								"https://sifars.slack.com/archives/D0DM00002/p1796738580000100",
+								"https://example.slack.com/archives/D0DM00002/p1796738580000100",
 						},
 						{
 							// Non-Slack link unfurl should not be formatted as a forwarded Slack message.
@@ -210,7 +210,7 @@ test("forwarded 1:1 DM without a connected user token still surfaces forwarded t
 			ts: "1796738800.000100",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 		},
 		session: undefined,
 		botUserId: "U0BOT0003",
@@ -218,7 +218,7 @@ test("forwarded 1:1 DM without a connected user token still surfaces forwarded t
 	})
 
 	expect(turn.text).toContain(
-		"[forwarded from Moazzam Rahman (Direct message): Please add data in USA Fintech]",
+		"[forwarded from Bob Patel (Direct message): Please add data in USA Fintech]",
 	)
 	expect(turn.text).not.toContain("Unrelated website preview")
 	expect(turn.text).toContain(
@@ -229,7 +229,7 @@ test("forwarded 1:1 DM without a connected user token still surfaces forwarded t
 
 test("private channel the bot is in still blocks non-members without using a user token", async () => {
 	const tokenSpy = spyOn(userTokens, "userToken").mockResolvedValue(
-		"xoxp-kamal",
+		"xoxp-alice",
 	)
 	restores.push(() => tokenSpy.mockRestore())
 
@@ -249,14 +249,14 @@ test("private channel the bot is in still blocks non-members without using a use
 		},
 		members: async ({ channel }) =>
 			channel === "C0SECRET1"
-				? { members: ["U0MOAZZ02"] }
+				? { members: ["U0BOB0002"] }
 				: { members: [] },
 		history: async () => ({
 			messages: [
 				{
 					ts: "1796738900.000100",
-					user: "U0KAMAL01",
-					text: "<@U0BOT0003> check https://sifars.slack.com/archives/C0SECRET1/p1796738580000100",
+					user: "U0ALICE01",
+					text: "<@U0BOT0003> check https://example.slack.com/archives/C0SECRET1/p1796738580000100",
 				},
 			],
 		}),
@@ -269,7 +269,7 @@ test("private channel the bot is in still blocks non-members without using a use
 			ts: "1796738900.000100",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 		},
 		session: undefined,
 		botUserId: "U0BOT0003",
@@ -284,7 +284,7 @@ test("private channel the bot is in still blocks non-members without using a use
 
 test("mentioned channel the bot is not in falls back to the requester's Slack token", async () => {
 	const tokenSpy = spyOn(userTokens, "userToken").mockResolvedValue(
-		"xoxp-kamal",
+		"xoxp-alice",
 	)
 	restores.push(() => tokenSpy.mockRestore())
 
@@ -302,19 +302,19 @@ test("mentioned channel the bot is not in falls back to the requester's Slack to
 					messages: [
 						{
 							ts: "1796739000.000100",
-							user: "U0KAMAL01",
+							user: "U0ALICE01",
 							text: "<@U0BOT0003> summarize <#C0OTHER01|deals>",
 						},
 					],
 				}
 			if (channel === "C0OTHER01") {
 				if (!token) throw slackError("not_in_channel")
-				expect(token).toBe("xoxp-kamal")
+				expect(token).toBe("xoxp-alice")
 				return {
 					messages: [
 						{
 							ts: "1796738950.000100",
-							user: "U0MOAZZ02",
+							user: "U0BOB0002",
 							text: "Closed USA Fintech pilot",
 						},
 					],
@@ -331,7 +331,7 @@ test("mentioned channel the bot is not in falls back to the requester's Slack to
 			ts: "1796739000.000100",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 		},
 		session: undefined,
 		botUserId: "U0BOT0003",
@@ -339,7 +339,7 @@ test("mentioned channel the bot is not in falls back to the requester's Slack to
 	})
 
 	expect(turn.text).toContain("Recent messages in #deals")
-	expect(turn.text).toContain("Moazzam Rahman: Closed USA Fintech pilot")
+	expect(turn.text).toContain("Bob Patel: Closed USA Fintech pilot")
 })
 
 test("revoked user token during link fallback is forgotten", async () => {
@@ -363,8 +363,8 @@ test("revoked user token during link fallback is forgotten", async () => {
 			messages: [
 				{
 					ts: "1796739100.000100",
-					user: "U0KAMAL01",
-					text: "<@U0BOT0003> https://sifars.slack.com/archives/D0REVOKED/p1796738580000100",
+					user: "U0ALICE01",
+					text: "<@U0BOT0003> https://example.slack.com/archives/D0REVOKED/p1796738580000100",
 				},
 			],
 		}),
@@ -377,7 +377,7 @@ test("revoked user token during link fallback is forgotten", async () => {
 			ts: "1796739100.000100",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 		},
 		session: undefined,
 		botUserId: "U0BOT0003",
@@ -386,7 +386,7 @@ test("revoked user token during link fallback is forgotten", async () => {
 
 	expect(forgetSpy).toHaveBeenCalledWith({
 		teamId: "T0TEST001",
-		userId: "U0KAMAL01",
+		userId: "U0ALICE01",
 	})
 })
 
@@ -399,7 +399,7 @@ test("untagged group prompt guides the model to act on requests referencing some
 			messages: [
 				{
 					ts: "1796738647.934709",
-					user: "U0KAMAL01",
+					user: "U0ALICE01",
 					text: "<@U0BOT0003> could you continue?",
 				},
 				{
@@ -409,8 +409,8 @@ test("untagged group prompt guides the model to act on requests referencing some
 				},
 				{
 					ts: "1796739200.000100",
-					user: "U0KAMAL01",
-					text: "inform <@U0MOAZZ02>",
+					user: "U0ALICE01",
+					text: "inform <@U0BOB0002>",
 				},
 			],
 		}),
@@ -424,8 +424,8 @@ test("untagged group prompt guides the model to act on requests referencing some
 			threadTs: "1796738647.934709",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
-			text: "inform <@U0MOAZZ02>",
+			userId: "U0ALICE01",
+			text: "inform <@U0BOB0002>",
 			untagged: "group",
 		},
 		session: {
@@ -437,8 +437,8 @@ test("untagged group prompt guides the model to act on requests referencing some
 		contextMessages: 20,
 	})
 
-	expect(turn.text).toContain("Kamaljot Singh: inform @Moazzam Rahman")
-	expect(turn.text).toContain("- Moazzam Rahman: <@U0MOAZZ02>")
+	expect(turn.text).toContain("Alice Chen: inform @Bob Patel")
+	expect(turn.text).toContain("- Bob Patel: <@U0BOB0002>")
 	expect(turn.text).toContain("asking you to act on or notify someone else")
 	expect(turn.text).toContain("[SKIP]")
 })
@@ -449,8 +449,8 @@ test("steerInput makes untagged group steers conditional so unrelated side-talk 
 			messages: [
 				{
 					ts: "1796739300.000100",
-					user: "U0KAMAL01",
-					text: "<@U0MOAZZ02> what do you think?",
+					user: "U0ALICE01",
+					text: "<@U0BOB0002> what do you think?",
 				},
 			],
 		}),
@@ -464,8 +464,8 @@ test("steerInput makes untagged group steers conditional so unrelated side-talk 
 			threadTs: "1796738647.934709",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
-			text: "<@U0MOAZZ02> what do you think?",
+			userId: "U0ALICE01",
+			text: "<@U0BOB0002> what do you think?",
 			untagged: "group",
 		},
 		botUserId: "U0BOT0003",
@@ -481,7 +481,7 @@ test("steerInput makes untagged group steers conditional so unrelated side-talk 
 			threadTs: "1796738647.934709",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			text: "<@U0BOT0003> actually skip that",
 		},
 		botUserId: "U0BOT0003",
@@ -498,12 +498,12 @@ test("new top-level DM includes only the triggering message and excludes older D
 				messages: [
 					{
 						ts: "1796800000.000200",
-						user: "U0KAMAL01",
+						user: "U0ALICE01",
 						text: "Fresh unrelated question",
 					},
 					{
 						ts: "1796700000.000100",
-						user: "U0KAMAL01",
+						user: "U0ALICE01",
 						text: "Old task from last week",
 					},
 					{
@@ -519,11 +519,11 @@ test("new top-level DM includes only the triggering message and excludes older D
 	const turn = await buildTurnInput({
 		client: client as unknown as App["client"],
 		trigger: {
-			channel: "D0KAMAL01",
+			channel: "D0ALICE01",
 			ts: "1796800000.000200",
 			isDm: true,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			text: "Fresh unrelated question",
 		},
 		session: undefined,
@@ -533,14 +533,14 @@ test("new top-level DM includes only the triggering message and excludes older D
 
 	expect(historyCalls).toEqual([
 		{
-			channel: "D0KAMAL01",
+			channel: "D0ALICE01",
 			latest: "1796800000.000200",
 			oldest: "1796800000.000200",
 			inclusive: true,
 			limit: 1,
 		},
 	])
-	expect(turn.text).toContain("Kamaljot Singh: Fresh unrelated question")
+	expect(turn.text).toContain("Alice Chen: Fresh unrelated question")
 	expect(turn.text).not.toContain("Old task from last week")
 	expect(turn.text).not.toContain("Enter device code ABCD-1234")
 	expect(turn.transcript).not.toContain("Old task from last week")
@@ -558,12 +558,12 @@ test("top-level channel mention still includes surrounding channel messages", as
 				messages: [
 					{
 						ts: "1796800100.000200",
-						user: "U0KAMAL01",
+						user: "U0ALICE01",
 						text: "<@U0BOT0003> summarize what was just decided",
 					},
 					{
 						ts: "1796800050.000100",
-						user: "U0MOAZZ02",
+						user: "U0BOB0002",
 						text: "Let's ship v2 on Friday",
 					},
 				],
@@ -578,7 +578,7 @@ test("top-level channel mention still includes surrounding channel messages", as
 			ts: "1796800100.000200",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			text: "<@U0BOT0003> summarize what was just decided",
 		},
 		session: undefined,
@@ -594,9 +594,9 @@ test("top-level channel mention still includes surrounding channel messages", as
 			limit: 20,
 		},
 	])
-	expect(turn.text).toContain("Moazzam Rahman: Let's ship v2 on Friday")
+	expect(turn.text).toContain("Bob Patel: Let's ship v2 on Friday")
 	expect(turn.text).toContain(
-		"Kamaljot Singh: @you summarize what was just decided",
+		"Alice Chen: @you summarize what was just decided",
 	)
 })
 
@@ -606,7 +606,7 @@ test("reply inside a DM thread still includes that thread's messages", async () 
 			messages: [
 				{
 					ts: "1796800200.000100",
-					user: "U0KAMAL01",
+					user: "U0ALICE01",
 					text: "Draft an outline for Q3",
 				},
 				{
@@ -616,7 +616,7 @@ test("reply inside a DM thread still includes that thread's messages", async () 
 				},
 				{
 					ts: "1796800220.000100",
-					user: "U0KAMAL01",
+					user: "U0ALICE01",
 					text: "Add a risks section",
 				},
 			],
@@ -626,12 +626,12 @@ test("reply inside a DM thread still includes that thread's messages", async () 
 	const turn = await buildTurnInput({
 		client: client as unknown as App["client"],
 		trigger: {
-			channel: "D0KAMAL01",
+			channel: "D0ALICE01",
 			ts: "1796800220.000100",
 			threadTs: "1796800200.000100",
 			isDm: true,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			text: "Add a risks section",
 		},
 		session: undefined,
@@ -640,9 +640,9 @@ test("reply inside a DM thread still includes that thread's messages", async () 
 	})
 
 	expect(client.conversations.history).not.toHaveBeenCalled()
-	expect(turn.text).toContain("Kamaljot Singh: Draft an outline for Q3")
+	expect(turn.text).toContain("Alice Chen: Draft an outline for Q3")
 	expect(turn.text).toContain("you (the bot): Here is the Q3 outline.")
-	expect(turn.text).toContain("Kamaljot Singh: Add a risks section")
+	expect(turn.text).toContain("Alice Chen: Add a risks section")
 })
 
 test("plain message trigger already covered by session.lastSeenTs returns an empty turn", async () => {
@@ -654,7 +654,7 @@ test("plain message trigger already covered by session.lastSeenTs returns an emp
 			messages: [
 				{
 					ts: "1796800300.000100",
-					user: "U0KAMAL01",
+					user: "U0ALICE01",
 					text: "Earlier message",
 				},
 			],
@@ -669,7 +669,7 @@ test("plain message trigger already covered by session.lastSeenTs returns an emp
 			threadTs: "1796800300.000050",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			text: "Earlier message",
 		},
 		session: {
@@ -710,7 +710,7 @@ test("via answer trigger with ts <= session.lastSeenTs is not empty and includes
 			threadTs: "1796800400.000050",
 			isDm: false,
 			teamId: "T0TEST001",
-			userId: "U0KAMAL01",
+			userId: "U0ALICE01",
 			via: "answer",
 			request: 'They answered "Ship it".',
 		},
@@ -742,7 +742,7 @@ test.each([
 				messages: [
 					{
 						ts: "1796800500.000100",
-						user: "U0KAMAL01",
+						user: "U0ALICE01",
 						text: "Draft the Q4 report",
 					},
 				],
@@ -757,7 +757,7 @@ test.each([
 				threadTs: "1796800500.000050",
 				isDm: false,
 				teamId: "T0TEST001",
-				userId: "U0KAMAL01",
+				userId: "U0ALICE01",
 				via,
 				request,
 			},
@@ -771,7 +771,7 @@ test.each([
 		})
 
 		expect(turn.empty).toBe(false)
-		expect(turn.text).toContain("Kamaljot Singh: Draft the Q4 report")
+		expect(turn.text).toContain("Alice Chen: Draft the Q4 report")
 		expect(turn.text).toContain(expectedPrompt)
 	},
 )

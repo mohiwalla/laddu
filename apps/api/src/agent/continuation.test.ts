@@ -7,7 +7,7 @@ import {
 	resolveContinuationFiles,
 } from "./continuation"
 
-test("catches real Kamal early-stop with unfinished to-dos and partial workbook", () => {
+test("catches early-stop with unfinished to-dos and partial workbook", () => {
 	const result = earlyStopContinuation({
 		text: "Attached **Lusha-Tech-Public-Research-Partial.xlsx**. Public sources added company evidence for **61 more leads**, bringing Gray to **101**.\n\nThe research is **incomplete**. Another **2,931 leads** still need public checks. They’re marked **Research pending**, not as failed lookups. No paid enrichment was run.",
 		steps: 13,
@@ -28,7 +28,7 @@ test("catches real Kamal early-stop with unfinished to-dos and partial workbook"
 	expect(result?.prompt).toContain("Lusha-Tech-Public-Research-Partial.xlsx")
 })
 
-test("catches real Kamal early-stop even without a to-do list", () => {
+test("catches early-stop even without a to-do list", () => {
 	const result = earlyStopContinuation({
 		text: "Attached **Lusha-Tech-Public-Research-Partial.xlsx**. Public sources added company evidence for **61 more leads**, bringing Gray to **101**.\n\nThe research is **incomplete**. Another **2,931 leads** still need public checks. They’re marked **Research pending**, not as failed lookups. No paid enrichment was run.",
 		steps: 7,
@@ -57,19 +57,19 @@ test("catches empty or files-only reply when to-dos remain unfinished", () => {
 
 test.each([
 	[
-		"Vishal 0/500 with negated CAPTCHA/rate-limit",
+		"0/500 with negated CAPTCHA/rate-limit",
 		"**0 of 500 leads verified. No CSV batches sent.** I confirmed all five requested filters in Lusha and checked the first company, Nooks. LinkedIn showed **505 associated members**, above the 50-member limit, so I excluded it.\n\nI didn’t finish the search in this run. No LinkedIn CAPTCHA or rate limit appeared during the check.",
 	],
 	[
-		"Vishal 1/500 with negated blocker",
+		"1/500 with negated blocker",
 		"**1 of 500 leads verified. No batch finalized.** I saved Clera and its verified decision-maker. This run ended before the first 50. No LinkedIn blocker appeared, and the remaining results haven’t been checked.",
 	],
 	[
-		"Vishal 3/500 ended before stopping point",
+		"3/500 ended before stopping point",
 		"**3 of 500 leads verified. No 50-lead batch finalized.** I added Edra and closed its research tabs. LinkedIn didn’t block verification. I ended the run before your requested stopping point, and nothing is running in the background.",
 	],
 	[
-		"Vishal 4/500 single-site block is not a run-wide blocker",
+		"4/500 single-site block is not a run-wide blocker",
 		"Lusha is set to **11–50 employees only**. The verified total is **4 of 500**, so no CSV batch is ready. RepVue was left out because its official website blocked browser verification. The run ended before the first batch, and no background verification is running.",
 	],
 	[
@@ -77,7 +77,7 @@ test.each([
 		"One optional source returned HTTP 429; the research is incomplete, but the other sources remain available.",
 	],
 	[
-		"Kamal Nov 4 high-effort incomplete batch",
+		"high-effort incomplete batch",
 		"The batch is still incomplete; I haven’t produced the workbook. I searched for 145 supplied person–company pairs and saved the results for review. The remaining website matches, red flags and signals still need validation.",
 	],
 ])("catches real production early stop: %s", (_, text) => {

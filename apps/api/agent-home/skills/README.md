@@ -19,4 +19,7 @@ matches, so many skills cost little.
 - **Team** (`agent-home/skills.local/`, git-ignored): your organization's own procedures.
 - **Personal**: laddu writes these for each person in their container (`$CODEX_HOME/skills`).
 
+Optional tool- and workflow-specific public skills live in
+[wtfladdu/skills](https://github.com/wtfladdu/skills) rather than in core laddu.
+
 All three apply from the next message; no restart. See docs/ARCHITECTURE.md (Skills).
